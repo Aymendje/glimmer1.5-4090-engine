@@ -358,7 +358,7 @@ impl PagedKvPool {
         live_gpu_slot: Option<usize>,
     ) {
         let default_earliest = tokens.len().saturating_sub(2560);
-        self.register_prefix_full(
+        let _ = self.register_prefix_full(
             tokens,
             block_table,
             swa_pinned,
@@ -372,6 +372,8 @@ impl PagedKvPool {
 
     /// Full registration with explicit `earliest_valid_pos` (accounting for ALL physical SWA writes
     /// including rejected speculative rows!), `abl_on` execution mode, and ordered `media_spans`!
+    /// Returns any evicted, replaced, or unused `PinnedHostBuf` so the caller can recycle it back
+    /// into `HybridKvCache::recycle_swa_pinned` (zero `cudaHostAlloc`/`cudaFreeHost` churn!).
     #[allow(clippy::too_many_arguments)]
     pub fn register_prefix_full(
         &mut self,
@@ -383,10 +385,10 @@ impl PagedKvPool {
         earliest_valid_pos: usize,
         abl_on: bool,
         media_spans: &[MediaSpanIdentity],
-    ) {
+    ) -> Option<PinnedHostBuf> {
         let n_full = (tokens.len() / PAGE_SIZE).min(block_table.len());
         if n_full == 0 {
-            return;
+            return Some(swa_pinned);
         }
         let prefix_len = n_full * PAGE_SIZE;
         let clamped_media: Vec<MediaSpanIdentity> = media_spans
@@ -426,6 +428,7 @@ impl PagedKvPool {
             self.invalidate_live_gpu_slot(slot);
         }
 
+        let mut evicted_buf: Option<PinnedHostBuf> = None;
         if self.swa_snapshots.len() >= self.max_swa_snapshots
             && !self.swa_snapshots.contains_key(&(end_hash, prefix_len))
         {
@@ -435,10 +438,12 @@ impl PagedKvPool {
                 .min_by_key(|(_, s)| s.last_used)
                 .map(|(k, _)| *k)
             {
-                self.swa_snapshots.remove(&oldest_k);
+                if let Some(old) = self.swa_snapshots.remove(&oldest_k) {
+                    evicted_buf = Some(old.swa_pinned);
+                }
             }
         }
-        self.swa_snapshots.insert(
+        if let Some(replaced) = self.swa_snapshots.insert(
             (end_hash, prefix_len),
             SwaPrefixSnapshot {
                 prefix_hash: end_hash,
@@ -453,7 +458,12 @@ impl PagedKvPool {
                 live_gpu_slot,
                 last_used: now,
             },
-        );
+        ) {
+            if evicted_buf.is_none() {
+                evicted_buf = Some(replaced.swa_pinned);
+            }
+        }
+        evicted_buf
     }
 
     /// Backwards-compatible text-only (`abl_on=false`, no media) prefix matcher.

@@ -8,21 +8,21 @@ For a complete deep-dive into every kernel, VRAM/DDR4 memory layout, DDTree veri
 
 ---
 
-## Key Capabilities (`v2.12.0`)
+## Key Capabilities (`v2.13.0`)
 
 - **Native 1M Context in 24 GiB VRAM**:
-  - 39 Sliding-Window Attention layers in **exact FP16** (`swa_q8=0`, 2,560-token ring per slot) + 13 Global NoPE layers in 128B-aligned **Planar `uint4` (`Q4_0`)** paged blocks (`22,950 / 24,564 MiB` idle VRAM with `max_ctx=1,048,576` and `max_batch=16`).
-- **Lossless DFlash 2 + DDTree Speculative Decoding**:
-  - Branching tree drafting (`K=4`, 16-token parallel verification) with exact greedy parity and TVD=0 max-coupling sampling, plus adaptive speculation throttling when acceptance drops.
-- **Continuous Batching & Paged Radix Prefix Sharing (`B=1..16`)**:
-  - Unified paged global KV pool, sub-prefix SWA ring reuse (`+64` token safety margin), priority preemption with pinned DDR4 + optional NVMe pause/resume, and multi-slot DDR4 KV parking (`X-Slot-Id` / session hashing / `-ha` priority routing).
-- **Zero-Extra-VRAM Multimodal & Document Pipeline**:
-  - GPU-streamed 50-layer ViT (`0.00 GiB` permanent VRAM) supporting images (`data:` & URLs), video (`ffmpeg` + Lanczos + `temporal_pair` 2×2 pooling + scene detection), **Hybrid Digital + Scanned PDF OCR** (up to 128 pages @ 185 DPI with DDR4 LRU vision caching), Office documents (`.docx`, `.xlsx`, `.pptx`), and optional OpenAI-compatible Speech-to-Text (`GLIMMER_STT_URL`).
+  - 39 Sliding-Window Attention layers in **exact FP16** (`swa_q8=0`, 2,560-token ring per slot) + 13 Global NoPE layers in 128B-aligned **Planar `uint4` (`Q4_0`)** paged blocks (`22,946 / 24,564 MiB` idle VRAM with `max_ctx=1,048,576` and `max_batch=16`).
+- **Lossless DFlash 2 + Joint-Frontier DDTree Speculative Decoding**:
+  - Branching tree drafting (`K=4`, 16-token parallel verification) with exact greedy parity and TVD=0 max-coupling sampling, **dynamic 16-row joint-frontier allocation** across `B=2..4` (reclaiming unused rows and donating rows from cooled-down / near-EOS requests), **shared Q-tiled Split-K Global Q4 batched attention** (`128 regs`, `0 spill`, 1-wave SM occupancy), and **2-launch fused all-layer KV compaction**.
+- **Continuous Batching, Coalesced Offload & Paged Radix Prefix Sharing (`B=1..16`)**:
+  - Unified paged global KV pool with 128-bit `MediaSpanIdentity` + `abl_on` prefix hashing, exact `earliest_valid_pos` sub-prefix SWA ring reuse, coalesced plane-major page park/restore (`GKP5`/`GKP6` fingerprinted atomic snapshots), non-blocking fast-finish pooled SWA snapshotting (`0.04 ms` median last-token-to-Finished tail), and priority preemption with pinned DDR4 + optional NVMe pause/resume.
+- **Zero-Extra-VRAM Non-Blocking Multimodal & Document Pipeline**:
+  - GPU-streamed 50-layer ViT (`0.00 GiB` permanent VRAM) with **async bounded CPU ingest workers** (`Semaphore(4)` + `spawn_blocking`, keeping concurrent text decode completely unblocked during HTTP fetches, PDF rasterization, and video demuxing) supporting images (`data:` & URLs), video (`ffmpeg` + Lanczos + `temporal_pair` 2×2 pooling + scene detection), **Hybrid Digital + Scanned PDF OCR** (up to 128 pages @ 185 DPI with zero-copy `Arc` DDR4 LRU vision caching), Office documents (`.docx`, `.xlsx`, `.pptx`), and optional OpenAI-compatible Speech-to-Text (`GLIMMER_STT_URL`).
 - **Real-Time Push Vision Streaming (`WS /v1/stream/vision` + Companion HTTP API)**:
-  - Push camera/screen frames into always-active `watch`, `memory`, or `on_demand` sessions with CPU `8×6` tile-diff change gating (`~1.6–2.2 ms`, 0% GPU on static frames), ROI cropping, and warm rolling visual queries.
-- **OpenAI-Compatible Server**:
-  - `/v1/chat/completions` (streaming SSE + non-streaming, `reasoning_effort`, `tools`, `tool_choice` including `required` & named ATEM tool calls, strict `response_format` JSON Schema FSM logit masking, `logprobs`, `logit_bias`, `stop`, `stream_options.include_usage`), `/v1/models`, `/health`, and Prometheus `/metrics`.
-  - Stateful incremental UTF-8 token decoding across all streaming, non-streaming, FSM, and CLI paths (multi-token checkboxes, emoji, and non-ASCII sequences never split into `U+FFFD`).
+  - Push camera/screen frames into always-active `watch`, `memory`, or `on_demand` sessions with CPU `8×6` tile-diff change gating (`~1.6–2.2 ms`, 0% GPU on static frames), validated ROI cropping, generation-guarded clear/history isolation, and warm rolling visual queries.
+- **OpenAI-Compatible Server & Exact Tokenizer**:
+  - `/v1/chat/completions` (streaming SSE + non-streaming, `reasoning_effort`, `tools`, `tool_choice` including `required` & named ATEM tool calls, strict `response_format` JSON Schema FSM logit masking with nullable unions / `$ref` / `const`, exact byte-aligned `logprobs`, `logit_bias`, `stop`, `stream_options.include_usage`), `/v1/models`, `/health`, and Prometheus `/metrics`.
+  - Stateful incremental UTF-8 token decoding across all streaming, non-streaming, FSM, and CLI paths (multi-token checkboxes, emoji, and non-ASCII sequences never split into `U+FFFD`), plus automatic `LLAMA_VOCAB_PRE_TYPE_GPT4O` (`o200k`, `\p{N}{1,3}`) recovery when a `llama4` pack carries a `QWEN35` single-digit fallback regex.
 
 ---
 
@@ -33,15 +33,19 @@ Measured on an RTX 4090 (`24 GiB` GDDR6X, PCIe 4.0 x16) + DDR4 host running **Mu
 | Workload | Measured Throughput / Latency | Notes |
 |---|---:|---|
 | **Cold startup** | **~2.5 s** | `token_embd`, selector & `mmproj` remain in host RAM |
-| **Idle VRAM (`1M` ctx, `B=16`)** | **22,950 / 24,564 MiB** | Exact FP16 SWA + Planar Q4_0 Global + `0 GiB` permanent ViT |
-| **Solo `B=1` Greedy Code (256 tok)** | **187.6 tok/s** (`4.62 tok/step`) | Lossless DDTree (`K=4`) |
-| **Solo `B=1` Sampled Code (`temp=0.6`)** | **166.4 tok/s** (`4.05 tok/step`) | Exact TVD=0 max-coupling DDTree |
-| **Solo `B=1` Greedy Prose (256 tok)** | **117.5 tok/s** (`2.88 tok/step`) | Lossless DDTree (`K=4`) |
-| **Solo `B=1` @ 3.9K Full SWA** | **229.1 tok/s** (`5.67 tok/step`) | Full SWA window active |
-| **Batched Decode (`B=2 / B=4 / B=16`)** | **164.5 / 264.4 / 461.7 tok/s** | Continuous batching + CUDA Graphs |
-| **101K Context NIAH (`100,320 tok`)** | **1,964 tok/s prefill / 269.2 tok/s decode** | Exact FP16 prefill + Planar Q4_0 Global NoPE |
+| **Idle VRAM (`1M` ctx, `B=16`)** | **22,946 / 24,564 MiB** | Exact FP16 SWA + Planar Q4_0 Global + `0 GiB` permanent ViT |
+| **Solo `B=1` Greedy Code (256 tok)** | **187.6–201.6 tok/s** (`4.69 tok/step`) | Lossless DDTree (`K=4`) + `GPT4O` (`o200k`) pre-tokenizer |
+| **Solo `B=1` Sampled Code (`temp=0.6`)** | **173.3 tok/s** (`4.05+ tok/step`) | Exact TVD=0 max-coupling DDTree |
+| **Solo `B=1` Greedy Prose (256 tok)** | **117.5 tok/s** (`2.92 tok/step`) | Lossless DDTree (`K=4`) |
+| **Solo `B=1` @ 3.9K Full SWA** | **235.3 tok/s** (`5.80 tok/step`) | Full SWA window active |
+| **Batched Decode (`B=2 / B=4 / B=16` short)** | **179.9 / 287.3 / 598.9–607.3 tok/s** | Continuous batching + joint-frontier DDTree + fast-finish pooled SWA |
+| **Asymmetric `B=3` (2×200 Rust + 1×16 prose)** | **300.9–304.9 tok/s** (`+7.5–9.0%`) | Dynamic 16-row frontier + near-EOS row donation |
+| **42K Long-Context Batched (`B=2 / B=4`)** | **180.5 / 215.4 tok/s** (`+14.3%` @ `B=4`) | Shared Q-tiled Split-K Global Q4 (`128 regs`, 1 wave) |
+| **100.6K Context Batched (`B=1 / B=2 / B=4`)** | **294.4 / 318.0 / 368.6 tok/s** agg dec | `100,632`-token shared prefix (`512` tok in `2.29 s` @ `B=4`) |
+| **Last-Token-to-`Finished` SSE Tail** | **0.04 ms median** (`58.5 ms` before) | Fast-finish before pooled SWA snapshot (`1,463×` reduction) |
+| **Text Max ITL during 1.5s Slow Image URL** | **528.8 ms** (`2,044.8 ms` before) | Async CPU ingest workers eliminate 100% of HTTP fetch stall |
 | **Cold Short Prefill (`32 / 70 tok`)** | **28.4 ms / 54.2 ms** | Specialized `BM=32` EXL3 GEMM path |
-| **Push Vision Stream (static / live query)** | **1.6 ms CPU skip / 54 ms prefill** | Sub-prefix SWA ring reuse (`896` cached tokens) |
+| **Push Vision Stream (static / live query)** | **1.6 ms CPU skip / 54 ms prefill** | Exact `earliest_valid_pos` sub-prefix SWA ring reuse |
 
 ---
 
@@ -88,11 +92,11 @@ curl -s http://127.0.0.1:8080/health | jq .
 ### Run via Docker CLI
 
 ```bash
-docker build -t glimmer1.5-4090-engine:2.12.0 .
+docker build -t glimmer1.5-4090-engine:2.13.0 .
 
 docker run --rm --gpus all --ulimit memlock=-1 -p 8080:8080 \
   -v /path/to/muse-glimmer-1.5:/models:ro \
-  glimmer1.5-4090-engine:2.12.0 \
+  glimmer1.5-4090-engine:2.13.0 \
   --model-dir /models --max-ctx 1048576 --ubatch 1024
 ```
 

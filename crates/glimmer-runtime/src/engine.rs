@@ -15,13 +15,13 @@ use glimmer_core::tokenizer::{
 use glimmer_cuda::runtime::{
     rt_abl_gate_dot, rt_batch_softcap_argmax, rt_batch_softcap_top64,
     rt_batch_top64, rt_exl3_linear, rt_exl3_linear_epilogue, rt_exl3_linear_fused,
-    rt_exl3_linear_ks_off, rt_f16_linear, rt_global_attn_q4, rt_global_compact_q4_paged,
-    rt_global_decode_q4_paged_batched, rt_global_decode_q4_paged_batched_tree,
+    rt_exl3_linear_ks_off, rt_f16_linear, rt_global_attn_q4, rt_global_compact_q4_paged_all_layers,
+    rt_global_decode_q4_paged_batched, rt_global_decode_q4_paged_batched_qtiled,
     rt_global_prefill_q4_paged, rt_global_verify_q4_paged_tree, rt_logit_softcap_argmax,
     rt_postnorm_abl_res_add, rt_postnorm_res_add, rt_q6k_gemm_m16, rt_q6k_linear,
     rt_qk_norm_rope, rt_qk_norm_rope_batched, rt_qk_norm_rope_tree, rt_rmsnorm, rt_sigmoid_mul,
     rt_swa_attn_dyn, rt_swa_attn_q8_slot, rt_swa_attn_slot, rt_swa_attn_tree,
-    rt_swa_compact_f16_slot, rt_swa_decode_batched, rt_swa_decode_batched_q8,
+    rt_swa_compact_f16_all_layers, rt_swa_decode_batched, rt_swa_decode_batched_q8,
     rt_swa_decode_batched_tree, rt_swiglu, CublasHandle, CudaEvent, CudaGraphExec, CudaStream,
     GpuBuf, PinnedHostBuf,
 };
@@ -316,6 +316,9 @@ struct Workspace {
     d_tree_path: GpuBuf,       // 16 x i32
     d_batch_rope_pos: GpuBuf,  // 16 x i32
     d_batch_tree_base: GpuBuf, // 16 x i32
+    // v2.13.0 (Perf #3): Shared Q-tile descriptors for batched mini-tree Global Q4 attention (48 B total!)
+    d_tile_row_start: GpuBuf,  // MAX_BATCH_QTILES x i32
+    d_tile_row_count: GpuBuf,  // MAX_BATCH_QTILES x i32
 }
 
 impl Workspace {
@@ -377,8 +380,37 @@ impl Workspace {
             d_tree_path: GpuBuf::alloc(16 * 4)?,
             d_batch_rope_pos: GpuBuf::alloc(16 * 4)?,
             d_batch_tree_base: GpuBuf::alloc(16 * 4)?,
+            d_tile_row_start: GpuBuf::alloc(MAX_BATCH_QTILES * 4)?,
+            d_tile_row_count: GpuBuf::alloc(MAX_BATCH_QTILES * 4)?,
         })
     }
+}
+
+/// Max Q-tiles of <= 8 rows needed to cover ANY partition of <= 16 rows across B <= 4 sequences.
+/// (Worst case B=4: [13, 1, 1, 1] -> ceil(13/8)+1+1+1 = 5 <= 6!)
+const MAX_BATCH_QTILES: usize = 6;
+
+fn pack_batch_qtiles(seq_lens: &[usize]) -> ([i32; MAX_BATCH_QTILES], [i32; MAX_BATCH_QTILES], usize) {
+    let mut starts = [0i32; MAX_BATCH_QTILES];
+    let mut counts = [0i32; MAX_BATCH_QTILES];
+    let mut t = 0usize;
+    let mut row = 0usize;
+    for &len in seq_lens {
+        let mut rem = len;
+        let mut off = 0usize;
+        while rem > 0 {
+            let take = rem.min(8);
+            if t < MAX_BATCH_QTILES {
+                starts[t] = (row + off) as i32;
+                counts[t] = take as i32;
+                t += 1;
+            }
+            off += take;
+            rem -= take;
+        }
+        row += len;
+    }
+    (starts, counts, t)
 }
 
 pub struct GlimmerEngine {
@@ -418,6 +450,13 @@ pub struct GlimmerEngine {
     /// #5 (v2.2.0): Resident GPU block-table mirror for zero-copy batched decode (0 bytes H2D on 98.4% of steps!).
     resident_bt_cache: Vec<Vec<i32>>,
     resident_bt_valid: bool,
+    /// v2.13.0 (Perf #4a): Static device pointer tables for fused 2-launch 52-layer KV compaction (1 KiB VRAM!).
+    d_swa_k_ptrs: Option<GpuBuf>,
+    d_swa_v_ptrs: Option<GpuBuf>,
+    d_glob_kqs_ptrs: GpuBuf,
+    d_glob_ksc_ptrs: GpuBuf,
+    d_glob_vqs_ptrs: GpuBuf,
+    d_glob_vsc_ptrs: GpuBuf,
 }
 
 const BATCH_GRAPH_BT_STRIDE: usize = 2048; // 2048 * 64 = 131,072 tokens/seq inside batched graphs
@@ -517,6 +556,44 @@ impl GlimmerEngine {
         let ev_j3 = CudaEvent::new()?;
         let ev_emb_h2d = CudaEvent::new()?;
 
+        // Build static device pointer tables for fused 2-launch all-layer KV compaction (1 KiB total VRAM).
+        let mut swa_k_ptrs: Vec<u64> = Vec::with_capacity(kv.n_swa);
+        let mut swa_v_ptrs: Vec<u64> = Vec::with_capacity(kv.n_swa);
+        let mut glob_kqs_ptrs: Vec<u64> = Vec::with_capacity(kv.n_global);
+        let mut glob_ksc_ptrs: Vec<u64> = Vec::with_capacity(kv.n_global);
+        let mut glob_vqs_ptrs: Vec<u64> = Vec::with_capacity(kv.n_global);
+        let mut glob_vsc_ptrs: Vec<u64> = Vec::with_capacity(kv.n_global);
+        for layer_kv in &kv.layers {
+            match layer_kv {
+                LayerKv::Swa(s) => {
+                    if let SwaStorage::F16 { k_ring, v_ring } = &s.storage {
+                        swa_k_ptrs.push(k_ring.as_mut_ptr() as usize as u64);
+                        swa_v_ptrs.push(v_ring.as_mut_ptr() as usize as u64);
+                    }
+                }
+                LayerKv::Global(g) => {
+                    glob_kqs_ptrs.push(g.k_qs.as_mut_ptr() as usize as u64);
+                    glob_ksc_ptrs.push(g.k_sc.as_mut_ptr() as usize as u64);
+                    glob_vqs_ptrs.push(g.v_qs.as_mut_ptr() as usize as u64);
+                    glob_vsc_ptrs.push(g.v_sc.as_mut_ptr() as usize as u64);
+                }
+            }
+        }
+        let u64_to_gpu = |v: &[u64]| -> Result<GpuBuf> {
+            let bytes = unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 8) };
+            GpuBuf::from_bytes(bytes, &stream)
+        };
+        let (d_swa_k_ptrs, d_swa_v_ptrs) = if !swa_k_ptrs.is_empty() {
+            (Some(u64_to_gpu(&swa_k_ptrs)?), Some(u64_to_gpu(&swa_v_ptrs)?))
+        } else {
+            (None, None)
+        };
+        let d_glob_kqs_ptrs = u64_to_gpu(&glob_kqs_ptrs)?;
+        let d_glob_ksc_ptrs = u64_to_gpu(&glob_ksc_ptrs)?;
+        let d_glob_vqs_ptrs = u64_to_gpu(&glob_vqs_ptrs)?;
+        let d_glob_vsc_ptrs = u64_to_gpu(&glob_vsc_ptrs)?;
+        stream.sync()?;
+
         Ok(Self {
             opts,
             stream,
@@ -550,6 +627,12 @@ impl GlimmerEngine {
             verify_paged_graphs: HashMap::new(),
             resident_bt_cache: vec![Vec::new(); 16],
             resident_bt_valid: false,
+            d_swa_k_ptrs,
+            d_swa_v_ptrs,
+            d_glob_kqs_ptrs,
+            d_glob_ksc_ptrs,
+            d_glob_vqs_ptrs,
+            d_glob_vsc_ptrs,
         })
     }
 
@@ -584,6 +667,7 @@ impl GlimmerEngine {
     }
 
     /// Compact a sequence's winning DDTree KV path `path[0..n_commit]` into contiguous `[pos..pos+n_commit)`.
+    /// v2.13.0 (Perf #4a): Fused 2-launch all-layer compaction (39 SWA + 13 Global -> 2 launches!).
     fn compact_kv_slot_path(
         &self,
         swa_slot: usize,
@@ -603,40 +687,33 @@ impl GlimmerEngine {
         self.ws.d_tree_path.copy_from_host(p_bytes, &self.stream)?;
         let swa_ring = self.kv.swa_ring as i32;
         let max_ctx = self.kv.max_ctx as i32;
-        for layer_kv in &self.kv.layers {
-            match layer_kv {
-                LayerKv::Swa(s) => {
-                    if let SwaStorage::F16 { k_ring, v_ring } = &s.storage {
-                        let slot_off = swa_slot * self.kv.swa_slot_half_bytes();
-                        rt_swa_compact_f16_slot(
-                            &self.stream,
-                            k_ring,
-                            v_ring,
-                            slot_off,
-                            &self.ws.d_tree_path,
-                            n_commit as i32,
-                            base_pos as i32,
-                            swa_ring,
-                        )?;
-                    }
-                }
-                LayerKv::Global(g) => {
-                    rt_global_compact_q4_paged(
-                        &self.stream,
-                        &g.k_qs,
-                        &g.k_sc,
-                        &g.v_qs,
-                        &g.v_sc,
-                        &self.ws.d_batch_bt,
-                        bt_byte_off,
-                        &self.ws.d_tree_path,
-                        n_commit as i32,
-                        base_pos as i32,
-                        max_ctx,
-                    )?;
-                }
-            }
+        if let (Some(ref dk), Some(ref dv)) = (&self.d_swa_k_ptrs, &self.d_swa_v_ptrs) {
+            rt_swa_compact_f16_all_layers(
+                &self.stream,
+                dk,
+                dv,
+                self.kv.n_swa as i32,
+                swa_slot as i32,
+                &self.ws.d_tree_path,
+                n_commit as i32,
+                base_pos as i32,
+                swa_ring,
+            )?;
         }
+        rt_global_compact_q4_paged_all_layers(
+            &self.stream,
+            &self.d_glob_kqs_ptrs,
+            &self.d_glob_ksc_ptrs,
+            &self.d_glob_vqs_ptrs,
+            &self.d_glob_vsc_ptrs,
+            self.kv.n_global as i32,
+            &self.ws.d_batch_bt,
+            bt_byte_off,
+            &self.ws.d_tree_path,
+            n_commit as i32,
+            base_pos as i32,
+            max_ctx,
+        )?;
         Ok(())
     }
 
@@ -1766,9 +1843,48 @@ impl GlimmerEngine {
             return Ok(hit);
         }
         let rx = GlimmerVisionEncoder::spawn_pdf_hybrid_pipeline(bytes.to_vec(), max_pages, dpi);
-        let mut pages = Vec::new();
+        let mut raw_pages = Vec::new();
         for item in rx {
-            match item? {
+            raw_pages.push(item?);
+        }
+        self.encode_pdf_raw_pages(doc_key.pdf_hash, max_pages, dpi, raw_pages, None)
+    }
+
+    /// Encode already-extracted/rasterized hybrid PDF pages (`PdfPageRaw`, produced off the GPU
+    /// scheduler thread by `spawn_pdf_hybrid_pipeline`) through the 50L ViT + doc/page LRU cache,
+    /// checking `cancel` between pages so disconnected clients release the GPU immediately!
+    pub fn encode_pdf_raw_pages(
+        &mut self,
+        pdf_hash: u128,
+        max_pages: usize,
+        dpi: u32,
+        raw_pages: Vec<PdfPageRaw>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Vec<PdfPageContent>> {
+        let max_toks = self
+            .vision
+            .as_ref()
+            .map(|v| v.image_max_tokens as u32)
+            .unwrap_or(4096);
+        let doc_key = PdfDocCacheKey {
+            pdf_hash,
+            max_pages: max_pages as u32,
+            dpi,
+            max_toks,
+        };
+        if let Some(hit) = self.pdf_doc_cache_get(doc_key) {
+            eprintln!(
+                "[glimmer-vision] Cache HIT full PDF ({} pages, 0.0 ms pdftoppm+ViT)",
+                hit.len()
+            );
+            return Ok(hit);
+        }
+        let mut pages = Vec::with_capacity(raw_pages.len());
+        for item in raw_pages {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                bail!("request cancelled during PDF vision encoding");
+            }
+            match item {
                 PdfPageRaw::DigitalText { page, text } => {
                     pages.push(PdfPageContent::DigitalText { page, text });
                 }
@@ -2505,6 +2621,41 @@ impl GlimmerEngine {
 
             let n_commit = path.len();
             let accept = n_commit - 1;
+            // Zero-overhead env-gated Perf #2 diagnostic: measure top-16 target-token coverage on DDTree rejections!
+            static LOG_TOP16_COV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *LOG_TOP16_COV.get_or_init(|| {
+                std::env::var("GLIMMER_LOG_TOP16_COVERAGE")
+                    .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            }) {
+                use std::sync::atomic::AtomicU64;
+                static COV_STEPS: AtomicU64 = AtomicU64::new(0);
+                static COV_COMMITS: AtomicU64 = AtomicU64::new(0);
+                static COV_REJECTS: AtomicU64 = AtomicU64::new(0);
+                static COV_IN_TOP16: AtomicU64 = AtomicU64::new(0);
+                let st = COV_STEPS.fetch_add(1, Ordering::Relaxed) + 1;
+                let cm = COV_COMMITS.fetch_add(n_commit as u64, Ordering::Relaxed) + n_commit as u64;
+                let reject_depth = accept; // depth at which tree ended (bonus token is emitted_tokens[accept])
+                if reject_depth < max_offer.min(15) {
+                    let target_tok = emitted_tokens[accept];
+                    let in_top16 = self
+                        .dflash
+                        .as_ref()
+                        .is_some_and(|df| df.last_solo_top16(reject_depth).contains(&target_tok));
+                    let rj = COV_REJECTS.fetch_add(1, Ordering::Relaxed) + 1;
+                    let ht = if in_top16 {
+                        COV_IN_TOP16.fetch_add(1, Ordering::Relaxed) + 1
+                    } else {
+                        COV_IN_TOP16.load(Ordering::Relaxed)
+                    };
+                    if st % 16 == 0 {
+                        eprintln!(
+                            "[glimmer-perf2] steps={st} avg_tok_step={:.2} rejects={rj} target_in_top16={ht}/{rj} ({:.1}%)",
+                            cm as f64 / st as f64,
+                            100.0 * ht as f64 / rj as f64
+                        );
+                    }
+                }
+            }
             let need_compact = n_commit > 1 && !path.iter().enumerate().all(|(j, &p)| p == j);
             if need_compact {
                 self.compact_kv_slot_path(swa_slot, 0, pos, &path)?;
@@ -2731,9 +2882,21 @@ impl GlimmerEngine {
         let use_tree = self.opts.dflash_tree && !self.kv.swa_q8;
 
         if use_tree {
-            // --- v2.10.0 Batched Mini-DDTree for B = 2..4 (8/5/4 nodes/seq in ONE M=16 CUDA Graph!) ---
+            // --- v2.13.0 Dynamic 16-Row Batched Mini-DDTree + Shared Q-Tiled Global Q4 Attention! ---
             let t_dr = Instant::now();
             let temps: Vec<f32> = params_list.iter().map(|p| p.temperature).collect();
+            let max_nodes_per_seq: Vec<usize> = (0..b)
+                .map(|s| {
+                    if max_offers[s] == 0 {
+                        1
+                    } else {
+                        let room_ctx = self.kv.max_ctx.saturating_sub(positions[s]);
+                        let room_bt = block_tables[s].len() * crate::paged_kv::PAGE_SIZE
+                            - positions[s].min(block_tables[s].len() * crate::paged_kv::PAGE_SIZE);
+                        (16 - (b - 1)).min(room_ctx).min(room_bt).max(1)
+                    }
+                })
+                .collect();
             let trees = {
                 let df = self.dflash.as_mut().unwrap();
                 df.draft_trees_batched(
@@ -2744,6 +2907,7 @@ impl GlimmerEngine {
                     next_toks,
                     positions,
                     max_offers,
+                    &max_nodes_per_seq,
                     self.opts.dflash_tree_branch,
                     &self.ws.ws_wtmp,
                     &self.ws.logits_m16,
@@ -2759,6 +2923,7 @@ impl GlimmerEngine {
 
             let t_vf = Instant::now();
             let mut row_offsets = Vec::with_capacity(b);
+            let mut seq_lens = Vec::with_capacity(b);
             let mut pad_slots = [-1i32; 16];
             let mut pad_pos = [-1i32; 16];
             let mut pad_rope_pos = [-1i32; 16];
@@ -2767,7 +2932,6 @@ impl GlimmerEngine {
             let mut row_bts: Vec<&[i32]> = Vec::with_capacity(16);
             let mut row_tokens = Vec::with_capacity(16);
             let mut total_rows = 0usize;
-            let mut max_pos = 0i32;
             let mut max_bt_len = 1usize;
 
             for s in 0..b {
@@ -2776,6 +2940,7 @@ impl GlimmerEngine {
                 ensure!(total_rows + len_s <= 16, "batched dflash tree total rows > 16");
                 ensure!(positions[s] + len_s <= self.kv.max_ctx, "batched dflash tree pos > max_ctx");
                 row_offsets.push(start_r);
+                seq_lens.push(len_s);
                 max_bt_len = max_bt_len.max(block_tables[s].len());
                 for (j, node) in trees[s].nodes.iter().enumerate() {
                     let r = start_r + j;
@@ -2786,13 +2951,12 @@ impl GlimmerEngine {
                     pad_rope_pos[r] = (positions[s] + node.depth as usize) as i32;
                     pad_tree_base[r] = positions[s] as i32;
                     pad_tree_masks[r] = node.anc_mask;
-                    max_pos = max_pos.max(p);
                     row_bts.push(block_tables[s]);
                 }
                 total_rows += len_s;
             }
 
-            let use_tc_v2 = max_pos > 32_768;
+            let (tile_starts, tile_counts, _) = pack_batch_qtiles(&seq_lens);
             let use_graph = self.opts.use_cuda_graphs && max_bt_len <= BATCH_GRAPH_BT_STRIDE;
             let launch_b = if use_graph { 16 } else { total_rows };
             let bt_stride = if use_graph { BATCH_GRAPH_BT_STRIDE } else { max_bt_len };
@@ -2802,11 +2966,15 @@ impl GlimmerEngine {
             let rpos_bytes = unsafe { std::slice::from_raw_parts(pad_rope_pos.as_ptr() as *const u8, launch_b * 4) };
             let tbase_bytes = unsafe { std::slice::from_raw_parts(pad_tree_base.as_ptr() as *const u8, launch_b * 4) };
             let tmask_bytes = unsafe { std::slice::from_raw_parts(pad_tree_masks.as_ptr() as *const u8, launch_b * 4) };
+            let tstart_bytes = unsafe { std::slice::from_raw_parts(tile_starts.as_ptr() as *const u8, MAX_BATCH_QTILES * 4) };
+            let tcnt_bytes = unsafe { std::slice::from_raw_parts(tile_counts.as_ptr() as *const u8, MAX_BATCH_QTILES * 4) };
             self.ws.d_batch_slots.copy_from_host(slot_bytes, &self.stream)?;
             self.ws.d_batch_pos.copy_from_host(pos_bytes, &self.stream)?;
             self.ws.d_batch_rope_pos.copy_from_host(rpos_bytes, &self.stream)?;
             self.ws.d_batch_tree_base.copy_from_host(tbase_bytes, &self.stream)?;
             self.ws.d_tree_masks.copy_from_host(tmask_bytes, &self.stream)?;
+            self.ws.d_tile_row_start.copy_from_host(tstart_bytes, &self.stream)?;
+            self.ws.d_tile_row_count.copy_from_host(tcnt_bytes, &self.stream)?;
 
             if use_graph {
                 if !self.resident_bt_valid {
@@ -2829,11 +2997,11 @@ impl GlimmerEngine {
                         cached.extend_from_slice(bt);
                     }
                 }
-                let key = (16, abl_on, use_tc_v2, true, true);
+                let key = (16, abl_on, false, true, true);
                 if !self.batched_graphs.contains_key(&key) {
                     self.stream.sync()?;
                     let exec = CudaGraphExec::capture(&self.stream, || {
-                        self.record_batched_decode_forward(16, BATCH_GRAPH_BT_STRIDE, abl_on, use_tc_v2, true, true)
+                        self.record_batched_decode_forward(16, BATCH_GRAPH_BT_STRIDE, abl_on, false, true, true)
                     })?;
                     self.batched_graphs.insert(key, exec);
                 }
@@ -2846,7 +3014,7 @@ impl GlimmerEngine {
                 }
                 let bt_bytes = unsafe { std::slice::from_raw_parts(flat_bt.as_ptr() as *const u8, flat_bt.len() * 4) };
                 self.ws.d_batch_bt.copy_from_host(bt_bytes, &self.stream)?;
-                self.record_batched_decode_forward(total_rows, max_bt_len, abl_on, use_tc_v2, true, true)?;
+                self.record_batched_decode_forward(total_rows, max_bt_len, abl_on, false, true, true)?;
             }
 
             let any_full_logits = (0..b).any(|s| {
@@ -2961,7 +3129,6 @@ impl GlimmerEngine {
         let mut pad_pos = [-1i32; 16];
         let mut row_bts: Vec<&[i32]> = Vec::with_capacity(16);
         let mut total_rows = 0usize;
-        let mut max_pos = 0i32;
         let mut max_bt_len = 1usize;
 
         let mut row_tokens = Vec::with_capacity(16);
@@ -2979,22 +3146,24 @@ impl GlimmerEngine {
                 let tok = if j == 0 { next_toks[s] } else { all_proposals[s][j - 1].token };
                 row_tokens.push(tok);
                 pad_slots[r] = swa_slots[s] as i32;
-                let p = (positions[s] + j) as i32;
-                pad_pos[r] = p;
-                max_pos = max_pos.max(p);
+                pad_pos[r] = (positions[s] + j) as i32;
                 row_bts.push(block_tables[s]);
             }
             total_rows += len_s;
         }
 
-        let use_tc_v2 = max_pos > 32_768;
+        let (tile_starts, tile_counts, _) = pack_batch_qtiles(&row_lens);
         let use_graph = self.opts.use_cuda_graphs && max_bt_len <= BATCH_GRAPH_BT_STRIDE;
         let launch_b = if use_graph { 16 } else { total_rows };
         self.upload_embeddings(&row_tokens, None, launch_b)?;
         let slot_bytes = unsafe { std::slice::from_raw_parts(pad_slots.as_ptr() as *const u8, launch_b * 4) };
         let pos_bytes = unsafe { std::slice::from_raw_parts(pad_pos.as_ptr() as *const u8, launch_b * 4) };
+        let tstart_bytes = unsafe { std::slice::from_raw_parts(tile_starts.as_ptr() as *const u8, MAX_BATCH_QTILES * 4) };
+        let tcnt_bytes = unsafe { std::slice::from_raw_parts(tile_counts.as_ptr() as *const u8, MAX_BATCH_QTILES * 4) };
         self.ws.d_batch_slots.copy_from_host(slot_bytes, &self.stream)?;
         self.ws.d_batch_pos.copy_from_host(pos_bytes, &self.stream)?;
+        self.ws.d_tile_row_start.copy_from_host(tstart_bytes, &self.stream)?;
+        self.ws.d_tile_row_count.copy_from_host(tcnt_bytes, &self.stream)?;
 
         if use_graph {
             if !self.resident_bt_valid {
@@ -3021,11 +3190,11 @@ impl GlimmerEngine {
                     cached.extend_from_slice(bt);
                 }
             }
-            let key = (16, abl_on, use_tc_v2, true, false);
+            let key = (16, abl_on, false, true, false);
             if !self.batched_graphs.contains_key(&key) {
                 self.stream.sync()?;
                 let exec = CudaGraphExec::capture(&self.stream, || {
-                    self.record_batched_decode_forward(16, BATCH_GRAPH_BT_STRIDE, abl_on, use_tc_v2, true, false)
+                    self.record_batched_decode_forward(16, BATCH_GRAPH_BT_STRIDE, abl_on, false, true, false)
                 })?;
                 self.batched_graphs.insert(key, exec);
             }
@@ -3038,7 +3207,7 @@ impl GlimmerEngine {
             }
             let bt_bytes = unsafe { std::slice::from_raw_parts(flat_bt.as_ptr() as *const u8, flat_bt.len() * 4) };
             self.ws.d_batch_bt.copy_from_host(bt_bytes, &self.stream)?;
-            self.record_batched_decode_forward(total_rows, max_bt_len, abl_on, use_tc_v2, true, false)?;
+            self.record_batched_decode_forward(total_rows, max_bt_len, abl_on, false, true, false)?;
         }
 
         // 3. Read back Top-64 for all `total_rows` ONLY when no sequence needs full host logits
@@ -3338,14 +3507,18 @@ impl GlimmerEngine {
                 match &self.kv.layers[il] {
                     LayerKv::Swa(s) => self.dispatch_swa_batched_tree(s, b_i32, use_tree),
                     LayerKv::Global(g) => {
-                        if use_tree {
-                            rt_global_decode_q4_paged_batched_tree(
+                        if record_taps {
+                            rt_global_decode_q4_paged_batched_qtiled(
                                 &self.stream, &self.ws.q, &self.ws.k, &self.ws.v,
                                 &g.k_qs, &g.k_sc, &g.v_qs, &g.v_sc,
                                 &self.ws.part_o, &self.ws.part_m, &self.ws.part_l, &self.ws.attn_out,
                                 &self.ws.d_batch_bt, bt_stride as i32, &self.ws.d_batch_pos,
-                                Some(&self.ws.d_batch_tree_base), Some(&self.ws.d_tree_masks),
-                                b_i32, self.kv.max_ctx as i32, use_tc_v2,
+                                if use_tree { Some(&self.ws.d_batch_tree_base) } else { None },
+                                if use_tree { Some(&self.ws.d_tree_masks) } else { None },
+                                &self.ws.d_tile_row_start,
+                                &self.ws.d_tile_row_count,
+                                MAX_BATCH_QTILES as i32,
+                                b_i32, self.kv.max_ctx as i32,
                             )
                         } else {
                             rt_global_decode_q4_paged_batched(
@@ -4974,5 +5147,32 @@ mod tests {
         let (mapped_arc, off) = vmap.get(&exp[1]).unwrap();
         assert!(Arc::ptr_eq(mapped_arc, &emb), "vision_map must share Arc without cloning f32 buffer");
         assert_eq!(*off, 0);
+    }
+
+    #[test]
+    fn pack_batch_qtiles_covers_all_dynamic_b2_b4_partitions_within_max_tiles() {
+        for seq_lens in [
+            vec![8, 8],
+            vec![11, 5],
+            vec![15, 1],
+            vec![6, 5, 5],
+            vec![8, 7, 1],
+            vec![4, 4, 4, 4],
+            vec![13, 1, 1, 1],
+        ] {
+            let total: usize = seq_lens.iter().sum();
+            let (starts, counts, n_tiles) = pack_batch_qtiles(&seq_lens);
+            assert!(n_tiles <= MAX_BATCH_QTILES);
+            let mut covered = 0usize;
+            for i in 0..n_tiles {
+                assert_eq!(starts[i] as usize, covered);
+                assert!(counts[i] >= 1 && counts[i] <= 8);
+                covered += counts[i] as usize;
+            }
+            for i in n_tiles..MAX_BATCH_QTILES {
+                assert_eq!(counts[i], 0);
+            }
+            assert_eq!(covered, total);
+        }
     }
 }

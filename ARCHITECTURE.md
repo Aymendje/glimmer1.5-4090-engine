@@ -1,7 +1,7 @@
 # `glimmer1.5-4090-engine` — Technical Architecture & Engineering Reference
 
-> **Version**: `v2.11.1`  
-> **Scope**: Complete technical blueprint of every kernel, memory layout, speculative decoding algorithm, KV cache invariant, streaming subsystem, benchmark methodology, and lessons learned from Cycles 0–5 + `v2.11.x`. Designed so development can resume months later with zero lost context.
+> **Version**: `v2.13.0`  
+> **Scope**: Complete technical blueprint of every kernel, memory layout, speculative decoding algorithm, KV cache invariant, streaming subsystem, benchmark methodology, and lessons learned from Cycles 0–5 + `v2.11.x`–`v2.13.0`. Designed so development can resume months later with zero lost context.
 
 ---
 
@@ -79,7 +79,7 @@ Every architectural decision obeys four non-negotiable invariants:
 - **`exl3.rs`**: Zero-copy `memmap2` reader for `dense.exl3` + JSON tensor inventory (`Exl3Inventory`, `Exl3Blob`, `Exl3TensorSlices`: `trellis`, `suh`, `svh`, `mcg`, `mul1`).
 - **`gguf.rs`**: Zero-copy `mmap` GGUF v3 parser + exact CPU dequantizers (`Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_XS`, `BF16`, `F16`, `F32`) used for loading embeddings, norms, DFlash 2 selector, and ViT metadata.
 - **`tokenizer.rs`**:
-  - GPT-2 byte-level BPE encoder (`fancy_regex`) + **flat O(1) raw byte pool** (`token_bytes_pool: Vec<u8>`, `id_byte_spans: Vec<(u32, u32)>`) so `token_bytes(id) -> Option<&[u8]>` allocates nothing and takes ~2 ns.
+  - GPT-2 byte-level BPE encoder (`fancy_regex`) with automatic `LLAMA_VOCAB_PRE_TYPE_GPT4O` (`o200k`, `\p{N}{1,3}`) recovery whenever a `llama4` / `gpt-4o` / `museglimmer` pack's `tokenizer.json` carries a mismatched `QWEN35` single-digit fallback regex + **flat O(1) raw byte pool** (`token_bytes_pool: Vec<u8>`, `id_byte_spans: Vec<(u32, u32)>`) so `token_bytes(id) -> Option<&[u8]>` allocates nothing and takes ~2 ns.
   - **`Utf8TokenDecoder`**: Stateful incremental UTF-8 decoder holding valid incomplete 1–3 byte suffixes across BPE token boundaries until continuation bytes arrive; emits `U+FFFD` only on genuinely ill-formed byte subsequences (`e.error_len().is_some()`) or when explicitly flushed before special tokens / EOF. Prevents multi-token characters (`☐`, `☑`, `✅`, `🚀`, `🎉`) from breaking into ``.
   - **`render_glimmer_chat_prompt`**: Verbatim Muse Glimmer 1.5 chat template supporting `reasoning_effort` (`off`/`low`/`medium`/`high`/`xhigh`), consecutive leading `system`/`developer` message merging, multimodal image/video placeholders, and Meta ATEM tool declarations (`<atem:function_calls>` / `<atem:invoke>` / `<atem:parameter>`).
   - **`GlimmerStreamParser`**: Owns `Utf8TokenDecoder`, separates `to=self` (`StreamDelta::Reasoning`), `to=user`/`to=commentary` (`StreamDelta::Content`), and `to=<tool>` (live incremental `StreamDelta::ToolCall` JSON argument deltas!), handles UTF-8-boundary-safe stop-sequence holdback (`pending_content`), and guarantees identical output between streaming deltas and `finalize()`.
@@ -126,14 +126,16 @@ Muse Glimmer 1.5's `32:2` GQA (`16` query heads per KV head) maps natively onto 
   - `rt_swa_prefill_f16_qtiled_kernel`: Q-tiled FlashAttention prefill.
   - `rt_swa_verify_f16_qtiled_splitk_kernel`: Split-K `Br=8` Q-tiled verify with `ldmatrix.x4.trans`, empty-split `part_O` skip, and **16-bit DDTree ancestor bitmask** (`anc_mask[16]`). Runs all 39L at full 2048 window in **`0.565–1.27 ms`**.
   - `rt_swa_decode_batched_splitk_f16_kernel`: GQA-16 TC batched decode for `B=2..16` with `ldmatrix.x4.trans`, `S=8/16`, empty-split skip.
-  - `rt_swa_compact_f16_kernel`: Race-free register-staged compaction of accepted DDTree branch positions back into contiguous ring slots.
+  - `rt_swa_compact_f16_all_layers_kernel` (and `rt_swa_compact_f16_kernel`): Fused 1-launch all-39-layer register-staged compaction using a 1 KiB static device pointer table (replaces 39 per-layer launches).
   - Optional `*_q8_kernel` equivalents exist if `GLIMMER_SWA_Q8=1` is explicitly enabled.
 - **13 Global NoPE Layers (128B-aligned Planar `uint4` `Q4_0`, 64-token pages)**:
   - Storage layout: `k_qs`/`v_qs` `[2, max_ctx, 4]` of `uint4` (16 B = 32 nibbles) + `k_sc`/`v_sc` `[2, max_ctx, 4]` of `fp16` (2 B scale) = `72 B/head` = `3,744 B/tok` across 13 layers = **`3.656 GiB` at `1,048,576` tokens**.
   - `rt_global_prefill_q4_paged_qtiled_kernel`: **Q-in-registers** (32 regs/warp, zero `smem_Q`) + `T_TILE=32` cooperative 256-thread K/V dequant -> bit-identical (`max_diff = 0.0`) and 1.33× faster at 100K ctx.
   - `rt_global_verify_q4_paged_qtiled_splitk_kernel`: Split-K `Br=8, S=32` paged verify with `ldmatrix.x4.trans`, empty-split skip, and DDTree `anc_mask` (`+3.56 ms` at 101K ctx over short ctx).
-  - `rt_global_decode_q4_paged_batched_v2_tc_kernel`: GQA-16 `mma.m16n8k16` batched decode across 64-token block tables (`772.4 GB/s` = 86% GDDR6X peak at 1M ctx!).
-  - `rt_global_compact_q4_paged_kernel`: Race-free register-staged compaction for accepted DDTree branches across page boundaries.
+  - `rt_global_decode_q4_paged_batched_qtiled_kernel<32>`: **Shared Q-tiled Split-K Global Q4 Batched Attention** (`__launch_bounds__(256, 2)`, exact `128` regs, `0` spill, `17,408 B` smem → **2 CTAs/SM = 1 wave** across `B=2..4`, up to `MAX_BATCH_QTILES=6` tiles of `<=8` rows sharing each sequence's Q4 KV scan across all rows of its mini-tree). Unified across all context lengths `1..1M` (cuts batched DFlash graph count in half) and boosts 42K `B=4` throughput by **`+14.3%`** (`188.4 → 215.4 tok/s`).
+  - `rt_global_decode_q4_paged_batched_v2_tc_kernel`: GQA-16 `mma.m16n8k16` batched decode across 64-token block tables for non-speculative `B=2..16` (`772.4 GB/s` = 86% GDDR6X peak at 1M ctx!).
+  - `rt_global_compact_q4_paged_all_layers_kernel`: Fused 1-launch all-13-layer register-staged compaction across page boundaries (cutting total compaction from 52 launches to **2 launches**).
+  - Coalesced plane-major page park/restore (`rt_transfer_pages_plane_coalesced`, `GKP5`/`GKP6`): coalesces contiguous physical-page runs per KV plane into bulk PCIe 4.0 DMA transfers (reducing 100K-ctx page offload from ~163K micro-copies to ~104 bulk DMAs).
 
 ### 4.4 Fused Elementwise & `.abl2` Kernels (`kernels/runtime_ops.cu`, `abl.rs`)
 
@@ -164,9 +166,9 @@ Instead of drafting only a single linear 15-token chain, DDTree builds a **topol
 3. **Exact Lossless Verification**:
    - **Greedy (`temp == 0`)**: Walks the tree matching exact target `argmax` at each depth; appends 1 exact bonus token from the final matched node.
    - **Sampled (`temp > 0`)**: Performs proven **TVD = 0 multi-child max-coupling** across distinct sibling branches at each tree node — accepting each distinct child $x_j$ with exact target probability $p(x_j)$ and, on a miss, drawing from the target distribution restricted to the complement $V \setminus C$ — guaranteeing the exact same output distribution as plain target sampling.
-4. **Batched `B=2..4` Mini-DDTree**: Active concurrent slots share the 4 DFlash tap slots and run batched tree drafting + verification.
-5. **Race-free KV & Tap Compaction**: After selecting the winning path of length `L`, `rt_swa_compact_f16_kernel`, `rt_global_compact_q4_paged_kernel`, and `df_compact_taps_kernel` compact the non-contiguous tree node indices into `[pos .. pos + L)` via register staging (safe even when source and destination ranges overlap).
-6. **Adaptive Cooldown (`GLIMMER_ADAPTIVE_SPEC=1`)**: Tracks per-job rolling EMA `spec_ema_tok_per_step`; temporarily skips drafting when `room_gen <= 1` or on uncompressible stretches where speculation yield drops near `1.0`, avoiding wasted draft latency and tap resyncs.
+4. **Dynamic 16-Row Joint-Frontier Batched Mini-DDTree (`B=2..4`, `allocate_joint_trees`)**: Active concurrent slots share the 4 DFlash tap slots and run a joint-frontier allocator across all `16` verification rows: 1 root per sequence + 1-child fairness floor + global best-first calibrated cumulative probability expansion up to 16 rows. Reclaims the previously wasted 16th row at `B=3`, donates unused rows from near-EOS or `spec_cooldown` requests to active neighbors, dynamically sizes KV pages (`16 - (b - 1)`), and skips the drafter entirely when no active request can draft.
+5. **Race-free Fused 2-Launch KV & Tap Compaction**: After selecting the winning path of length `L`, `rt_swa_compact_f16_all_layers_kernel` (1 launch for all 39 SWA layers), `rt_global_compact_q4_paged_all_layers_kernel` (1 launch for all 13 Global layers), and `df_compact_taps_kernel` compact the non-contiguous tree node indices into `[pos .. pos + L)` via register staging (safe even when source and destination ranges overlap).
+6. **Adaptive Cooldown & Top-16 Coverage Diagnostic (`GLIMMER_ADAPTIVE_SPEC=1`, `GLIMMER_LOG_TOP16_COVERAGE`)**: Tracks per-job rolling EMA `spec_ema_tok_per_step`; temporarily skips drafting (or donates rows to batched peers) when `room_gen <= 1` or on uncompressible stretches where speculation yield drops near `1.0`. Includes a zero-overhead `OnceLock`-gated diagnostic (`GLIMMER_LOG_TOP16_COVERAGE=1`) measuring how often rejected DDTree targets appear in the drafter's top-16 candidate set.
 
 ---
 
@@ -184,7 +186,8 @@ Furthermore, every Radix page hash chains both token IDs, 128-bit `MediaSpanIden
 ### Hardened Sampling, Verification & Persistence (`v2.12.0`)
 - **Unified Exact Sampler & Verifier**: Penalties (unbounded host counts), `logit_bias`, and JSON/ATEM FSM guards always apply across the full unpermuted vocabulary *before* `top_k` / `min_p` / `top_p` truncation; `top_k == 0` evaluates the full vocabulary; ties break deterministically by smallest token ID; and DFlash tree/sequence verifiers update branch-local penalty counts immediately on each emitted token within a step. Fast GPU argmax / Top-64 paths still trigger automatically when no penalties, bias, guards, logprobs, or `top_k == 0 / > 64` are active.
 - **Zero-Copy Vision Embeddings & Combined Cache Budget**: `EncodedMediaChunk.embeddings` is `Arc<Vec<f32>>` shared zero-copy across caches, streaming history, and `VisionEmbeddingMap`; `vision_cache` and `pdf_doc_cache` share one deduplicated byte budget and skip oversized entries without evicting warm entries.
-- **Versioned Fingerprinted Atomic Snapshots (`GKV3`/`GKV4`, `GKP3`/`GKP4`)**: Persisted `.kvslot` and `.kvpaged` snapshots validate a model/layout `config_fingerprint` (`n_layers`, `d_model`, `d_ff`, `vocab_size`, `swa_pattern`, `swa_window`, `max_ctx`, `swa_ring`, `swa_q8`) and write atomically via `.tmp` + `fsync` + `rename`.
+- **Versioned Fingerprinted Atomic Snapshots (`GKV3`/`GKV4`, `GKP5`/`GKP6`)**: Persisted `.kvslot` and `.kvpaged` snapshots validate a model/layout `config_fingerprint` (`n_layers`, `d_model`, `d_ff`, `vocab_size`, `swa_pattern`, `swa_window`, `max_ctx`, `swa_ring`, `swa_q8`), store plane-major coalesced Global Q4 pages (`GKP5`/`GKP6`), and write atomically via `.tmp` + `fsync` + `rename`.
+- **Fast-Finish Pooled SWA Recycling (`swa_pinned_pool`, cap 16)**: On completion, `finalize_active_job` flushes UTF-8/logprobs and emits `JobEvent::Finished` **before** snapshotting the SWA ring into a pooled pinned DDR4 buffer and recycling any evicted/replaced buffer back into `swa_pinned_pool`, cutting last-token-to-`Finished` SSE tail latency from `58.5 ms → 0.04 ms` (`1,463×`) and boosting `B=16` end-to-end throughput by **`+33–36%`** (`450 → 599–607 tok/s`).
 - **DFlash Slot Isolation**: Newly acquired or resynced DFlash 2 drafter slots clear their ring and pass `d_min_pos` / `d_seq_min_pos` into non-causal drafter attention kernels so stale K/V from prior sessions can never be read.
 
 ### Multi-Tier Transfer Paths
@@ -217,6 +220,7 @@ Furthermore, every Radix page hash chains both token IDs, 128-bit `MediaSpanIden
   6. **Streaming & Finalization**: Feeds every generated token through `job.parser.push_token_id(tok, tokenizer)` (stateful UTF-8) and `job.parser.flush_all()` at finish.
 
 ### Multimodal & Document Pipeline (`vision.rs`, `scheduler.rs`)
+- **Non-Blocking Async CPU Ingest (`IngestConfig`, `Semaphore(4)` + `spawn_blocking`)**: Requests requiring network URL fetches (`curl --proto =http,https --proto-redir =http,https`), image decoding, PDF text/raster extraction (`pdftotext`/`pdftoppm`), Office XML unzipping, video frame demuxing (`ffmpeg`), or STT offload run off the GPU scheduler thread on bounded CPU workers before handing preprocessed media to the GPU (`PreprocessedMedia`), while plain-text chat and pre-encoded stream frames bypass async ingest with zero overhead. Eliminates 100% of network/CPU decode stalls on concurrent text SSE streams (`2,044.8 ms → 528.8 ms` max ITL during a 1.5 s slow HTTP image fetch).
 - **Images**: Base64 `data:` URIs and HTTP(S) URLs, up to `image_max_tokens=4096` (~185 DPI native OCR).
 - **Hybrid Digital + Scanned PDFs (`pdf_max_pages=128`, `pdf_dpi=185`)**: Runs `pdftotext` per page; dense text pages pass directly as zero-vision text tokens, while scanned/sparse/image-heavy pages rasterize via `pdftoppm` and encode via the 50L ViT. Cached at both document level (`pdf_doc_cache`) and per-page vision LRU (`2 GiB` DDR4, keyed by content hash + DPI + max_tokens).
 - **Office Documents**: Native `.docx`, `.xlsx`, `.pptx` extraction via `unzip` XML parsing (`extract_office_document_text`).
@@ -246,6 +250,8 @@ Recording dead ends and subtle hardware findings prevents future sessions from r
 | **Hybrid `BM=64 + ks=2` for `M=33..64` (`GLIMMER_EXL3_BM32=2`)** | Slower than pure `BM=32` by **`+3.3 ms`** (`M=33..64`) and `+1.3 ms` on `B=16 avg_pf`. | **REJECTED (`BM32=1` locked).** `BM=32` keeps fused Hadamard-128 in smem without `ws_Z` DRAM traffic. |
 | **SWA `Q8_0` KV (`GLIMMER_SWA_Q8=1`)** | Saves `~731 MiB` VRAM at `B=16`, slight quality risk on edge-case long/needle prompts. | **DEFAULT OFF (`0`).** Quality over VRAM; `22,950 MiB` already leaves `1.6 GiB` headroom in FP16. |
 | **Further tuning `SWA M=16 Verify` or `Softcap+Top64`** | Already **`0.565 ms`** across 39L and **`0.039 ms`** respectively. | **AT SILICON ROOFLINE.** No meaningful wall-clock gain remains. |
+| **CPU Trigram Fork Reranking (`DForkTree`, Perf #2)** | Measured `GLIMMER_LOG_TOP16_COVERAGE=1`: `62.3%` target-in-top-16 on Rust (`4.69 tok/step`, `96/154` rejects), `54.5%` on prose (`2.92 tok/step`, `138/253` rejects), `57.5%` combined (`234/407`). | **SKIPPED (DATA-BACKED).** Because DFlash 2's bilinear selector already conditions on the immediate parent and `37.7%–45.5%` of rejects are outside top-16 altogether, grandparent trigram reranking cannot realistically reach the `4.98 tok/step` break-even once lookup overhead is counted. Zero-overhead `GLIMMER_LOG_TOP16_COVERAGE=1` diagnostic retained. |
+| **Unbounded register count in `rt_global_decode_q4_paged_batched_qtiled`** | Initial build compiled to `135 regs/thread` (7 over 128), capping Ada to `1 CTA/SM` (`2 waves` at `B=3..4`, regressing `B=4` verify by `+0.84 ms/step`). | **FIXED (`__launch_bounds__(256, 2)` + templated `SPLITS=32`).** Brought registers to exact `128`, `0` spills, `17,408 B` smem (`2 CTAs/SM` = 1 wave), cutting `B=4` verify by `-1.76 ms/step` (`+14.3%` at 42K). |
 | **Further tuning `Q6_K lm_head` or `EXL3 M=16`** | `Q6_K`: **`905.0 GB/s`** (90.5% of 1,008 GB/s); `EXL3 M=16`: **`865–874 GB/s`** (91–92% practical); solo verify (`21.08 ms`) is `7.55%` above the idealized GDDR6X weight-read floor (`~19.6 ms`). | **NEAR SILICON ROOFLINE.** Future speedups must come from higher acceptance per step, batched global KV sharing, or launch/ingest overhead reduction rather than single-step weight-bandwidth micro-tweaks. |
 
 ### Subtle Bugs Already Squashed (Regression Watchlist)
@@ -253,10 +259,11 @@ Recording dead ends and subtle hardware findings prevents future sessions from r
 2. **2-frame `temporal_pair` patchify (`v2.11.0`)**: Frame 1 must convolve with `v.patch_embd.weight.1` (not frame 0's `pairs[0].0`).
 3. **Per-slot CUDA Graph VRAM creep (`v2.9.0`)**: Always keep dynamic `d_slot` indirection in `verify_paged_graphs` instead of multiplying 52-layer graph captures per SWA slot.
 4. **Top-K lane overflow (`v2.10.0`)**: Never drop refill-on-exhaustion in warp top-K kernels — skewed logits can put >8 global winners on a single lane.
+5. **Pack `QWEN35` pre-tokenizer fallback on `llama4` packs (`v2.13.0`)**: Some converted Muse Glimmer 1.5 `tokenizer.json` files set `"pre": "llama4"` while erroneously embedding `QWEN35`'s single-digit `\p{N}` regex, causing multi-digit strings like `TITANIUM-9944` to tokenize out-of-distribution (`9, 9, 4, 4`). `glimmer-core/src/tokenizer.rs` detects this combination and automatically switches to upstream `llama.cpp`'s `LLAMA_VOCAB_PRE_TYPE_GPT4O` (`o200k`, `\p{N}{1,3}`).
 
 ---
 
-## 10. Evolution Timeline (`v1.0` → `v2.11.1`)
+## 10. Evolution Timeline (`v1.0` → `v2.13.0`)
 
 | Version | Major Milestone | Key Measurable Result |
 |---|---|---|
@@ -270,6 +277,7 @@ Recording dead ends and subtle hardware findings prevents future sessions from r
 | `v2.11.0` | **Push Vision Streaming** (`WS /v1/stream/vision` + HTTP MCP API), CPU `8×6` tile-diff (`1.6 ms`), `temporal_pair`, **Sub-Prefix SWA Ring Reuse** | Live WS query prefill `429 → 54 ms` (`86 ms` total latency), 4p PDF `3.48 → 2.08 s` |
 | `v2.11.1` | Flat O(1) `token_bytes` + stateful `Utf8TokenDecoder` across streaming, `finalize()`, JSON/ATEM FSMs, logprobs, and CLI | Zero `U+FFFD` on multi-token checkboxes & 4-byte emoji (`17/17` unit tests + live 5/5 pass) |
 | `v2.12.0` | Phase 1 Correctness & Safety Hardening: unified exact sampler/verifier (intra-step penalties, guards-before-top-k, `top_k=0`, tie-breaking), `earliest_valid_pos` SWA invariant, 128-bit `MediaSpanIdentity`, zero-copy `Arc` vision embeddings, homogeneous ABL batching, DFlash `d_min_pos` slot isolation, nullable/union/`$ref` JSON Schema FSM, byte-aligned multi-token logprobs, non-panicking ROI + `clear_gen`, `GKP3`/`GKP4` fingerprinted atomic snapshots, exact prefill default ON | Full workspace unit test suite (including all 11 regression probes) green + zero precision or VRAM regression |
+| `v2.13.0` | Phase 2 Ranked Performance Upgrades & Tokenizer Fix: Shared Q-tiled Split-K Global Q4 batched attention (`128 regs`, `0 spill`, 1 wave), dynamic 16-row joint-frontier batched DDTree + cooldown donation, 2-launch fused all-layer KV compaction, coalesced plane-major page offload (`GKP5`/`GKP6`), fast-finish pooled SWA recycling (`swa_pinned_pool` cap 16), non-blocking async CPU multimodal ingest workers (`Semaphore(4)`), `GLIMMER_LOG_TOP16_COVERAGE` Perf #2 diagnostic, and `LLAMA_VOCAB_PRE_TYPE_GPT4O` (`o200k`) pre-tokenizer recovery for `llama4` packs | `B=16` **`+33–36%`** (`599–607 tok/s`), 42K `B=4` **`+14.3%`** (`215.4 tok/s`), 100.6K `B=4` **`368.6 tok/s`** agg dec, asym `B=3` **`+7.5–9.0%`** (`305 tok/s`), SSE finish tail **`1,463×`** (`58.5 → 0.04 ms`), concurrent image-fetch max ITL **`3.87×`** (`2,045 → 529 ms`), idle VRAM `22,946 MiB` (`35/35` unit tests) |
 
 ---
 

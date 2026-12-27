@@ -1017,6 +1017,7 @@ async fn run_stream_inference(
         is_json_mode: is_json,
         started_in_user,
         pre_encoded_chunks,
+        preprocessed_media: Vec::new(),
         cancel,
         event_tx: ev_tx,
     };

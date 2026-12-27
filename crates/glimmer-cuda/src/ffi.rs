@@ -310,13 +310,34 @@ extern "C" {
         d_tree_base: *const c_int, d_tree_masks: *const u32,
         batch: c_int, max_ctx: c_int, use_tc_v2: c_int,
     ) -> c_int;
+    pub fn glimmer_rt_global_decode_q4_paged_batched_qtiled(
+        stream: *mut c_void, q: *const c_float, k: *const c_float, v: *const c_float,
+        k_qs: *mut c_void, k_sc: *mut c_void, v_qs: *mut c_void, v_sc: *mut c_void,
+        part_o: *mut c_float, part_m: *mut c_float, part_l: *mut c_float, o: *mut c_float,
+        d_block_tables: *const c_int, bt_stride: c_int, d_positions: *const c_int,
+        d_tree_base: *const c_int, d_tree_masks: *const u32,
+        d_tile_row_start: *const c_int, d_tile_row_count: *const c_int,
+        max_tiles: c_int, batch: c_int, max_ctx: c_int,
+    ) -> c_int;
     pub fn glimmer_rt_swa_compact_f16(
         stream: *mut c_void, k_ring: *mut c_void, v_ring: *mut c_void,
         d_path: *const c_int, n_commit: c_int, base_pos: c_int, swa_ring: c_int,
     ) -> c_int;
+    pub fn glimmer_rt_swa_compact_f16_all_layers(
+        stream: *mut c_void, d_k_rings: *const *mut c_void, d_v_rings: *const *mut c_void,
+        n_swa_layers: c_int, slot_idx: c_int, d_path: *const c_int, n_commit: c_int,
+        base_pos: c_int, swa_ring: c_int,
+    ) -> c_int;
     pub fn glimmer_rt_global_compact_q4_paged(
         stream: *mut c_void, k_qs: *mut c_void, k_sc: *mut c_void, v_qs: *mut c_void, v_sc: *mut c_void,
         d_block_table: *const c_int, d_path: *const c_int, n_commit: c_int, base_pos: c_int, max_ctx: c_int,
+    ) -> c_int;
+    pub fn glimmer_rt_global_compact_q4_paged_all_layers(
+        stream: *mut c_void,
+        d_k_qs_arr: *const *mut c_void, d_k_sc_arr: *const *mut c_void,
+        d_v_qs_arr: *const *mut c_void, d_v_sc_arr: *const *mut c_void,
+        n_glob_layers: c_int, d_block_table: *const c_int, d_path: *const c_int,
+        n_commit: c_int, base_pos: c_int, max_ctx: c_int,
     ) -> c_int;
     pub fn glimmer_rt_swa_attn_q8(
         stream: *mut c_void, q: *const c_float, k: *const c_float, v: *const c_float,

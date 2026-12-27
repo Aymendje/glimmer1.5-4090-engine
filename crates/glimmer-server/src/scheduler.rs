@@ -6,10 +6,11 @@ use glimmer_core::tokenizer::{
     ParsedGlimmerReply, StreamDelta, EOS_ID, EOT_ID,
 };
 use glimmer_runtime::{
-    extract_and_transcribe_video_audio, extract_office_document_text, transcribe_audio_bytes,
-    EncodedMediaChunk, GenerationStats, GlimmerEngine, JsonChannelGuard, MediaSpanIdentity,
-    OffloadedBuf, PagedKvPool, PdfPageContent, SampleParams, SamplingGuards, TokenLogprob,
-    ToolCallChannelGuard, VisionEmbeddingMap, MAX_DFLASH_SLOTS, PAGE_SIZE,
+    extract_and_transcribe_video_audio, extract_office_document_text, hash_bytes_128,
+    transcribe_audio_bytes, EncodedMediaChunk, GenerationStats, GlimmerEngine,
+    GlimmerVisionEncoder, JsonChannelGuard, MediaSpanIdentity, OffloadedBuf, PagedKvPool,
+    PdfPageContent, PdfPageRaw, SampleParams, SamplingGuards, TokenLogprob, ToolCallChannelGuard,
+    VisionEmbeddingMap, MAX_DFLASH_SLOTS, PAGE_SIZE,
 };
 use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
@@ -18,7 +19,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, Semaphore};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct HealthSnapshot {
@@ -102,6 +103,32 @@ pub enum JobEvent {
     Error(String),
 }
 
+/// Preprocessed multimodal payload produced OFF the GPU scheduler thread (`tokio::task::spawn_blocking`)
+/// so HTTP fetches, PDF rasterization, Office unzip, and audio STT never stall active text SSE ITL!
+pub enum PreprocessedMedia {
+    ImageBytes(Vec<u8>),
+    Pdf {
+        pdf_hash: u128,
+        max_pages: usize,
+        dpi: u32,
+        pages: Vec<PdfPageRaw>,
+    },
+    Video {
+        bytes: Vec<u8>,
+        transcript: Option<String>,
+    },
+}
+
+#[derive(Clone)]
+pub struct IngestConfig {
+    pub pdf_max_pages: usize,
+    pub pdf_dpi: u32,
+    pub stt_url: String,
+    pub stt_api_key: Option<String>,
+    pub stt_model: String,
+    pub stt_language: String,
+}
+
 pub struct JobRequest {
     #[allow(dead_code)]
     pub slot_id: String,
@@ -119,6 +146,7 @@ pub struct JobRequest {
     pub is_json_mode: bool,
     pub started_in_user: bool,
     pub pre_encoded_chunks: Vec<EncodedMediaChunk>,
+    pub preprocessed_media: Vec<PreprocessedMedia>,
     pub cancel: Arc<AtomicBool>,
     pub event_tx: mpsc::UnboundedSender<JobEvent>,
 }
@@ -234,7 +262,19 @@ fn fetch_media_bytes(url: &str) -> Result<Vec<u8>> {
     }
     if url.starts_with("http://") || url.starts_with("https://") {
         let out = Command::new("curl")
-            .args(["-fsSL", "--max-time", "30", "--max-filesize", "104857600", "--", url])
+            .args([
+                "-fsSL",
+                "--proto",
+                "=http,https",
+                "--proto-redir",
+                "=http,https",
+                "--max-time",
+                "30",
+                "--max-filesize",
+                "104857600",
+                "--",
+                url,
+            ])
             .output()
             .context("failed to execute curl to fetch media URL")?;
         if !out.status.success() {
@@ -300,21 +340,309 @@ fn is_office_or_text_doc(bytes: &[u8], hint: &str) -> bool {
     false
 }
 
+fn request_needs_async_ingest(messages: &[ChatMessage]) -> bool {
+    for msg in messages {
+        if let Some(serde_json::Value::Array(arr)) = &msg.content {
+            for part in arr {
+                let ptype = part.get("type").and_then(|x| x.as_str()).unwrap_or("");
+                if matches!(
+                    ptype,
+                    "image"
+                        | "input_image"
+                        | "image_url"
+                        | "file"
+                        | "input_file"
+                        | "pdf_url"
+                        | "document"
+                        | "audio"
+                        | "input_audio"
+                        | "audio_url"
+                        | "video"
+                        | "input_video"
+                        | "video_url"
+                ) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn preprocess_messages_blocking(
+    messages: Vec<ChatMessage>,
+    cfg: &IngestConfig,
+    cancel: &AtomicBool,
+) -> Result<(Vec<ChatMessage>, Vec<PreprocessedMedia>)> {
+    let mut rewritten = Vec::with_capacity(messages.len());
+    let mut media_out: Vec<PreprocessedMedia> = Vec::new();
+
+    for mut msg in messages {
+        if cancel.load(Ordering::Relaxed) {
+            bail!("request cancelled during media preprocessing");
+        }
+        if let Some(serde_json::Value::Array(arr)) = &msg.content {
+            let mut new_parts = Vec::with_capacity(arr.len());
+            for part in arr {
+                if cancel.load(Ordering::Relaxed) {
+                    bail!("request cancelled during media preprocessing");
+                }
+                let ptype = part.get("type").and_then(|x| x.as_str()).unwrap_or("");
+                match ptype {
+                    "image" | "input_image" | "image_url" | "file" | "input_file" | "pdf_url" | "document" => {
+                        let url = extract_media_url(part).context("missing media URL in image/file part")?;
+                        let hint = extract_filename_hint(part, &url);
+                        let bytes = fetch_media_bytes(&url)?;
+                        let is_pdf = url.starts_with("data:application/pdf")
+                            || ptype == "pdf_url"
+                            || hint.to_lowercase().ends_with(".pdf")
+                            || bytes.starts_with(b"%PDF-");
+                        if is_pdf {
+                            let pdf_hash = hash_bytes_128(&bytes);
+                            let rx = GlimmerVisionEncoder::spawn_pdf_hybrid_pipeline(
+                                bytes,
+                                cfg.pdf_max_pages,
+                                cfg.pdf_dpi,
+                            );
+                            let mut pages = Vec::new();
+                            for item in rx {
+                                if cancel.load(Ordering::Relaxed) {
+                                    bail!("request cancelled during PDF rasterization");
+                                }
+                                pages.push(item?);
+                            }
+                            let idx = media_out.len();
+                            media_out.push(PreprocessedMedia::Pdf {
+                                pdf_hash,
+                                max_pages: cfg.pdf_max_pages,
+                                dpi: cfg.pdf_dpi,
+                                pages,
+                            });
+                            new_parts.push(serde_json::json!({
+                                "type": "preprocessed_media",
+                                "index": idx
+                            }));
+                        } else if (ptype == "file" || ptype == "input_file" || ptype == "document")
+                            && is_office_or_text_doc(&bytes, &hint)
+                        {
+                            let extracted = extract_office_document_text(&bytes, &hint)?;
+                            let label = if hint.len() <= 80 && !hint.starts_with("data:") {
+                                hint
+                            } else {
+                                "attachment".to_string()
+                            };
+                            new_parts.push(serde_json::json!({
+                                "type": "text",
+                                "text": format!("\n[Document: {label}]\n{extracted}\n")
+                            }));
+                        } else {
+                            let idx = media_out.len();
+                            media_out.push(PreprocessedMedia::ImageBytes(bytes));
+                            new_parts.push(serde_json::json!({
+                                "type": "preprocessed_media",
+                                "index": idx
+                            }));
+                        }
+                    }
+                    "audio" | "input_audio" | "audio_url" => {
+                        let (bytes, ext_hint) = if let Some(ia) = part.get("input_audio") {
+                            let b64 = ia
+                                .get("data")
+                                .and_then(|v| v.as_str())
+                                .context("missing input_audio.data")?;
+                            let fmt = ia.get("format").and_then(|v| v.as_str()).unwrap_or("wav");
+                            let cleaned: String = b64.chars().filter(|c| !c.is_whitespace()).collect();
+                            let decoded = base64::engine::general_purpose::STANDARD
+                                .decode(cleaned)
+                                .context("invalid base64 input_audio.data")?;
+                            (decoded, fmt.to_string())
+                        } else {
+                            let url = extract_media_url(part).context("missing audio_url in audio part")?;
+                            let hint = extract_filename_hint(part, &url);
+                            let ext = if hint.contains("mp3") || hint.contains("mpeg") {
+                                "mp3"
+                            } else if hint.contains("ogg") || hint.contains("opus") {
+                                "ogg"
+                            } else if hint.contains("m4a") || hint.contains("mp4") {
+                                "m4a"
+                            } else if hint.contains("flac") {
+                                "flac"
+                            } else if hint.contains("webm") {
+                                "webm"
+                            } else {
+                                "wav"
+                            };
+                            (fetch_media_bytes(&url)?, ext.to_string())
+                        };
+                        let transcript = transcribe_audio_bytes(
+                            &bytes,
+                            &ext_hint,
+                            &cfg.stt_url,
+                            cfg.stt_api_key.as_deref(),
+                            &cfg.stt_model,
+                            &cfg.stt_language,
+                        )?;
+                        new_parts.push(serde_json::json!({
+                            "type": "text",
+                            "text": format!("\n[Audio Transcript]\n{transcript}\n")
+                        }));
+                    }
+                    "video" | "input_video" | "video_url" => {
+                        let url = extract_media_url(part).context("missing video_url.url in video part")?;
+                        let bytes = fetch_media_bytes(&url)?;
+                        let transcript = if !cfg.stt_url.is_empty() {
+                            match extract_and_transcribe_video_audio(
+                                &bytes,
+                                &cfg.stt_url,
+                                cfg.stt_api_key.as_deref(),
+                                &cfg.stt_model,
+                                &cfg.stt_language,
+                            ) {
+                                Ok(t) => t,
+                                Err(e) => {
+                                    eprintln!("[glimmer-audio] Video audio STT skipped (visual frames intact): {e}");
+                                    None
+                                }
+                            }
+                        } else {
+                            None
+                        };
+                        let idx = media_out.len();
+                        media_out.push(PreprocessedMedia::Video { bytes, transcript });
+                        new_parts.push(serde_json::json!({
+                            "type": "preprocessed_media",
+                            "index": idx
+                        }));
+                    }
+                    _ => new_parts.push(part.clone()),
+                }
+            }
+            msg.content = Some(serde_json::Value::Array(new_parts));
+        }
+        rewritten.push(msg);
+    }
+    Ok((rewritten, media_out))
+}
+
+/// Stage-1 asynchronous multimodal ingest OFF the GPU scheduler thread (v2.13.0 Perf #5)!
+/// Runs HTTP fetches, base64 decoding, Office `unzip`, audio/video STT, and hybrid PDF CPU
+/// rasterization on a bounded blocking worker pool (`sem`) so slow network/PDF I/O NEVER
+/// stalls active text SSE inter-token latency! Zero overhead for plain-text requests.
+pub async fn preprocess_job_media(
+    job: &mut JobRequest,
+    cfg: &IngestConfig,
+    sem: &Arc<Semaphore>,
+) -> Result<()> {
+    if !request_needs_async_ingest(&job.messages) {
+        return Ok(());
+    }
+    let _permit = sem
+        .acquire()
+        .await
+        .map_err(|_| anyhow::anyhow!("ingest semaphore closed"))?;
+    let msgs = std::mem::take(&mut job.messages);
+    let cfg_owned = cfg.clone();
+    let cancel = Arc::clone(&job.cancel);
+    let (rewritten, media) = tokio::task::spawn_blocking(move || {
+        preprocess_messages_blocking(msgs, &cfg_owned, &cancel)
+    })
+    .await
+    .context("media preprocessing worker panicked")??;
+    job.messages = rewritten;
+    job.preprocessed_media = media;
+    Ok(())
+}
+
 fn prepare_multimodal_prompt(
     eng: &mut GlimmerEngine,
-    req: &JobRequest,
+    req: &mut JobRequest,
     cfg: &SchedulerConfig,
 ) -> Result<(Vec<u32>, VisionEmbeddingMap, Vec<MediaSpanIdentity>)> {
     let mut rewritten = Vec::with_capacity(req.messages.len() + 1);
     let mut chunks: Vec<EncodedMediaChunk> = Vec::new();
+    let mut pre_media: Vec<Option<PreprocessedMedia>> = req
+        .preprocessed_media
+        .drain(..)
+        .map(Some)
+        .collect();
 
     for msg in &req.messages {
         let mut m = msg.clone();
         if let Some(serde_json::Value::Array(arr)) = &msg.content {
             let mut new_parts = Vec::with_capacity(arr.len());
             for part in arr {
+                if req.cancel.load(Ordering::Relaxed) {
+                    bail!("request cancelled during multimodal GPU encoding");
+                }
                 let ptype = part.get("type").and_then(|x| x.as_str()).unwrap_or("");
                 match ptype {
+                    "preprocessed_media" => {
+                        let idx = part
+                            .get("index")
+                            .and_then(|v| v.as_u64())
+                            .context("missing index in preprocessed_media")? as usize;
+                        let item = pre_media
+                            .get_mut(idx)
+                            .and_then(|o| o.take())
+                            .context("preprocessed_media index out of bounds or already consumed")?;
+                        match item {
+                            PreprocessedMedia::ImageBytes(bytes) => {
+                                chunks.push(eng.encode_image_bytes(&bytes)?);
+                                new_parts.push(serde_json::json!({"type": "image"}));
+                            }
+                            PreprocessedMedia::Pdf { pdf_hash, max_pages, dpi, pages: raw_pages } => {
+                                let pages = eng.encode_pdf_raw_pages(
+                                    pdf_hash,
+                                    max_pages,
+                                    dpi,
+                                    raw_pages,
+                                    Some(&req.cancel),
+                                )?;
+                                for pg in pages {
+                                    match pg {
+                                        PdfPageContent::DigitalText { page, text } => {
+                                            new_parts.push(serde_json::json!({
+                                                "type": "text",
+                                                "text": format!("\n[PDF Page {page} (digital text)]\n{text}\n")
+                                            }));
+                                        }
+                                        PdfPageContent::EncodedImage { page, chunk } => {
+                                            new_parts.push(serde_json::json!({
+                                                "type": "text",
+                                                "text": format!("\n[PDF Page {page}]\n")
+                                            }));
+                                            new_parts.push(serde_json::json!({"type": "image"}));
+                                            chunks.push(chunk);
+                                        }
+                                    }
+                                }
+                            }
+                            PreprocessedMedia::Video { bytes, transcript } => {
+                                let vchunks = eng.encode_video_bytes(
+                                    &bytes,
+                                    cfg.video_max_frames,
+                                    cfg.video_fps,
+                                    cfg.video_scene_threshold,
+                                )?;
+                                let n = vchunks.len();
+                                for (ci, vc) in vchunks.into_iter().enumerate() {
+                                    new_parts.push(serde_json::json!({
+                                        "type": "video",
+                                        "chunk": ci,
+                                        "chunks": n,
+                                        "time": format!("{:.1}", vc.time_s)
+                                    }));
+                                    chunks.push(vc);
+                                }
+                                if let Some(t) = transcript {
+                                    new_parts.push(serde_json::json!({
+                                        "type": "text",
+                                        "text": format!("\n[Video Audio Transcript]\n{t}\n")
+                                    }));
+                                }
+                            }
+                        }
+                    }
                     "pre_encoded_image" => {
                         let idx = part
                             .get("index")
@@ -564,7 +892,7 @@ fn snapshot_health(
     HealthSnapshot {
         status: "ok",
         loaded: true,
-        engine: "glimmer1.5-4090-engine-v2.12.0",
+        engine: "glimmer1.5-4090-engine-v2.13.0",
         model: cfg.model_name.clone(),
         max_ctx: cfg.max_ctx,
         max_batch: cfg.max_batch,
@@ -676,12 +1004,13 @@ fn build_sampling_guards(req: &JobRequest) -> Option<SamplingGuards> {
     }
 }
 
-/// Finalize a completed job, registering its full conversation prefix (`>= 128` tokens) into the warm
-/// Radix + SWA cache (with `live_gpu_slot = Some(job.swa_slot)` + optional `13.1 MiB` DFlash 2 ring for
-/// full-speed Turn 2+ DFlash!) before releasing!
+/// Finalize a completed job:
+/// v2.13.0 (Perf #4c): Flushes and emits `JobEvent::Finished` FIRST (< 1 ms client SSE tail!),
+/// THEN snapshots SWA into the pre-allocated pinned pool (`snapshot_swa_slot_pooled`, ~3.5 ms,
+/// zero `cudaHostAlloc`!) and recycles any evicted/replaced buffer back into `kv.swa_pinned_pool`!
 fn finalize_active_job(
     mut job: ActiveJob,
-    engine: &GlimmerEngine,
+    engine: &mut GlimmerEngine,
     pool: &mut PagedKvPool,
     free_dflash_slots: &mut VecDeque<usize>,
     metrics: &Arc<RwLock<MetricsSnapshot>>,
@@ -690,6 +1019,8 @@ fn finalize_active_job(
         job.stats.decode_ms = t0.elapsed().as_secs_f64() * 1000.0;
     }
     job.stats.generated_tokens = job.generated_count;
+    // Capture cancel state BEFORE emitting Finished (client close after [DONE] sets cancel=true!).
+    let was_cancelled = job.req.cancel.load(Ordering::Relaxed);
 
     if let Ok(mut m) = metrics.write() {
         m.requests_total += 1;
@@ -701,41 +1032,6 @@ fn finalize_active_job(
         m.dflash_accepted_total += job.stats.dflash_accepted as u64;
         m.prefill_seconds_total += job.stats.prefill_ms * 1e-3;
         m.decode_seconds_total += job.stats.decode_ms * 1e-3;
-    }
-
-    // Register completed conversation's full pages into warm Radix+SWA cache for instant multi-turn reuse!
-    if !job.req.cancel.load(Ordering::Relaxed)
-        && job.prefill_pos == job.prompt_tokens.len()
-        && job.all_tokens.len() >= 128
-        && job.abl_prefix_clean
-    {
-        if let Ok(swa_snap) = engine.kv.snapshot_swa_slot(job.swa_slot, &engine.stream) {
-            let df_snap = if let Some(ds) = job.dflash_slot.filter(|_| job.dflash_synced) {
-                engine
-                    .dflash
-                    .as_ref()
-                    .filter(|df| df.slot_valid_start(ds) <= job.all_tokens.len().saturating_sub(df.swa_window))
-                    .and_then(|df| df.park_rings_slot(ds, &engine.stream).ok())
-                    .inspect(|_| {
-                        let _ = engine.stream.sync();
-                    })
-            } else {
-                None
-            };
-            pool.register_prefix_full(
-                &job.all_tokens,
-                &job.block_table,
-                swa_snap,
-                Some(job.swa_slot),
-                df_snap,
-                job.swa_earliest_valid,
-                job.abl_on,
-                &job.media_spans,
-            );
-        }
-    }
-    if let Some(ds) = job.dflash_slot.take() {
-        free_dflash_slots.push_back(ds);
     }
 
     let hit_stop_pre_flush = job.parser.hit_stop();
@@ -778,6 +1074,43 @@ fn finalize_active_job(
         streamed_tool_calls,
         logprobs,
     });
+
+    // Register completed conversation's full pages into warm Radix+SWA cache using pooled pinned DDR4!
+    if !was_cancelled
+        && job.prefill_pos == job.prompt_tokens.len()
+        && job.all_tokens.len() >= 128
+        && job.abl_prefix_clean
+    {
+        if let Ok(swa_snap) = engine.kv.snapshot_swa_slot_pooled(job.swa_slot, &engine.stream) {
+            let df_snap = if let Some(ds) = job.dflash_slot.filter(|_| job.dflash_synced) {
+                engine
+                    .dflash
+                    .as_ref()
+                    .filter(|df| df.slot_valid_start(ds) <= job.all_tokens.len().saturating_sub(df.swa_window))
+                    .and_then(|df| df.park_rings_slot(ds, &engine.stream).ok())
+                    .inspect(|_| {
+                        let _ = engine.stream.sync();
+                    })
+            } else {
+                None
+            };
+            if let Some(evicted) = pool.register_prefix_full(
+                &job.all_tokens,
+                &job.block_table,
+                swa_snap,
+                Some(job.swa_slot),
+                df_snap,
+                job.swa_earliest_valid,
+                job.abl_on,
+                &job.media_spans,
+            ) {
+                engine.kv.recycle_swa_pinned(evicted);
+            }
+        }
+    }
+    if let Some(ds) = job.dflash_slot.take() {
+        free_dflash_slots.push_back(ds);
+    }
     pool.release_pages(&job.block_table);
     pool.free_swa_slot(job.swa_slot);
 }
@@ -1039,11 +1372,11 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                               shutdown_ack: &mut Option<oneshot::Sender<()>>| {
                 while let Ok(cmd) = cmd_rx.try_recv() {
                     match cmd {
-                        SchedulerCmd::Submit(req) => {
+                        SchedulerCmd::Submit(mut req) => {
                             if req.cancel.load(Ordering::Relaxed) {
                                 continue;
                             }
-                            match prepare_multimodal_prompt(eng, &req, &cfg) {
+                            match prepare_multimodal_prompt(eng, &mut req, &cfg) {
                                 Ok((prompt_tokens, vision_map, media_spans)) => {
                                     let id = *next_job_id;
                                     *next_job_id += 1;
@@ -1133,10 +1466,10 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                     );
 
                     match cmd_rx.blocking_recv() {
-                        Some(SchedulerCmd::Submit(req)) => {
+                        Some(SchedulerCmd::Submit(mut req)) => {
                             if !req.cancel.load(Ordering::Relaxed) {
                                 let prio = req.priority;
-                                match prepare_multimodal_prompt(&mut engine, &req, &cfg) {
+                                match prepare_multimodal_prompt(&mut engine, &mut req, &cfg) {
                                     Ok((prompt_tokens, vision_map, media_spans)) => {
                                         let id = next_job_id;
                                         next_job_id += 1;
@@ -1372,9 +1705,9 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                                             off += clen;
                                         }
                                         if ok {
-                                            if let Ok(swa_snap) = engine.kv.snapshot_swa_slot(tmp_slot, &engine.stream) {
+                                            if let Ok(swa_snap) = engine.kv.snapshot_swa_slot_pooled(tmp_slot, &engine.stream) {
                                                 let prewarm_earliest = prefix_len.saturating_sub(engine.kv.swa_ring);
-                                                pool.register_prefix_full(
+                                                if let Some(evicted) = pool.register_prefix_full(
                                                     &tokens,
                                                     &tmp_bt,
                                                     swa_snap,
@@ -1383,7 +1716,9 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                                                     prewarm_earliest,
                                                     prewarm_abl,
                                                     &prewarm_spans,
-                                                );
+                                                ) {
+                                                    engine.kv.recycle_swa_pinned(evicted);
+                                                }
                                                 eprintln!(
                                                     "[glimmer-batch] Pre-warmed shared Radix+SWA prefix ({prefix_len} tok, live_slot={tmp_slot}, abl={prewarm_abl}, queued={}) in {:.1} ms",
                                                     pending.len(),
@@ -1773,7 +2108,7 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                                     Ok((tok, lp)) => {
                                         let done = push_and_check_finish(&mut job, tok, lp, &engine.tokenizer);
                                         if done || job.req.params.max_tokens <= 1 {
-                                            finalize_active_job(job, &engine, &mut pool, &mut free_dflash_slots, &metrics_bg);
+                                            finalize_active_job(job, &mut engine, &mut pool, &mut free_dflash_slots, &metrics_bg);
                                         } else {
                                             job.next_tok = tok;
                                             active_decode.push(job);
@@ -1845,7 +2180,7 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                             || active_decode[i].seq_len >= cfg.max_ctx
                         {
                             let job = active_decode.swap_remove(i);
-                            finalize_active_job(job, &engine, &mut pool, &mut free_dflash_slots, &metrics_bg);
+                            finalize_active_job(job, &mut engine, &mut pool, &mut free_dflash_slots, &metrics_bg);
                         } else {
                             i += 1;
                         }
@@ -1931,7 +2266,7 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                                             job.dflash_synced = true;
                                             if push_and_check_finish(job, new_tok, new_lp, &engine.tokenizer) {
                                                 let job = active_decode.swap_remove(u_idx);
-                                                finalize_active_job(job, &engine, &mut pool, &mut free_dflash_slots, &metrics_bg);
+                                                finalize_active_job(job, &mut engine, &mut pool, &mut free_dflash_slots, &metrics_bg);
                                             } else {
                                                 job.next_tok = new_tok;
                                             }
@@ -1982,16 +2317,21 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                         && !solo_cooldown_skip;
 
                     // 6b. Batched DFlash 2 Fast Path (`B ∈ 2..=4`, ONE captured M=16 CUDA Graph verify pass!)
-                    // Only batch together when all active jobs share the same `abl_on` state (zero cross-request ABL leakage!).
+                    // Only batch together when all active jobs share the same `abl_on` state (zero cross-request ABL leakage!),
+                    // and at least one job has non-zero draft budget (skipping drafter when all jobs are near-EOS or in cooldown!).
                     let batch_abl_homogeneous = active_decode.len() >= 2
                         && active_decode.iter().all(|j| j.abl_on == active_decode[0].abl_on);
-                    let batch_cooldown_skip = cfg.adaptive_spec
-                        && active_decode.len() >= 2
-                        && active_decode.iter().all(|j| j.spec_cooldown > 0);
+                    let any_batch_can_draft = active_decode.len() >= 2
+                        && active_decode.iter().any(|j| {
+                            let room_ctx = cfg.max_ctx.saturating_sub(j.seq_len + 1);
+                            let room_gen = j.req.params.max_tokens.saturating_sub(j.generated_count + 1);
+                            let in_cd = cfg.adaptive_spec && j.spec_cooldown > 0;
+                            !in_cd && room_ctx > 0 && room_gen > 0
+                        });
                     let can_batched_dflash = dflash_eligible
                         && batch_abl_homogeneous
                         && active_decode.iter().all(|j| j.dflash_slot.is_some() && j.dflash_synced)
-                        && !batch_cooldown_skip;
+                        && any_batch_can_draft;
 
                     if can_solo_dflash {
                         let room_ctx = cfg.max_ctx.saturating_sub(active_decode[0].seq_len + 1);
@@ -2087,7 +2427,7 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                                 }
                                 if stopped {
                                     let job = active_decode.remove(0);
-                                    finalize_active_job(job, &engine, &mut pool, &mut free_dflash_slots, &metrics_bg);
+                                    finalize_active_job(job, &mut engine, &mut pool, &mut free_dflash_slots, &metrics_bg);
                                 } else {
                                     job.next_tok = last_tok;
                                 }
@@ -2103,7 +2443,9 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                             }
                         }
                     } else if can_batched_dflash {
-                        // Batched DFlash 2 (`B ∈ 2..=4`): offer 7 (B=2), 4 (B=3), or 3 (B=4) drafts per user!
+                        // Batched DFlash 2 (`B ∈ 2..=4`, Perf #1 Dynamic 16-Row Joint Frontier!):
+                        // Sequences in `spec_cooldown` or near-EOS get offer=0 (root only) and donate
+                        // all their remaining rows in the 16-row target batch to active peers!
                         let b = active_decode.len();
                         let per_seq_cap = match b {
                             2 => 7usize,
@@ -2119,8 +2461,20 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                                 .params
                                 .max_tokens
                                 .saturating_sub(active_decode[idx].generated_count + 1);
-                            let offer = room_ctx.min(room_gen).min(per_seq_cap);
-                            let target_len = active_decode[idx].seq_len + offer + 1;
+                            let in_cd = cfg.adaptive_spec && active_decode[idx].spec_cooldown > 0;
+                            let offer = if in_cd {
+                                0
+                            } else {
+                                room_ctx.min(room_gen).min(per_seq_cap)
+                            };
+                            // Under dynamic joint-frontier allocation, any active sequence may receive up to
+                            // `16 - (b - 1)` total nodes in the 16-row batch; ensure enough pages upfront!
+                            let max_alloc_nodes = if offer == 0 {
+                                1
+                            } else {
+                                (16 - (b - 1)).min(cfg.max_ctx.saturating_sub(active_decode[idx].seq_len)).max(1)
+                            };
+                            let target_len = active_decode[idx].seq_len + max_alloc_nodes;
                             let need_p = ((target_len + PAGE_SIZE - 1) / PAGE_SIZE)
                                 .saturating_sub(active_decode[idx].block_table.len());
                             free_vram_pages_from_paused(
@@ -2201,14 +2555,24 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                                     for d in 0..outcome.accepted.min(16) {
                                         job.stats.dflash_depth_accepts[d] += 1;
                                     }
-                                    job.spec_steps_seen += 1;
-                                    job.spec_ema_tok_per_step =
-                                        0.75 * job.spec_ema_tok_per_step + 0.25 * (outcome.n_committed_kv as f32);
-                                    if cfg.adaptive_spec
-                                        && job.spec_steps_seen >= 8
-                                        && job.spec_ema_tok_per_step < 1.15
-                                    {
-                                        job.spec_cooldown = 16;
+                                    if max_offers[idx] == 0 {
+                                        if job.spec_cooldown > 0 {
+                                            job.spec_cooldown -= 1;
+                                            if job.spec_cooldown == 0 {
+                                                job.spec_ema_tok_per_step = 2.0;
+                                                job.spec_steps_seen = 0;
+                                            }
+                                        }
+                                    } else {
+                                        job.spec_steps_seen += 1;
+                                        job.spec_ema_tok_per_step =
+                                            0.75 * job.spec_ema_tok_per_step + 0.25 * (outcome.n_committed_kv as f32);
+                                        if cfg.adaptive_spec
+                                            && job.spec_steps_seen >= 8
+                                            && job.spec_ema_tok_per_step < 1.15
+                                        {
+                                            job.spec_cooldown = 16;
+                                        }
                                     }
 
                                     let mut stopped = false;
@@ -2227,7 +2591,7 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                                 }
                                 for idx in finished_indices.into_iter().rev() {
                                     let job = active_decode.remove(idx);
-                                    finalize_active_job(job, &engine, &mut pool, &mut free_dflash_slots, &metrics_bg);
+                                    finalize_active_job(job, &mut engine, &mut pool, &mut free_dflash_slots, &metrics_bg);
                                 }
                             }
                             Err(e) => {
@@ -2367,7 +2731,7 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                                         pool.release_pages(&job.block_table);
                                         pool.free_swa_slot(job.swa_slot);
                                     } else {
-                                        finalize_active_job(job, &engine, &mut pool, &mut free_dflash_slots, &metrics_bg);
+                                        finalize_active_job(job, &mut engine, &mut pool, &mut free_dflash_slots, &metrics_bg);
                                     }
                                 }
                             }
@@ -2434,5 +2798,43 @@ mod tests {
         assert_eq!(emitted_deltas[0].1.len(), 4, "SSE delta must include all 4 byte-level logprobs");
         assert_eq!(collected.len(), 4, "Finished logprobs must include all 4 byte-level logprobs");
         assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn async_ingest_skips_plain_text_and_pre_encoded_stream_frames() {
+        let text_msgs = vec![ChatMessage {
+            role: "user".to_string(),
+            content: Some(serde_json::Value::String("hello".to_string())),
+            reasoning_content: None,
+            name: None,
+            tool_call_id: None,
+            tool_calls: None,
+        }];
+        assert!(!request_needs_async_ingest(&text_msgs));
+
+        let pre_encoded = vec![ChatMessage {
+            role: "user".to_string(),
+            content: Some(serde_json::json!([
+                {"type": "text", "text": "describe"},
+                {"type": "pre_encoded_image", "index": 0}
+            ])),
+            reasoning_content: None,
+            name: None,
+            tool_call_id: None,
+            tool_calls: None,
+        }];
+        assert!(!request_needs_async_ingest(&pre_encoded));
+
+        let remote_img = vec![ChatMessage {
+            role: "user".to_string(),
+            content: Some(serde_json::json!([
+                {"type": "image_url", "image_url": {"url": "http://127.0.0.1/test.png"}}
+            ])),
+            reasoning_content: None,
+            name: None,
+            tool_call_id: None,
+            tool_calls: None,
+        }];
+        assert!(request_needs_async_ingest(&remote_img));
     }
 }

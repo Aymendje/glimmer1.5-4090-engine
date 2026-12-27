@@ -20,6 +20,6 @@ pub use paged_kv::{
 pub use vision::{
     compute_media_identity, extract_and_transcribe_video_audio, extract_office_document_text,
     hash_bytes_128, transcribe_audio_bytes, EncodedMediaChunk, GlimmerVisionEncoder,
-    PdfPageContent, VISION_ENCODER_REV,
+    PdfPageContent, PdfPageRaw, VISION_ENCODER_REV,
 };
 pub use weights::{ModelWeights, VisionEmbeddingMap};

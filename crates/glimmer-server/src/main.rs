@@ -16,7 +16,10 @@ use clap::Parser;
 use glimmer_core::json_fsm::SchemaNode;
 use glimmer_core::tokenizer::{ChatMessage, StreamDelta};
 use glimmer_runtime::{EngineOptions, GlimmerEngine, SampleParams};
-use scheduler::{spawn_scheduler, JobEvent, JobRequest, SchedulerCmd, SchedulerConfig, SchedulerHandle};
+use scheduler::{
+    preprocess_job_media, spawn_scheduler, IngestConfig, JobEvent, JobRequest, SchedulerCmd,
+    SchedulerConfig, SchedulerHandle,
+};
 use stream_vision::{
     http_config_vision_stream, http_delete_vision_stream, http_list_vision_streams,
     http_push_vision_frame, http_query_vision_stream, ws_vision_stream, StreamRegistry,
@@ -28,15 +31,25 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, Semaphore};
 use tokio_stream::wrappers::ReceiverStream;
 
 static REQ_SEQ: AtomicU64 = AtomicU64::new(1);
 
-struct CancelOnDrop(Arc<AtomicBool>);
+struct CancelOnDrop(Option<Arc<AtomicBool>>);
+impl CancelOnDrop {
+    fn new(flag: Arc<AtomicBool>) -> Self {
+        Self(Some(flag))
+    }
+    fn defuse(&mut self) {
+        self.0 = None;
+    }
+}
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {
-        self.0.store(true, Ordering::Relaxed);
+        if let Some(ref flag) = self.0 {
+            flag.store(true, Ordering::Relaxed);
+        }
     }
 }
 
@@ -186,6 +199,8 @@ impl StopParam {
 pub(crate) struct AppState {
     pub(crate) scheduler: SchedulerHandle,
     pub(crate) streams: Arc<StreamRegistry>,
+    pub(crate) ingest_cfg: IngestConfig,
+    pub(crate) ingest_sem: Arc<Semaphore>,
     pub(crate) max_ctx: usize,
     pub(crate) model_name: String,
 }
@@ -656,7 +671,7 @@ async fn chat_completions(
 
     let (event_tx, mut event_rx) = mpsc::unbounded_channel::<JobEvent>();
     let cancel = Arc::new(AtomicBool::new(false));
-    let job = JobRequest {
+    let mut job = JobRequest {
         slot_id,
         priority,
         messages: req.messages,
@@ -672,9 +687,29 @@ async fn chat_completions(
         is_json_mode,
         started_in_user,
         pre_encoded_chunks: Vec::new(),
+        preprocessed_media: Vec::new(),
         cancel: Arc::clone(&cancel),
         event_tx,
     };
+
+    // v2.13.0 (Perf #5): Offload HTTP fetches, PDF rasterization, Office unzip, and STT onto bounded
+    // blocking workers BEFORE submitting to the GPU scheduler so active SSE text ITL never stalls!
+    {
+        let mut ingest_guard = CancelOnDrop::new(Arc::clone(&cancel));
+        let pre_res = preprocess_job_media(&mut job, &state.ingest_cfg, &state.ingest_sem).await;
+        ingest_guard.defuse();
+        if let Err(e) = pre_res {
+            if let Ok(mut m) = state.scheduler.metrics.write() {
+                m.requests_total += 1;
+                m.requests_errors_total += 1;
+            }
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"error": e.to_string()})),
+            )
+                .into_response();
+        }
+    }
 
     if state.scheduler.cmd_tx.send(SchedulerCmd::Submit(job)).is_err() {
         return (
@@ -685,7 +720,7 @@ async fn chat_completions(
     }
 
     if !req.stream {
-        let _cancel_guard = CancelOnDrop(cancel);
+        let _cancel_guard = CancelOnDrop::new(cancel);
         while let Some(ev) = event_rx.recv().await {
             match ev {
                 JobEvent::Delta { .. } => {}
@@ -771,7 +806,7 @@ async fn chat_completions(
     // Streaming SSE path (concurrent, cancellation-safe!)
     let (sse_tx, sse_rx) = mpsc::channel::<Result<Event, Infallible>>(128);
     tokio::spawn(async move {
-        let _cancel_guard = CancelOnDrop(cancel);
+        let _cancel_guard = CancelOnDrop::new(cancel);
         while let Some(ev) = event_rx.recv().await {
             match ev {
                 JobEvent::Delta { delta, logprobs } => {
@@ -1035,6 +1070,16 @@ async fn main() -> Result<()> {
         .ok()
         .filter(|s| !s.trim().is_empty());
 
+    let ingest_cfg = IngestConfig {
+        pdf_max_pages: args.pdf_max_pages,
+        pdf_dpi: args.pdf_dpi,
+        stt_url: stt_url.clone(),
+        stt_api_key: stt_api_key.clone(),
+        stt_model: stt_model.clone(),
+        stt_language: stt_language.clone(),
+    };
+    let ingest_sem = Arc::new(Semaphore::new(4));
+
     let scheduler = spawn_scheduler(
         engine,
         SchedulerConfig {
@@ -1068,6 +1113,8 @@ async fn main() -> Result<()> {
     let state = Arc::new(AppState {
         scheduler,
         streams,
+        ingest_cfg,
+        ingest_sem,
         max_ctx: args.max_ctx,
         model_name,
     });

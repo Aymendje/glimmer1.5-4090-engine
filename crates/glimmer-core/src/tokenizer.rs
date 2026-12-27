@@ -22,7 +22,14 @@ pub const IMAGE_PATCH_ID: u32 = 200_092;
 
 #[derive(Deserialize)]
 struct TokenizerMeta {
+    #[serde(default)]
+    pre: Option<String>,
+    #[serde(default)]
     pre_pattern: Option<String>,
+    #[serde(default)]
+    pre_patterns: Option<Vec<String>>,
+    #[serde(default)]
+    pre_pattern_source: Option<String>,
 }
 
 pub struct GlimmerTokenizer {
@@ -126,7 +133,15 @@ impl GlimmerTokenizer {
 
         let pattern = if meta_path.exists() {
             let meta: TokenizerMeta = serde_json::from_str(&std::fs::read_to_string(&meta_path)?)?;
-            meta.pre_pattern.unwrap_or_else(default_pre_pattern)
+            let (resolved, overridden) = resolve_pre_pattern(&meta);
+            if overridden {
+                eprintln!(
+                    "[glimmer-core] tokenizer.json stamped QWEN35 fallback on '{}' pack ({}); using LLAMA_VOCAB_PRE_TYPE_GPT4O (o200k)",
+                    meta.pre.as_deref().unwrap_or(""),
+                    meta.pre_pattern_source.as_deref().unwrap_or("")
+                );
+            }
+            resolved
         } else {
             default_pre_pattern()
         };
@@ -394,8 +409,46 @@ impl Utf8TokenDecoder {
     }
 }
 
+/// OpenAI `o200k` / `llama.cpp` `LLAMA_VOCAB_PRE_TYPE_GPT4O` pre-tokenizer regex,
+/// mapped by `llama.cpp` for `tokenizer.ggml.pre` in `{"llama4", "gpt-4o", "museglimmer"}`.
+fn gpt4o_pre_pattern() -> String {
+    concat!(
+        r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?",
+        r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?",
+        r"|\p{N}{1,3}",
+        r"| ?[^\s\p{L}\p{N}]+[\r\n/]*",
+        r"|\s*[\r\n]+",
+        r"|\s+(?!\S)",
+        r"|\s+"
+    )
+    .to_string()
+}
+
+fn resolve_pre_pattern(meta: &TokenizerMeta) -> (String, bool) {
+    let is_gpt4o_family = matches!(
+        meta.pre.as_deref(),
+        Some("llama4" | "gpt-4o" | "museglimmer")
+    );
+    let has_qwen35_fallback = meta
+        .pre_pattern_source
+        .as_deref()
+        .is_some_and(|s| s.contains("QWEN35"));
+    if is_gpt4o_family
+        && (has_qwen35_fallback || (meta.pre_pattern.is_none() && meta.pre_patterns.is_none()))
+    {
+        return (gpt4o_pre_pattern(), has_qwen35_fallback);
+    }
+    if let Some(p) = &meta.pre_pattern {
+        return (p.clone(), false);
+    }
+    if let Some(first) = meta.pre_patterns.as_ref().and_then(|v| v.first()) {
+        return (first.clone(), false);
+    }
+    (default_pre_pattern(), false)
+}
+
 fn default_pre_pattern() -> String {
-    r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+".to_string()
+    gpt4o_pre_pattern()
 }
 
 // -----------------------------------------------------------------------------
@@ -1474,5 +1527,47 @@ mod tests {
         assert!(p.hit_stop());
         assert_eq!(content, "Item ☐ next ");
         assert_eq!(p.finalize().content, "Item ☐ next ");
+    }
+
+    #[test]
+    fn llama4_pre_tokenizer_overrides_qwen35_fallback_and_groups_3digit_numbers() {
+        let meta: TokenizerMeta = serde_json::from_str(
+            r#"{
+                "pre": "llama4",
+                "pre_pattern": "(?:'[sS])|\\p{N}",
+                "pre_pattern_source": ".ref/llama.cpp src/llama-vocab.cpp L396 (LLAMA_VOCAB_PRE_TYPE_QWEN35)"
+            }"#,
+        )
+        .unwrap();
+        let (pat, overridden) = resolve_pre_pattern(&meta);
+        assert!(overridden, "llama4 pack with QWEN35 fallback must switch to GPT4O");
+        assert!(pat.contains(r"\p{N}{1,3}"));
+
+        let re = Regex::new(&pat).expect("GPT4O pre-tokenizer regex must compile");
+        let text = "TITANIUM-9944 at 442.8 MHz — don't split!";
+        let mut chunks = Vec::new();
+        let mut pos = 0;
+        while pos < text.len() {
+            let m = re.find_from_pos(text, pos).unwrap().unwrap();
+            chunks.push(m.as_str().to_string());
+            pos = m.end();
+        }
+        assert!(chunks.contains(&"994".to_string()), "chunks={chunks:?}");
+        assert!(chunks.contains(&"4".to_string()), "chunks={chunks:?}");
+        assert!(chunks.contains(&"442".to_string()), "chunks={chunks:?}");
+        assert!(chunks.contains(&" don't".to_string()), "chunks={chunks:?}");
+
+        // Explicit non-QWEN35 pattern on a non-llama4 pack must be preserved untouched.
+        let custom: TokenizerMeta = serde_json::from_str(
+            r#"{
+                "pre": "qwen35",
+                "pre_pattern": "\\p{N}|\\S+",
+                "pre_pattern_source": "LLAMA_VOCAB_PRE_TYPE_QWEN35"
+            }"#,
+        )
+        .unwrap();
+        let (custom_pat, custom_overridden) = resolve_pre_pattern(&custom);
+        assert!(!custom_overridden);
+        assert_eq!(custom_pat, r"\p{N}|\S+");
     }
 }

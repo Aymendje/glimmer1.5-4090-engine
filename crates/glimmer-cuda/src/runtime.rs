@@ -1032,6 +1032,35 @@ pub fn rt_global_decode_q4_paged_batched_tree(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
+pub fn rt_global_decode_q4_paged_batched_qtiled(
+    stream: &CudaStream, q: &GpuBuf, k: &GpuBuf, v: &GpuBuf,
+    k_qs: &GpuBuf, k_sc: &GpuBuf, v_qs: &GpuBuf, v_sc: &GpuBuf,
+    part_o: &GpuBuf, part_m: &GpuBuf, part_l: &GpuBuf, o: &GpuBuf,
+    d_block_tables: &GpuBuf, bt_stride: i32, d_positions: &GpuBuf,
+    d_tree_base: Option<&GpuBuf>, d_tree_masks: Option<&GpuBuf>,
+    d_tile_row_start: &GpuBuf, d_tile_row_count: &GpuBuf,
+    max_tiles: i32, batch: i32, max_ctx: i32,
+) -> Result<()> {
+    let dtb = d_tree_base.map(|b| b.as_ptr() as *const i32).unwrap_or(ptr::null());
+    let dtm = d_tree_masks.map(|b| b.as_ptr() as *const u32).unwrap_or(ptr::null());
+    check(
+        unsafe {
+            ffi::glimmer_rt_global_decode_q4_paged_batched_qtiled(
+                stream.ptr, q.as_f32_ptr(), k.as_f32_ptr(), v.as_f32_ptr(),
+                k_qs.as_mut_ptr(), k_sc.as_mut_ptr(), v_qs.as_mut_ptr(), v_sc.as_mut_ptr(),
+                part_o.as_f32_mut_ptr(), part_m.as_f32_mut_ptr(), part_l.as_f32_mut_ptr(), o.as_f32_mut_ptr(),
+                d_block_tables.as_ptr() as *const i32, bt_stride, d_positions.as_ptr() as *const i32,
+                dtb, dtm,
+                d_tile_row_start.as_ptr() as *const i32,
+                d_tile_row_count.as_ptr() as *const i32,
+                max_tiles, batch, max_ctx,
+            )
+        },
+        "rt_global_decode_q4_paged_batched_qtiled",
+    )
+}
+
 pub fn rt_swa_compact_f16_slot(
     stream: &CudaStream, k_pool: &GpuBuf, v_pool: &GpuBuf, slot_byte_off: usize,
     d_path: &GpuBuf, n_commit: i32, base_pos: i32, swa_ring: i32,
@@ -1050,6 +1079,29 @@ pub fn rt_swa_compact_f16_slot(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub fn rt_swa_compact_f16_all_layers(
+    stream: &CudaStream, d_k_rings: &GpuBuf, d_v_rings: &GpuBuf, n_swa_layers: i32,
+    slot_idx: i32, d_path: &GpuBuf, n_commit: i32, base_pos: i32, swa_ring: i32,
+) -> Result<()> {
+    check(
+        unsafe {
+            ffi::glimmer_rt_swa_compact_f16_all_layers(
+                stream.ptr,
+                d_k_rings.as_ptr() as *const *mut c_void,
+                d_v_rings.as_ptr() as *const *mut c_void,
+                n_swa_layers,
+                slot_idx,
+                d_path.as_ptr() as *const i32,
+                n_commit,
+                base_pos,
+                swa_ring,
+            )
+        },
+        "rt_swa_compact_f16_all_layers",
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn rt_global_compact_q4_paged(
     stream: &CudaStream, k_qs: &GpuBuf, k_sc: &GpuBuf, v_qs: &GpuBuf, v_sc: &GpuBuf,
     d_block_table: &GpuBuf, bt_byte_off: usize, d_path: &GpuBuf, n_commit: i32, base_pos: i32, max_ctx: i32,
@@ -1063,6 +1115,35 @@ pub fn rt_global_compact_q4_paged(
             )
         },
         "rt_global_compact_q4_paged",
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn rt_global_compact_q4_paged_all_layers(
+    stream: &CudaStream,
+    d_k_qs_arr: &GpuBuf, d_k_sc_arr: &GpuBuf,
+    d_v_qs_arr: &GpuBuf, d_v_sc_arr: &GpuBuf,
+    n_glob_layers: i32,
+    d_block_table: &GpuBuf, bt_byte_off: usize, d_path: &GpuBuf,
+    n_commit: i32, base_pos: i32, max_ctx: i32,
+) -> Result<()> {
+    check(
+        unsafe {
+            ffi::glimmer_rt_global_compact_q4_paged_all_layers(
+                stream.ptr,
+                d_k_qs_arr.as_ptr() as *const *mut c_void,
+                d_k_sc_arr.as_ptr() as *const *mut c_void,
+                d_v_qs_arr.as_ptr() as *const *mut c_void,
+                d_v_sc_arr.as_ptr() as *const *mut c_void,
+                n_glob_layers,
+                (d_block_table.as_ptr() as *const u8).add(bt_byte_off) as *const i32,
+                d_path.as_ptr() as *const i32,
+                n_commit,
+                base_pos,
+                max_ctx,
+            )
+        },
+        "rt_global_compact_q4_paged_all_layers",
     )
 }
 

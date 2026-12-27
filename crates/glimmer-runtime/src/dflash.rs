@@ -690,6 +690,19 @@ impl DFlash2Drafter {
         }
     }
 
+    /// Top-16 drafter candidate vocab IDs at draft depth `depth` (`0..15`) from the last solo draft step
+    /// (used by zero-overhead env-gated `GLIMMER_LOG_TOP16_COVERAGE=1` diagnostic!).
+    #[inline]
+    pub fn last_solo_top16(&self, depth: usize) -> &[u32] {
+        let start = depth * self.top_k;
+        let end = (start + self.top_k).min(self.host_ids.len());
+        if start < end {
+            &self.host_ids[start..end]
+        } else {
+            &[]
+        }
+    }
+
     fn record_inject_taps(
         &self,
         df_slot: usize,
@@ -1810,7 +1823,10 @@ impl DFlash2Drafter {
     }
 
     /// True Single-Pass Batched DFlash 2 Mini-DDTree Drafting for `B = 2..=4` concurrent sequences!
-    /// Builds 8-node (B=2), 5-node (B=3), or 4-node (B=4) DDTrees from ONE single batched drafter pass!
+    /// v2.13.0 (Perf #1): Dynamic 16-row joint-frontier tree allocation across `B = 2..=4`!
+    /// Reclaims the wasted 16th row at `B=3`, donates unused rows from near-EOS or `spec_cooldown`
+    /// sequences (`max_offers[s] == 0`) to active sequences, and allocates remaining budget by
+    /// calibrated cumulative probability across all sequences — zero drafter CUDA Graph changes!
     #[allow(clippy::too_many_arguments)]
     pub fn draft_trees_batched(
         &mut self,
@@ -1821,6 +1837,7 @@ impl DFlash2Drafter {
         last_toks: &[u32],
         base_positions: &[usize],
         max_offers: &[usize],
+        max_nodes_per_seq: &[usize],
         max_branch: usize,
         ws_w16: &GpuBuf,
         ws_logits_m16: &GpuBuf,
@@ -2007,22 +2024,108 @@ impl DFlash2Drafter {
             }
         }
 
-        let mut trees = Vec::with_capacity(n_seqs);
-        for s in 0..n_seqs {
-            let want = max_offers[s].min(offer_per_seq);
-            let tree = self.build_draft_tree(
-                last_toks[s],
-                s * offer_per_seq,
-                want,
-                (want + 1).min(seq_len),
-                max_branch,
-                min_p,
-                temperatures[s],
-                weights.hparams.logit_scale,
-            )?;
-            trees.push(tree);
-        }
-        Ok(trees)
+        self.build_draft_trees_joint(
+            last_toks,
+            offer_per_seq,
+            max_offers,
+            max_nodes_per_seq,
+            16,
+            max_branch,
+            min_p,
+            temperatures,
+            weights.hparams.logit_scale,
+        )
+    }
+
+    /// Build `B` dynamically-sized DDTrees summing to `<= total_budget` (16) from already-fetched
+    /// batched drafter candidates using calibrated joint-frontier allocation!
+    #[allow(clippy::too_many_arguments)]
+    fn build_draft_trees_joint(
+        &mut self,
+        root_toks: &[u32],
+        offer_per_seq: usize,
+        max_offers: &[usize],
+        max_nodes_per_seq: &[usize],
+        total_budget: usize,
+        max_branch: usize,
+        min_p: f32,
+        temperatures: &[f32],
+        logit_scale: f32,
+    ) -> Result<Vec<DraftTree>> {
+        static TREE_GREEDY_SCALE: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+        static TREE_SAMPLE_MULT: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+        let greedy_scale = *TREE_GREEDY_SCALE.get_or_init(|| {
+            std::env::var("GLIMMER_TREE_GREEDY_SCALE")
+                .ok()
+                .and_then(|v| v.parse::<f32>().ok())
+                .filter(|&v| v > 0.0 && v.is_finite())
+                .unwrap_or(0.50)
+        });
+        let sample_mult = *TREE_SAMPLE_MULT.get_or_init(|| {
+            std::env::var("GLIMMER_TREE_SAMPLE_MULT")
+                .ok()
+                .and_then(|v| v.parse::<f32>().ok())
+                .filter(|&v| v > 0.0 && v.is_finite())
+                .unwrap_or(1.0)
+        });
+        let ls = if logit_scale > 0.0 { logit_scale } else { 1.0 };
+        let inv_ts: Vec<f32> = temperatures
+            .iter()
+            .map(|&t| if t > 0.0 { (ls * sample_mult) / t.max(0.15) } else { greedy_scale })
+            .collect();
+        let max_depths: Vec<usize> = max_offers.iter().map(|&o| o.min(offer_per_seq)).collect();
+        let branch_cap = max_branch.clamp(1, self.top_k);
+        let mut g_row = [0.0f32; 256];
+        let mut scores = [0.0f32; 16];
+        let mut probs = [0.0f32; 16];
+        let mut cand_ids = [0u32; 16];
+
+        allocate_joint_trees(
+            root_toks,
+            &max_depths,
+            max_nodes_per_seq,
+            total_budget,
+            branch_cap,
+            min_p,
+            |seq_idx, depth, parent_tok, out_cands| {
+                let slot = seq_idx * offer_per_seq + depth;
+                g_row[..self.rank]
+                    .copy_from_slice(&self.host_gate[slot * self.rank..(slot + 1) * self.rank]);
+                self.load_gated_pred(parent_tok, &g_row[..self.rank])
+                    .context("Joint DDTree selector_predecessor lookup failed")?;
+
+                let mut max_s = f32::NEG_INFINITY;
+                for j in 0..self.top_k {
+                    let cand = self.host_ids[slot * self.top_k + j];
+                    cand_ids[j] = cand;
+                    let dot = self.dot_succ(cand).context("Joint DDTree selector_successor lookup failed")?;
+                    let s = self.host_vals[slot * self.top_k + j] + dot;
+                    scores[j] = s;
+                    if s > max_s {
+                        max_s = s;
+                    }
+                }
+                let inv_t = inv_ts[seq_idx];
+                let mut sum_exp = 0.0f32;
+                for j in 0..self.top_k {
+                    let e = ((scores[j] - max_s) * inv_t).exp();
+                    probs[j] = e;
+                    sum_exp += e;
+                }
+                let inv_sum = 1.0 / sum_exp.max(1e-30);
+                for j in 0..self.top_k {
+                    probs[j] *= inv_sum;
+                }
+                let mut order: [usize; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+                order[..self.top_k].sort_unstable_by(|&a, &b| probs[b].total_cmp(&probs[a]));
+                let take = branch_cap.min(self.top_k);
+                out_cands.clear();
+                for &idx in &order[..take] {
+                    out_cands.push((cand_ids[idx], probs[idx]));
+                }
+                Ok(())
+            },
+        )
     }
 
     /// True Single-Pass Batched Tap Injection for `B = 2..=4` (`v2.4.0`)!
@@ -2124,5 +2227,268 @@ impl DFlash2Drafter {
             }
         }
         Ok(())
+    }
+}
+
+/// Pure testable joint-frontier allocator for Dynamic 16-Row Batched Mini-DDTrees (Perf #1).
+/// - Every sequence gets its root node (depth 0).
+/// - Every eligible sequence (`max_depths[s] > 0 && max_nodes_per_seq[s] > 1`) receives a 1-child
+///   fairness floor before remaining budget is awarded greedily across the joint calibrated frontier.
+/// - Reclaims the wasted 16th row at `B=3` and donates rows from near-EOS or `spec_cooldown` sequences!
+pub fn allocate_joint_trees<F>(
+    root_toks: &[u32],
+    max_depths: &[usize],
+    max_nodes_per_seq: &[usize],
+    total_budget: usize,
+    branch_cap: usize,
+    min_p: f32,
+    mut expand_fn: F,
+) -> Result<Vec<DraftTree>>
+where
+    F: FnMut(usize, usize, u32, &mut Vec<(u32, f32)>) -> Result<()>,
+{
+    let n_seqs = root_toks.len();
+    let budget = total_budget.clamp(n_seqs, 16);
+    let bcap = branch_cap.max(1);
+
+    let mut nodes_per_seq: Vec<Vec<DraftTreeNode>> = (0..n_seqs)
+        .map(|s| {
+            let cap = max_nodes_per_seq[s].clamp(1, 16);
+            let mut v = Vec::with_capacity(cap);
+            v.push(DraftTreeNode {
+                token: root_toks[s],
+                parent: -1,
+                depth: 0,
+                anc_mask: 1u32,
+                children: Vec::new(),
+                score: 1.0,
+            });
+            v
+        })
+        .collect();
+
+    let mut frontiers: Vec<Vec<(f32, usize, u32)>> = vec![Vec::with_capacity(32); n_seqs];
+    let mut cands_buf: Vec<(u32, f32)> = Vec::with_capacity(16);
+    let mut total_nodes = n_seqs;
+
+    // Seed each eligible sequence's depth-0 frontier from its root token.
+    for s in 0..n_seqs {
+        let cap_s = max_nodes_per_seq[s].clamp(1, 16);
+        if max_depths[s] > 0 && cap_s > 1 {
+            expand_fn(s, 0, root_toks[s], &mut cands_buf)?;
+            for &(tok, p) in &cands_buf {
+                frontiers[s].push((p, 0, tok));
+            }
+        }
+    }
+
+    let commit_best_in_seq = |s: usize,
+                                  frontiers: &mut [Vec<(f32, usize, u32)>],
+                                  nodes_per_seq: &mut [Vec<DraftTreeNode>],
+                                  total_nodes: &mut usize,
+                                  expand_fn: &mut F,
+                                  cands_buf: &mut Vec<(u32, f32)>|
+     -> Result<bool> {
+        let cap_s = max_nodes_per_seq[s].clamp(1, 16);
+        if *total_nodes >= budget || nodes_per_seq[s].len() >= cap_s {
+            return Ok(false);
+        }
+        let mut best_fi: Option<usize> = None;
+        let mut best_p = -1.0f32;
+        let mut fi = 0usize;
+        while fi < frontiers[s].len() {
+            let (cp, p_idx, tok) = frontiers[s][fi];
+            let dup = nodes_per_seq[s][p_idx]
+                .children
+                .iter()
+                .any(|&c| nodes_per_seq[s][c].token == tok);
+            if dup || nodes_per_seq[s][p_idx].children.len() >= bcap {
+                frontiers[s].swap_remove(fi);
+                continue;
+            }
+            if cp > best_p {
+                best_p = cp;
+                best_fi = Some(fi);
+            }
+            fi += 1;
+        }
+        let Some(bi) = best_fi else { return Ok(false) };
+        let (cum_p, p_idx, tok) = frontiers[s].swap_remove(bi);
+        let new_idx = nodes_per_seq[s].len();
+        let new_depth = nodes_per_seq[s][p_idx].depth + 1;
+        let new_mask = nodes_per_seq[s][p_idx].anc_mask | (1u32 << new_idx);
+        nodes_per_seq[s][p_idx].children.push(new_idx);
+        nodes_per_seq[s].push(DraftTreeNode {
+            token: tok,
+            parent: p_idx as i32,
+            depth: new_depth,
+            anc_mask: new_mask,
+            children: Vec::new(),
+            score: cum_p,
+        });
+        *total_nodes += 1;
+        if *total_nodes < budget
+            && nodes_per_seq[s].len() < cap_s
+            && (new_depth as usize) < max_depths[s]
+        {
+            expand_fn(s, new_depth as usize, tok, cands_buf)?;
+            for &(ctok, cp) in cands_buf.iter() {
+                frontiers[s].push((cum_p * cp, new_idx, ctok));
+            }
+        }
+        Ok(true)
+    };
+
+    // Phase A: 1-child fairness floor so no eligible sequence is starved.
+    for s in 0..n_seqs {
+        if total_nodes >= budget {
+            break;
+        }
+        let _ = commit_best_in_seq(
+            s,
+            &mut frontiers,
+            &mut nodes_per_seq,
+            &mut total_nodes,
+            &mut expand_fn,
+            &mut cands_buf,
+        )?;
+    }
+
+    // Phase B: Allocate all remaining rows up to `budget` across the joint calibrated frontier.
+    while total_nodes < budget {
+        let mut best: Option<(usize, usize, f32)> = None;
+        for s in 0..n_seqs {
+            let cap_s = max_nodes_per_seq[s].clamp(1, 16);
+            if nodes_per_seq[s].len() >= cap_s {
+                continue;
+            }
+            let mut fi = 0usize;
+            while fi < frontiers[s].len() {
+                let (cp, p_idx, tok) = frontiers[s][fi];
+                let dup = nodes_per_seq[s][p_idx]
+                    .children
+                    .iter()
+                    .any(|&c| nodes_per_seq[s][c].token == tok);
+                if dup || nodes_per_seq[s][p_idx].children.len() >= bcap {
+                    frontiers[s].swap_remove(fi);
+                    continue;
+                }
+                if best.map_or(true, |(_, _, bp)| cp > bp) {
+                    best = Some((s, fi, cp));
+                }
+                fi += 1;
+            }
+        }
+        let Some((bs, bfi, cum_p)) = best else { break };
+        if min_p > 0.0 && cum_p < min_p {
+            break;
+        }
+        let (_, p_idx, tok) = frontiers[bs].swap_remove(bfi);
+        let new_idx = nodes_per_seq[bs].len();
+        let new_depth = nodes_per_seq[bs][p_idx].depth + 1;
+        let new_mask = nodes_per_seq[bs][p_idx].anc_mask | (1u32 << new_idx);
+        nodes_per_seq[bs][p_idx].children.push(new_idx);
+        nodes_per_seq[bs].push(DraftTreeNode {
+            token: tok,
+            parent: p_idx as i32,
+            depth: new_depth,
+            anc_mask: new_mask,
+            children: Vec::new(),
+            score: cum_p,
+        });
+        total_nodes += 1;
+        let cap_s = max_nodes_per_seq[bs].clamp(1, 16);
+        if total_nodes < budget
+            && nodes_per_seq[bs].len() < cap_s
+            && (new_depth as usize) < max_depths[bs]
+        {
+            expand_fn(bs, new_depth as usize, tok, &mut cands_buf)?;
+            for &(ctok, cp) in &cands_buf {
+                frontiers[bs].push((cum_p * cp, new_idx, ctok));
+            }
+        }
+    }
+
+    let mut trees = Vec::with_capacity(n_seqs);
+    for nodes in nodes_per_seq {
+        let mut depths = [0i32; 16];
+        let mut masks = [1u32; 16];
+        for (i, n) in nodes.iter().enumerate() {
+            depths[i] = n.depth as i32;
+            masks[i] = n.anc_mask;
+        }
+        trees.push(DraftTree { nodes, depths, masks });
+    }
+    Ok(trees)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn joint_tree_allocator_fills_all_16_rows_at_b3_and_donates_from_cooldown() {
+        // Case 1: B=3 all active (max_depths=4) -> reclaims wasted 16th row (total == 16!).
+        let trees = allocate_joint_trees(
+            &[10, 20, 30],
+            &[4, 4, 4],
+            &[14, 14, 14],
+            16,
+            4,
+            0.0,
+            |seq, depth, _parent, out| {
+                out.clear();
+                let base = (seq as u32) * 1000 + (depth as u32) * 10;
+                // Seq 0 is higher confidence than seq 1 & 2, so it should claim the 16th row!
+                let p0 = if seq == 0 { 0.85 } else { 0.65 };
+                out.push((base + 1, p0));
+                out.push((base + 2, 0.20));
+                out.push((base + 3, 0.10));
+                Ok(())
+            },
+        )
+        .unwrap();
+        let total: usize = trees.iter().map(|t| t.nodes.len()).sum();
+        assert_eq!(total, 16, "B=3 joint allocator must fill all 16/16 rows");
+        assert!(trees[0].nodes.len() >= 6, "higher-confidence seq 0 should receive extra rows");
+        assert!(trees.iter().all(|t| t.nodes.len() >= 2), "fairness floor guarantees >=1 draft per eligible seq");
+
+        // Case 2: B=3 with seq 2 in cooldown / near-EOS (max_depth = 0) -> seq 2 gets 1 row, seq 0 & 1 split 15!
+        let trees_asym = allocate_joint_trees(
+            &[10, 20, 30],
+            &[4, 4, 0],
+            &[14, 14, 1],
+            16,
+            4,
+            0.0,
+            |seq, depth, _parent, out| {
+                out.clear();
+                let base = (seq as u32) * 1000 + (depth as u32) * 10;
+                out.push((base + 1, 0.70));
+                out.push((base + 2, 0.20));
+                out.push((base + 3, 0.07));
+                out.push((base + 4, 0.03));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(trees_asym[2].nodes.len(), 1, "cooldown/near-EOS seq gets root only");
+        assert_eq!(
+            trees_asym[0].nodes.len() + trees_asym[1].nodes.len(),
+            15,
+            "active seqs must receive all 15 donated rows"
+        );
+        // Verify topological parent < child invariant and anc_mask correctness on every tree.
+        for t in &trees_asym {
+            for (idx, n) in t.nodes.iter().enumerate() {
+                if idx == 0 {
+                    assert_eq!(n.parent, -1);
+                    assert_eq!(n.anc_mask, 1);
+                } else {
+                    assert!(n.parent >= 0 && (n.parent as usize) < idx);
+                    assert_eq!(n.anc_mask, t.nodes[n.parent as usize].anc_mask | (1u32 << idx));
+                }
+            }
+        }
     }
 }

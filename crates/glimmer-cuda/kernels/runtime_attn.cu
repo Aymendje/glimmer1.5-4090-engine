@@ -2922,6 +2922,248 @@ __global__ void rt_global_decode_q4_paged_batched_v2_tc_kernel(
     }
 }
 
+// v2.13.0 (Perf #3): Shared Q-Tiled Split-K Batched Global Q4 Attention for Batched Mini-DDTree!
+// Groups rows of the same sequence into tiles of <= BR=8 rows (<= 6 tiles total for sum <= 16 across B<=4).
+// Each tile scans Global Q4_0 KV ONCE with Q held in registers and T_TILE=32 (all 256 threads dequant!),
+// pinned to <=128 regs/thread via __launch_bounds__(256, 2) so B=2,3,4 (128/192/256 CTAs) ALL run in 1 wave!
+template <int SPLITS>
+__global__ __launch_bounds__(256, 2) void rt_global_decode_q4_paged_batched_qtiled_kernel(
+    const float* __restrict__ Q,               // [batch, 32, 128]
+    const uint4* __restrict__ K_qs, const __half* __restrict__ K_sc,
+    const uint4* __restrict__ V_qs, const __half* __restrict__ V_sc,
+    float* __restrict__ part_O, float* __restrict__ part_m, float* __restrict__ part_l,
+    const int* __restrict__ d_block_tables,    // [batch, bt_stride]
+    int bt_stride,
+    const int* __restrict__ d_positions,       // [batch]
+    const int* __restrict__ d_tree_base,       // [batch] (optional)
+    const uint32_t* __restrict__ d_tree_masks, // [batch] (optional)
+    const int* __restrict__ d_tile_row_start,  // [max_tiles]
+    const int* __restrict__ d_tile_row_count,  // [max_tiles] (<= 8; 0 => inactive tile)
+    int max_ctx
+) {
+    constexpr int T_TILE = 32;
+
+    int row_count = d_tile_row_count[blockIdx.y];
+    if (row_count <= 0) return;
+    int row_start = d_tile_row_start[blockIdx.y];
+    int last_pos = d_positions[row_start + row_count - 1];
+    if (last_pos < 0) return;
+
+    int tid = threadIdx.x;    // 0..255
+    int wid = tid >> 5;       // 0..7 -> query row within tile
+    int lane = tid & 31;
+    int group_id = lane >> 2; // 0..7
+    int tig = lane & 3;       // 0..3
+
+    bool valid_q = (wid < row_count);
+    int row = row_start + wid;
+    int my_pos = valid_q ? d_positions[row] : -1;
+    int tree_base = (d_tree_base != nullptr) ? d_tree_base[row_start] : (last_pos + 1);
+    uint32_t my_mask = (d_tree_masks != nullptr && valid_q) ? d_tree_masks[row] : 0xFFFFFFFFu;
+
+    int total_kv = last_pos + 1;
+    int n_tiles = (total_kv + T_TILE - 1) / T_TILE;
+    int tiles_per_split = (n_tiles + SPLITS - 1) / SPLITS;
+    int tile_start = static_cast<int>(blockIdx.x) * tiles_per_split;
+    int tile_end = min(n_tiles, tile_start + tiles_per_split);
+    int t_start = tile_start * T_TILE;
+    int t_end = min(total_kv, tile_end * T_TILE);
+
+    if (t_start >= t_end) {
+        if (valid_q && tig == 0) {
+            int qh0 = static_cast<int>(blockIdx.z) * RT_GQA + group_id;
+            int qh1 = qh0 + 8;
+            size_t p_slot0 = static_cast<size_t>(row * RT_HQ + qh0) * SPLITS + blockIdx.x;
+            size_t p_slot1 = static_cast<size_t>(row * RT_HQ + qh1) * SPLITS + blockIdx.x;
+            part_m[p_slot0] = -1e30f; part_l[p_slot0] = 0.0f;
+            part_m[p_slot1] = -1e30f; part_l[p_slot1] = 0.0f;
+        }
+        return;
+    }
+
+    __shared__ __align__(16) __half smem_K[T_TILE][RT_D + 8];
+    __shared__ __align__(16) __half smem_V[T_TILE][RT_D + 8];
+
+    const float scale = rsqrtf(static_cast<float>(RT_D));
+    size_t q_row_base = static_cast<size_t>(row) * RT_HQ + static_cast<int>(blockIdx.z) * RT_GQA;
+    uint32_t q_reg[8][4];
+    #pragma unroll
+    for (int ks = 0; ks < 8; ++ks) {
+        if (valid_q && t_start <= my_pos) {
+            int d0 = ks * 16 + tig * 2;
+            int d1 = d0 + 8;
+            const float* r0 = Q + (q_row_base + group_id) * RT_D;
+            const float* r1 = Q + (q_row_base + group_id + 8) * RT_D;
+            __half2 h0 = __floats2half2_rn(r0[d0] * scale, r0[d0 + 1] * scale);
+            __half2 h1 = __floats2half2_rn(r1[d0] * scale, r1[d0 + 1] * scale);
+            __half2 h2 = __floats2half2_rn(r0[d1] * scale, r0[d1 + 1] * scale);
+            __half2 h3 = __floats2half2_rn(r1[d1] * scale, r1[d1 + 1] * scale);
+            memcpy(&q_reg[ks][0], &h0, 4); memcpy(&q_reg[ks][1], &h1, 4);
+            memcpy(&q_reg[ks][2], &h2, 4); memcpy(&q_reg[ks][3], &h3, 4);
+        } else {
+            q_reg[ks][0] = 0; q_reg[ks][1] = 0; q_reg[ks][2] = 0; q_reg[ks][3] = 0;
+        }
+    }
+
+    float m0 = -1e30f, l0 = 0.0f, m1 = -1e30f, l1 = 0.0f;
+    float o_acc[16][4];
+    #pragma unroll
+    for (int dt = 0; dt < 16; ++dt) {
+        o_acc[dt][0] = 0.0f; o_acc[dt][1] = 0.0f;
+        o_acc[dt][2] = 0.0f; o_acc[dt][3] = 0.0f;
+    }
+
+    const int* bt = d_block_tables + static_cast<size_t>(row_start) * bt_stride;
+    const size_t head_base = static_cast<size_t>(blockIdx.z) * max_ctx * 4;
+    const uint4* kq_base = K_qs + head_base;
+    const __half* ks_base = K_sc + head_base;
+    const uint4* vq_base = V_qs + head_base;
+    const __half* vs_base = V_sc + head_base;
+
+    for (int t0 = t_start; t0 < t_end; t0 += T_TILE) {
+        int n_tok = min(T_TILE, t_end - t0);
+        int page_phys = __ldg(bt + (t0 >> 6)) * RT_PAGE_SIZE + (t0 & 63);
+        int is_v = tid >> 7;
+        int sub = tid & 127;
+        int tok = sub >> 2;
+        int blk = sub & 3;
+        __half* dst = is_v ? &smem_V[tok][blk * 32] : &smem_K[tok][blk * 32];
+        if (tok < n_tok) {
+            size_t idx = static_cast<size_t>(page_phys + tok) * 4 + blk;
+            if (!is_v) {
+                rt_dequant_u4_to_h2(__ldg(kq_base + idx), __half2float(__ldg(ks_base + idx)), dst);
+            } else {
+                rt_dequant_u4_to_h2(__ldg(vq_base + idx), __half2float(__ldg(vs_base + idx)), dst);
+            }
+        } else {
+            uint4 z = make_uint4(0, 0, 0, 0);
+            uint4* zd = reinterpret_cast<uint4*>(dst);
+            zd[0] = z; zd[1] = z; zd[2] = z; zd[3] = z;
+        }
+        __syncthreads();
+
+        if (valid_q && t0 <= my_pos) {
+            int row_b = lane & 7;
+            int col_b_base = ((lane >> 3) & 1) << 3;
+            int v_col = (lane >> 4) << 3;
+            #pragma unroll
+            for (int st = 0; st < 2; ++st) {
+                int tb = st * 16;
+                if (tb >= n_tok || t0 + tb > my_pos) break;
+                int my_n_tok = min(16, min(n_tok - tb, my_pos - (t0 + tb) + 1));
+                float s0[4] = {0, 0, 0, 0}, s1[4] = {0, 0, 0, 0};
+                #pragma unroll
+                for (int ks = 0; ks < 8; ++ks) {
+                    int d_off = ks * 16;
+                    uint32_t smem_b0 = static_cast<uint32_t>(__cvta_generic_to_shared(&smem_K[tb + row_b][d_off + col_b_base]));
+                    uint32_t smem_b1 = static_cast<uint32_t>(__cvta_generic_to_shared(&smem_K[tb + 8 + row_b][d_off + col_b_base]));
+                    uint32_t b0, b1, b2, b3;
+                    asm volatile("ldmatrix.sync.aligned.x2.m8n8.shared.b16 {%0,%1}, [%2];\n"
+                                 : "=r"(b0),"=r"(b1) : "r"(smem_b0));
+                    asm volatile("ldmatrix.sync.aligned.x2.m8n8.shared.b16 {%0,%1}, [%2];\n"
+                                 : "=r"(b2),"=r"(b3) : "r"(smem_b1));
+                    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\n"
+                                 : "+f"(s0[0]),"+f"(s0[1]),"+f"(s0[2]),"+f"(s0[3])
+                                 : "r"(q_reg[ks][0]),"r"(q_reg[ks][1]),"r"(q_reg[ks][2]),"r"(q_reg[ks][3]),"r"(b0),"r"(b1));
+                    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\n"
+                                 : "+f"(s1[0]),"+f"(s1[1]),"+f"(s1[2]),"+f"(s1[3])
+                                 : "r"(q_reg[ks][0]),"r"(q_reg[ks][1]),"r"(q_reg[ks][2]),"r"(q_reg[ks][3]),"r"(b2),"r"(b3));
+                }
+                int tc0 = tig * 2, tc1 = tc0 + 1, tc2 = 8 + tig * 2, tc3 = tc2 + 1;
+                auto allow_tc = [&](int tc) -> bool {
+                    if (tc >= my_n_tok) return false;
+                    int ta = t0 + tb + tc;
+                    if (ta >= tree_base) {
+                        return ((my_mask >> (ta - tree_base)) & 1u) != 0u;
+                    }
+                    return true;
+                };
+                if (!allow_tc(tc0)) { s0[0] = -1e30f; s0[2] = -1e30f; }
+                if (!allow_tc(tc1)) { s0[1] = -1e30f; s0[3] = -1e30f; }
+                if (!allow_tc(tc2)) { s1[0] = -1e30f; s1[2] = -1e30f; }
+                if (!allow_tc(tc3)) { s1[1] = -1e30f; s1[3] = -1e30f; }
+
+                float mt0 = fmaxf(fmaxf(s0[0], s0[1]), fmaxf(s1[0], s1[1]));
+                mt0 = fmaxf(mt0, __shfl_xor_sync(0xffffffffu, mt0, 1));
+                mt0 = fmaxf(mt0, __shfl_xor_sync(0xffffffffu, mt0, 2));
+                float m0_new = fmaxf(m0, mt0);
+                float alpha0 = (m0 > -1e29f) ? __expf(m0 - m0_new) : 0.0f;
+                float p0_0 = (s0[0] > -1e29f) ? __expf(s0[0] - m0_new) : 0.0f;
+                float p0_1 = (s0[1] > -1e29f) ? __expf(s0[1] - m0_new) : 0.0f;
+                float p0_2 = (s1[0] > -1e29f) ? __expf(s1[0] - m0_new) : 0.0f;
+                float p0_3 = (s1[1] > -1e29f) ? __expf(s1[1] - m0_new) : 0.0f;
+                float lt0 = (p0_0 + p0_1) + (p0_2 + p0_3);
+                lt0 += __shfl_xor_sync(0xffffffffu, lt0, 1); lt0 += __shfl_xor_sync(0xffffffffu, lt0, 2);
+                l0 = fmaf(l0, alpha0, lt0); m0 = m0_new;
+
+                float mt1 = fmaxf(fmaxf(s0[2], s0[3]), fmaxf(s1[2], s1[3]));
+                mt1 = fmaxf(mt1, __shfl_xor_sync(0xffffffffu, mt1, 1));
+                mt1 = fmaxf(mt1, __shfl_xor_sync(0xffffffffu, mt1, 2));
+                float m1_new = fmaxf(m1, mt1);
+                float alpha1 = (m1 > -1e29f) ? __expf(m1 - m1_new) : 0.0f;
+                float p1_0 = (s0[2] > -1e29f) ? __expf(s0[2] - m1_new) : 0.0f;
+                float p1_1 = (s0[3] > -1e29f) ? __expf(s0[3] - m1_new) : 0.0f;
+                float p1_2 = (s1[2] > -1e29f) ? __expf(s1[2] - m1_new) : 0.0f;
+                float p1_3 = (s1[3] > -1e29f) ? __expf(s1[3] - m1_new) : 0.0f;
+                float lt1 = (p1_0 + p1_1) + (p1_2 + p1_3);
+                lt1 += __shfl_xor_sync(0xffffffffu, lt1, 1); lt1 += __shfl_xor_sync(0xffffffffu, lt1, 2);
+                l1 = fmaf(l1, alpha1, lt1); m1 = m1_new;
+
+                __half2 hp0 = __floats2half2_rn(p0_0, p0_1), hp1 = __floats2half2_rn(p1_0, p1_1);
+                __half2 hp2 = __floats2half2_rn(p0_2, p0_3), hp3 = __floats2half2_rn(p1_2, p1_3);
+                uint32_t pa0, pa1, pa2, pa3;
+                memcpy(&pa0, &hp0, 4); memcpy(&pa1, &hp1, 4); memcpy(&pa2, &hp2, 4); memcpy(&pa3, &hp3, 4);
+
+                int v_row = tb + (lane & 15);
+                #pragma unroll
+                for (int dt2 = 0; dt2 < 8; ++dt2) {
+                    uint32_t smem_v = static_cast<uint32_t>(__cvta_generic_to_shared(&smem_V[v_row][dt2 * 16 + v_col]));
+                    uint32_t vb0, vb1, vb2, vb3;
+                    asm volatile("ldmatrix.sync.aligned.x4.trans.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                                 : "=r"(vb0),"=r"(vb1),"=r"(vb2),"=r"(vb3) : "r"(smem_v));
+                    int dt0 = dt2 * 2, dt1 = dt0 + 1;
+                    o_acc[dt0][0] *= alpha0; o_acc[dt0][1] *= alpha0;
+                    o_acc[dt0][2] *= alpha1; o_acc[dt0][3] *= alpha1;
+                    o_acc[dt1][0] *= alpha0; o_acc[dt1][1] *= alpha0;
+                    o_acc[dt1][2] *= alpha1; o_acc[dt1][3] *= alpha1;
+                    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\n"
+                                 : "+f"(o_acc[dt0][0]),"+f"(o_acc[dt0][1]),"+f"(o_acc[dt0][2]),"+f"(o_acc[dt0][3])
+                                 : "r"(pa0),"r"(pa1),"r"(pa2),"r"(pa3),"r"(vb0),"r"(vb1));
+                    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\n"
+                                 : "+f"(o_acc[dt1][0]),"+f"(o_acc[dt1][1]),"+f"(o_acc[dt1][2]),"+f"(o_acc[dt1][3])
+                                 : "r"(pa0),"r"(pa1),"r"(pa2),"r"(pa3),"r"(vb2),"r"(vb3));
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (valid_q) {
+        int qh0 = static_cast<int>(blockIdx.z) * RT_GQA + group_id;
+        int qh1 = qh0 + 8;
+        size_t p_slot0 = static_cast<size_t>(row * RT_HQ + qh0) * SPLITS + blockIdx.x;
+        size_t p_slot1 = static_cast<size_t>(row * RT_HQ + qh1) * SPLITS + blockIdx.x;
+        if (m0 > -1e29f) {
+            #pragma unroll
+            for (int dt = 0; dt < 16; ++dt) {
+                int d = dt * 8 + tig * 2;
+                *reinterpret_cast<float2*>(&part_O[p_slot0 * RT_D + d]) = make_float2(o_acc[dt][0], o_acc[dt][1]);
+            }
+        }
+        if (m1 > -1e29f) {
+            #pragma unroll
+            for (int dt = 0; dt < 16; ++dt) {
+                int d = dt * 8 + tig * 2;
+                *reinterpret_cast<float2*>(&part_O[p_slot1 * RT_D + d]) = make_float2(o_acc[dt][2], o_acc[dt][3]);
+            }
+        }
+        if (tig == 0) {
+            part_m[p_slot0] = m0; part_l[p_slot0] = l0;
+            part_m[p_slot1] = m1; part_l[p_slot1] = l1;
+        }
+    }
+}
+
 // -----------------------------------------------------------------------------
 // 4. #5: Q8_0 SWA Ring Kernels (--swa-q8: 51.8 MiB/slot vs 97.5 MiB/slot, lossless 8-bit!)
 //    Layout per slot: qs [2, swa_ring, 128] int8_t + sc [2, swa_ring, 4] __half (1 scale / 32 dims)
@@ -3388,6 +3630,96 @@ __global__ void rt_global_compact_q4_paged_kernel(
     }
 }
 
+// v2.13.0 (Perf #4a): Fused All-Layer DDTree Winning-Path KV Compaction (52 launches -> 2!)
+__global__ void rt_swa_compact_f16_all_layers_kernel(
+    __half* const* __restrict__ K_rings,
+    __half* const* __restrict__ V_rings,
+    int slot_idx,
+    const int* __restrict__ d_path, int n_commit, int base_pos, int swa_ring
+) {
+    int kvh = blockIdx.x;    // 0..1
+    int layer = blockIdx.y;  // 0..n_swa_layers-1
+    int d = threadIdx.x;     // 0..127
+    size_t slot_elem_off = static_cast<size_t>(slot_idx) * RT_HKV * swa_ring * RT_D;
+    __half* kb = K_rings[layer] + slot_elem_off + static_cast<size_t>(kvh) * swa_ring * RT_D;
+    __half* vb = V_rings[layer] + slot_elem_off + static_cast<size_t>(kvh) * swa_ring * RT_D;
+    __half kr[16], vr[16];
+    for (int j = 0; j < n_commit; ++j) {
+        int src_slot = (base_pos + d_path[j]) % swa_ring;
+        kr[j] = kb[static_cast<size_t>(src_slot) * RT_D + d];
+        vr[j] = vb[static_cast<size_t>(src_slot) * RT_D + d];
+    }
+    for (int j = 0; j < n_commit; ++j) {
+        int dst_slot = (base_pos + j) % swa_ring;
+        kb[static_cast<size_t>(dst_slot) * RT_D + d] = kr[j];
+        vb[static_cast<size_t>(dst_slot) * RT_D + d] = vr[j];
+    }
+}
+
+__global__ void rt_global_compact_q4_paged_all_layers_kernel(
+    uint4* const* __restrict__ K_qs_arr, __half* const* __restrict__ K_sc_arr,
+    uint4* const* __restrict__ V_qs_arr, __half* const* __restrict__ V_sc_arr,
+    const int* __restrict__ d_block_table,
+    const int* __restrict__ d_path, int n_commit, int base_pos, int max_ctx
+) {
+    int layer = blockIdx.x; // 0..n_glob_layers-1
+    int tid = threadIdx.x;  // 0..15: is_v(1) | kvh(1) | blk(2)
+    int is_v = tid >> 3;
+    int kvh = (tid >> 2) & 1;
+    int blk = tid & 3;
+    uint4* qs = (is_v ? V_qs_arr[layer] : K_qs_arr[layer]) + static_cast<size_t>(kvh) * max_ctx * 4;
+    __half* sc = (is_v ? V_sc_arr[layer] : K_sc_arr[layer]) + static_cast<size_t>(kvh) * max_ctx * 4;
+
+    uint4 q_reg[16];
+    __half s_reg[16];
+    for (int j = 0; j < n_commit; ++j) {
+        int lp = base_pos + d_path[j];
+        int phys = d_block_table[lp >> 6] * RT_PAGE_SIZE + (lp & 63);
+        size_t off = static_cast<size_t>(phys) * 4 + blk;
+        q_reg[j] = qs[off];
+        s_reg[j] = sc[off];
+    }
+    for (int j = 0; j < n_commit; ++j) {
+        int lp = base_pos + j;
+        int phys = d_block_table[lp >> 6] * RT_PAGE_SIZE + (lp & 63);
+        size_t off = static_cast<size_t>(phys) * 4 + blk;
+        qs[off] = q_reg[j];
+        sc[off] = s_reg[j];
+    }
+}
+
+static int rt_transfer_pages_plane_coalesced(
+    cudaStream_t s,
+    uint8_t* dev_base,
+    uint8_t*& host_ptr,
+    const int* h_pages,
+    int n_pages,
+    size_t page_bytes,
+    size_t head_stride,
+    cudaMemcpyKind kind
+) {
+    for (int kvh = 0; kvh < RT_HKV; ++kvh) {
+        uint8_t* d_head = dev_base + static_cast<size_t>(kvh) * head_stride;
+        int i = 0;
+        while (i < n_pages) {
+            int start_page = h_pages[i];
+            int j = i + 1;
+            while (j < n_pages && h_pages[j] == h_pages[j - 1] + 1) ++j;
+            int run = j - i;
+            size_t bytes = static_cast<size_t>(run) * page_bytes;
+            uint8_t* d_run = d_head + static_cast<size_t>(start_page) * page_bytes;
+            if (kind == cudaMemcpyDeviceToHost) {
+                CUDA_CHECK(cudaMemcpyAsync(host_ptr, d_run, bytes, cudaMemcpyDeviceToHost, s));
+            } else {
+                CUDA_CHECK(cudaMemcpyAsync(d_run, host_ptr, bytes, cudaMemcpyHostToDevice, s));
+            }
+            host_ptr += bytes;
+            i = j;
+        }
+    }
+    return 0;
+}
+
 } // namespace
 
 extern "C" {
@@ -3689,12 +4021,49 @@ int glimmer_rt_global_decode_q4_paged_batched(
         d_block_tables, bt_stride, d_positions, nullptr, nullptr, batch, max_ctx, use_tc_v2);
 }
 
+int glimmer_rt_global_decode_q4_paged_batched_qtiled(
+    void* stream, const float* Q, const float* K, const float* V,
+    void* K_qs, void* K_sc, void* V_qs, void* V_sc,
+    float* part_O, float* part_m, float* part_l, float* O,
+    const int* d_block_tables, int bt_stride, const int* d_positions,
+    const int* d_tree_base, const uint32_t* d_tree_masks,
+    const int* d_tile_row_start, const int* d_tile_row_count,
+    int max_tiles, int batch, int max_ctx
+) {
+    cudaStream_t s = static_cast<cudaStream_t>(stream);
+    uint4* kq = static_cast<uint4*>(K_qs);
+    __half* ks = static_cast<__half*>(K_sc);
+    uint4* vq = static_cast<uint4*>(V_qs);
+    __half* vs = static_cast<__half*>(V_sc);
+    rt_global_append_q4_paged_batched_kernel<<<batch, 16, 0, s>>>(
+        K, V, kq, ks, vq, vs, d_block_tables, bt_stride, d_positions, max_ctx);
+    constexpr int SPLITS = 32;
+    rt_global_decode_q4_paged_batched_qtiled_kernel<SPLITS><<<dim3(SPLITS, max_tiles, RT_HKV), 256, 0, s>>>(
+        Q, kq, ks, vq, vs, part_O, part_m, part_l,
+        d_block_tables, bt_stride, d_positions, d_tree_base, d_tree_masks,
+        d_tile_row_start, d_tile_row_count, max_ctx);
+    rt_global_verify_merge_kernel<<<dim3(RT_HQ, batch), RT_D, 0, s>>>(part_O, part_m, part_l, O, SPLITS);
+    return 0;
+}
+
 int glimmer_rt_swa_compact_f16(
     void* stream, void* K_ring, void* V_ring, const int* d_path, int n_commit, int base_pos, int swa_ring
 ) {
     if (n_commit <= 1) return 0;
     rt_swa_compact_f16_kernel<<<RT_HKV, RT_D, 0, static_cast<cudaStream_t>(stream)>>>(
         static_cast<__half*>(K_ring), static_cast<__half*>(V_ring), d_path, n_commit, base_pos, swa_ring);
+    return 0;
+}
+
+int glimmer_rt_swa_compact_f16_all_layers(
+    void* stream, void* const* d_K_rings, void* const* d_V_rings, int n_swa_layers,
+    int slot_idx, const int* d_path, int n_commit, int base_pos, int swa_ring
+) {
+    if (n_commit <= 1 || n_swa_layers <= 0) return 0;
+    rt_swa_compact_f16_all_layers_kernel<<<dim3(RT_HKV, n_swa_layers), RT_D, 0, static_cast<cudaStream_t>(stream)>>>(
+        reinterpret_cast<__half* const*>(d_K_rings),
+        reinterpret_cast<__half* const*>(d_V_rings),
+        slot_idx, d_path, n_commit, base_pos, swa_ring);
     return 0;
 }
 
@@ -3706,6 +4075,23 @@ int glimmer_rt_global_compact_q4_paged(
     rt_global_compact_q4_paged_kernel<<<1, 16, 0, static_cast<cudaStream_t>(stream)>>>(
         static_cast<uint4*>(K_qs), static_cast<__half*>(K_sc),
         static_cast<uint4*>(V_qs), static_cast<__half*>(V_sc),
+        d_block_table, d_path, n_commit, base_pos, max_ctx);
+    return 0;
+}
+
+int glimmer_rt_global_compact_q4_paged_all_layers(
+    void* stream,
+    void* const* d_K_qs_arr, void* const* d_K_sc_arr,
+    void* const* d_V_qs_arr, void* const* d_V_sc_arr,
+    int n_glob_layers, const int* d_block_table, const int* d_path,
+    int n_commit, int base_pos, int max_ctx
+) {
+    if (n_commit <= 1 || n_glob_layers <= 0) return 0;
+    rt_global_compact_q4_paged_all_layers_kernel<<<n_glob_layers, 16, 0, static_cast<cudaStream_t>(stream)>>>(
+        reinterpret_cast<uint4* const*>(d_K_qs_arr),
+        reinterpret_cast<__half* const*>(d_K_sc_arr),
+        reinterpret_cast<uint4* const*>(d_V_qs_arr),
+        reinterpret_cast<__half* const*>(d_V_sc_arr),
         d_block_table, d_path, n_commit, base_pos, max_ctx);
     return 0;
 }
@@ -3768,11 +4154,14 @@ int glimmer_rt_swa_decode_batched_q8(
 }
 
 // Park/Restore an arbitrary list of physical 64-token Global KV pages for Pause-and-Offload (#4)!
+// v2.13.0 (Perf #4b): Plane-major layout with contiguous physical-page run coalescing
+// (cuts 162K tiny copies -> ~104 bulk PCIe 4.0 DMAs at 100K ctx; fragmentation-invariant on restore!).
 int glimmer_rt_kv_park_pages_layer(
     void* stream,
     const void* d_Kqs, const void* d_Ksc, const void* d_Vqs, const void* d_Vsc,
     void* h_pinned_dst, const int* h_pages, int n_pages, int max_ctx
 ) {
+    if (n_pages <= 0) return 0;
     cudaStream_t s = static_cast<cudaStream_t>(stream);
     uint8_t* dst = static_cast<uint8_t*>(h_pinned_dst);
     const size_t pq_bytes = static_cast<size_t>(RT_PAGE_SIZE) * 4 * sizeof(uint4); // 4096 B
@@ -3780,22 +4169,17 @@ int glimmer_rt_kv_park_pages_layer(
     const size_t qs_stride = static_cast<size_t>(max_ctx) * 4 * sizeof(uint4);
     const size_t sc_stride = static_cast<size_t>(max_ctx) * 4 * sizeof(__half);
 
-    const uint8_t* kq = static_cast<const uint8_t*>(d_Kqs);
-    const uint8_t* ks = static_cast<const uint8_t*>(d_Ksc);
-    const uint8_t* vq = static_cast<const uint8_t*>(d_Vqs);
-    const uint8_t* vs = static_cast<const uint8_t*>(d_Vsc);
-
-    for (int i = 0; i < n_pages; ++i) {
-        size_t q_off = static_cast<size_t>(h_pages[i]) * pq_bytes;
-        size_t s_off = static_cast<size_t>(h_pages[i]) * ps_bytes;
-        for (int kvh = 0; kvh < RT_HKV; ++kvh) {
-            CUDA_CHECK(cudaMemcpyAsync(dst, kq + kvh * qs_stride + q_off, pq_bytes, cudaMemcpyDeviceToHost, s)); dst += pq_bytes;
-            CUDA_CHECK(cudaMemcpyAsync(dst, ks + kvh * sc_stride + s_off, ps_bytes, cudaMemcpyDeviceToHost, s)); dst += ps_bytes;
-            CUDA_CHECK(cudaMemcpyAsync(dst, vq + kvh * qs_stride + q_off, pq_bytes, cudaMemcpyDeviceToHost, s)); dst += pq_bytes;
-            CUDA_CHECK(cudaMemcpyAsync(dst, vs + kvh * sc_stride + s_off, ps_bytes, cudaMemcpyDeviceToHost, s)); dst += ps_bytes;
-        }
-    }
-    return 0;
+    int rc = rt_transfer_pages_plane_coalesced(
+        s, const_cast<uint8_t*>(static_cast<const uint8_t*>(d_Kqs)), dst, h_pages, n_pages, pq_bytes, qs_stride, cudaMemcpyDeviceToHost);
+    if (rc != 0) return rc;
+    rc = rt_transfer_pages_plane_coalesced(
+        s, const_cast<uint8_t*>(static_cast<const uint8_t*>(d_Ksc)), dst, h_pages, n_pages, ps_bytes, sc_stride, cudaMemcpyDeviceToHost);
+    if (rc != 0) return rc;
+    rc = rt_transfer_pages_plane_coalesced(
+        s, const_cast<uint8_t*>(static_cast<const uint8_t*>(d_Vqs)), dst, h_pages, n_pages, pq_bytes, qs_stride, cudaMemcpyDeviceToHost);
+    if (rc != 0) return rc;
+    return rt_transfer_pages_plane_coalesced(
+        s, const_cast<uint8_t*>(static_cast<const uint8_t*>(d_Vsc)), dst, h_pages, n_pages, ps_bytes, sc_stride, cudaMemcpyDeviceToHost);
 }
 
 int glimmer_rt_kv_restore_pages_layer(
@@ -3803,29 +4187,25 @@ int glimmer_rt_kv_restore_pages_layer(
     void* d_Kqs, void* d_Ksc, void* d_Vqs, void* d_Vsc,
     const void* h_pinned_src, const int* h_pages, int n_pages, int max_ctx
 ) {
+    if (n_pages <= 0) return 0;
     cudaStream_t s = static_cast<cudaStream_t>(stream);
-    const uint8_t* src = static_cast<const uint8_t*>(h_pinned_src);
+    uint8_t* src = const_cast<uint8_t*>(static_cast<const uint8_t*>(h_pinned_src));
     const size_t pq_bytes = static_cast<size_t>(RT_PAGE_SIZE) * 4 * sizeof(uint4);
     const size_t ps_bytes = static_cast<size_t>(RT_PAGE_SIZE) * 4 * sizeof(__half);
     const size_t qs_stride = static_cast<size_t>(max_ctx) * 4 * sizeof(uint4);
     const size_t sc_stride = static_cast<size_t>(max_ctx) * 4 * sizeof(__half);
 
-    uint8_t* kq = static_cast<uint8_t*>(d_Kqs);
-    uint8_t* ks = static_cast<uint8_t*>(d_Ksc);
-    uint8_t* vq = static_cast<uint8_t*>(d_Vqs);
-    uint8_t* vs = static_cast<uint8_t*>(d_Vsc);
-
-    for (int i = 0; i < n_pages; ++i) {
-        size_t q_off = static_cast<size_t>(h_pages[i]) * pq_bytes;
-        size_t s_off = static_cast<size_t>(h_pages[i]) * ps_bytes;
-        for (int kvh = 0; kvh < RT_HKV; ++kvh) {
-            CUDA_CHECK(cudaMemcpyAsync(kq + kvh * qs_stride + q_off, src, pq_bytes, cudaMemcpyHostToDevice, s)); src += pq_bytes;
-            CUDA_CHECK(cudaMemcpyAsync(ks + kvh * sc_stride + s_off, src, ps_bytes, cudaMemcpyHostToDevice, s)); src += ps_bytes;
-            CUDA_CHECK(cudaMemcpyAsync(vq + kvh * qs_stride + q_off, src, pq_bytes, cudaMemcpyHostToDevice, s)); src += pq_bytes;
-            CUDA_CHECK(cudaMemcpyAsync(vs + kvh * sc_stride + s_off, src, ps_bytes, cudaMemcpyHostToDevice, s)); src += ps_bytes;
-        }
-    }
-    return 0;
+    int rc = rt_transfer_pages_plane_coalesced(
+        s, static_cast<uint8_t*>(d_Kqs), src, h_pages, n_pages, pq_bytes, qs_stride, cudaMemcpyHostToDevice);
+    if (rc != 0) return rc;
+    rc = rt_transfer_pages_plane_coalesced(
+        s, static_cast<uint8_t*>(d_Ksc), src, h_pages, n_pages, ps_bytes, sc_stride, cudaMemcpyHostToDevice);
+    if (rc != 0) return rc;
+    rc = rt_transfer_pages_plane_coalesced(
+        s, static_cast<uint8_t*>(d_Vqs), src, h_pages, n_pages, pq_bytes, qs_stride, cudaMemcpyHostToDevice);
+    if (rc != 0) return rc;
+    return rt_transfer_pages_plane_coalesced(
+        s, static_cast<uint8_t*>(d_Vsc), src, h_pages, n_pages, ps_bytes, sc_stride, cudaMemcpyHostToDevice);
 }
 
 } // extern "C"

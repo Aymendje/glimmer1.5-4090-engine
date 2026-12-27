@@ -214,7 +214,7 @@ impl HybridKvCache {
 
     /// Return a pinned DDR4 SWA buffer to the reusable pool instead of calling `cudaFreeHost`.
     pub fn recycle_swa_pinned(&mut self, buf: PinnedHostBuf) {
-        if buf.len_bytes() == self.swa_slot_total_bytes() && self.swa_pinned_pool.len() < 8 {
+        if buf.len_bytes() == self.swa_slot_total_bytes() && self.swa_pinned_pool.len() < 16 {
             self.swa_pinned_pool.push(buf);
         }
     }
@@ -482,7 +482,7 @@ impl HybridKvCache {
     }
 
     fn paged_snapshot_magic(&self) -> &'static [u8; 4] {
-        if self.swa_q8 { b"GKP4" } else { b"GKP3" }
+        if self.swa_q8 { b"GKP6" } else { b"GKP5" }
     }
 
     /// Park the currently active GPU KV cache (slot 0 + optional DFlash 2 ring) into pinned DDR4 RAM over PCIe 4.0 x16!
@@ -816,8 +816,8 @@ impl HybridKvCache {
 
     /// Persist up to `max_entries` warm Radix+SWA snapshots from `PagedKvPool` to `dir` as `.kvpaged`
     /// files on graceful SIGTERM so warm prefixes survive container restarts in Unified Paged Mode!
-    /// Uses versioned magic (`GKP3`/`GKP4`), model/config fingerprint, `earliest_valid_pos`, `abl_on`,
-    /// checked writes, and atomic rename publication.
+    /// Uses versioned magic (`GKP5`/`GKP6`, coalesced plane-major pages), model/config fingerprint,
+    /// `earliest_valid_pos`, `abl_on`, checked writes, and atomic rename publication.
     pub fn save_paged_radix_to_dir(
         &self,
         pool: &crate::paged_kv::PagedKvPool,
@@ -898,7 +898,7 @@ impl HybridKvCache {
     }
 
     /// Reload persisted `.kvpaged` Radix+SWA snapshots directly into `PagedKvPool` on startup!
-    /// Rejects legacy snapshots without `GKP3`/`GKP4` magic or mismatched `config_fingerprint`.
+    /// Rejects legacy snapshots without `GKP5`/`GKP6` magic or mismatched `config_fingerprint`.
     pub fn load_paged_radix_from_dir(
         &self,
         pool: &mut crate::paged_kv::PagedKvPool,
@@ -976,7 +976,7 @@ impl HybridKvCache {
                 continue;
             }
             if self.restore_global_pages(&pages, &g_buf, stream).is_ok() {
-                pool.register_prefix_full(
+                let _ = pool.register_prefix_full(
                     &tokens,
                     &pages,
                     s_buf,
