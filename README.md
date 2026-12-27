@@ -4,6 +4,8 @@ A dedicated, from-scratch **Rust + `sm_89` CUDA** inference engine built specifi
 
 No multi-GPU, multi-architecture, or generic backend abstraction layers — every CUDA kernel, hybrid KV layout, speculative drafter op, and PCIe DMA path is tuned specifically for AD102 (`sm_89`) and Muse Glimmer 1.5's exact architecture (`52L = 39 SWA + 13 Global NoPE`, `d=6656`, `ff=19968`, `GQA 32:2`, `D=128`, native **1,048,576-token** context, plus 5-layer DFlash 2 drafter and 50-layer ViT vision/video encoder).
 
+For a complete deep-dive into every kernel, VRAM/DDR4 memory layout, DDTree verification algorithm, paged SWA reuse invariant, and rejected experiments, see **[ARCHITECTURE.md](ARCHITECTURE.md)**.
+
 ---
 
 ## Key Capabilities (`v2.11.1`)
