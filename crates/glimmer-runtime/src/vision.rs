@@ -1725,6 +1725,11 @@ pub fn extract_and_transcribe_video_audio(
 
 // -----------------------------------------------------------------------------
 // Native Office Document Ingestion (.docx, .xlsx, .pptx, .csv, .txt, .md)
+// Security: Uses a pure character-level tag stripper (no DTD, no external entity /
+// XXE expansion, no XInclude, and no network fetches). Archive entries are validated
+// against zip-slip traversal and bounded to 16 MiB/entry & 32 MiB cumulative.
+// TODO(security): Malware scanning and active-content CDR (macro stripping) for
+// untrusted third-party attachments are delegated to upstream ingress proxies.
 // -----------------------------------------------------------------------------
 
 fn decode_xml_entities(s: &str) -> String {
@@ -1770,6 +1775,17 @@ fn strip_xml_tags(xml: &str, block_tags: &[&str], tab_tags: &[&str]) -> String {
     out.trim().to_string()
 }
 
+const MAX_OFFICE_ENTRY_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_OFFICE_ARCHIVE_BYTES: usize = 32 * 1024 * 1024;
+
+fn is_safe_zip_entry(entry: &str) -> bool {
+    !entry.is_empty()
+        && !entry.starts_with('/')
+        && !entry.starts_with('\\')
+        && !entry.contains("..")
+        && !entry.contains('\0')
+}
+
 fn unzip_list(zip_path: &Path) -> Result<Vec<String>> {
     let out = Command::new("unzip")
         .args(["-Z1"])
@@ -1780,19 +1796,39 @@ fn unzip_list(zip_path: &Path) -> Result<Vec<String>> {
     Ok(String::from_utf8_lossy(&out.stdout)
         .lines()
         .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+        .filter(|s| is_safe_zip_entry(s))
         .collect())
 }
 
 fn unzip_entry(zip_path: &Path, entry: &str) -> Result<String> {
-    let out = Command::new("unzip")
+    use std::io::Read as _;
+    ensure!(is_safe_zip_entry(entry), "unsafe zip entry path rejected: {entry}");
+    let mut child = Command::new("unzip")
         .args(["-p"])
         .arg(zip_path)
+        .arg("--")
         .arg(entry)
-        .output()
-        .context("failed to execute unzip -p")?;
-    ensure!(out.status.success(), "unzip -p {entry} failed");
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .context("failed to spawn unzip -p")?;
+    let mut buf = Vec::new();
+    if let Some(stdout) = child.stdout.take() {
+        stdout
+            .take(MAX_OFFICE_ENTRY_BYTES + 1)
+            .read_to_end(&mut buf)
+            .context("failed reading unzip -p stdout")?;
+    }
+    if buf.len() as u64 > MAX_OFFICE_ENTRY_BYTES {
+        let _ = child.kill();
+        let _ = child.wait();
+        bail!(
+            "Office archive entry '{entry}' exceeded max decompressed size ({MAX_OFFICE_ENTRY_BYTES} bytes)"
+        );
+    }
+    let status = child.wait().context("failed waiting for unzip -p")?;
+    ensure!(status.success(), "unzip -p {entry} failed");
+    Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
 fn parse_xlsx_shared_strings(xml: &str) -> Vec<String> {
@@ -1887,8 +1923,15 @@ pub fn extract_office_document_text(bytes: &[u8], hint: &str) -> Result<String> 
 
     // 2. XLSX
     if entries.iter().any(|e| e.starts_with("xl/worksheets/sheet")) || lower.contains("xlsx") || lower.contains("spreadsheetml") {
+        let mut total_bytes: usize = 0;
         let shared = if entries.iter().any(|e| e == "xl/sharedStrings.xml") {
-            parse_xlsx_shared_strings(&unzip_entry(&tmp_zip, "xl/sharedStrings.xml")?)
+            let xml = unzip_entry(&tmp_zip, "xl/sharedStrings.xml")?;
+            total_bytes = total_bytes.saturating_add(xml.len());
+            ensure!(
+                total_bytes <= MAX_OFFICE_ARCHIVE_BYTES,
+                "Office archive exceeded max total decompressed size ({MAX_OFFICE_ARCHIVE_BYTES} bytes)"
+            );
+            parse_xlsx_shared_strings(&xml)
         } else {
             Vec::new()
         };
@@ -1906,6 +1949,11 @@ pub fn extract_office_document_text(bytes: &[u8], hint: &str) -> Result<String> 
         let mut sections = Vec::new();
         for (i, sh) in sheets.iter().enumerate() {
             let xml = unzip_entry(&tmp_zip, sh)?;
+            total_bytes = total_bytes.saturating_add(xml.len());
+            ensure!(
+                total_bytes <= MAX_OFFICE_ARCHIVE_BYTES,
+                "Office archive exceeded max total decompressed size ({MAX_OFFICE_ARCHIVE_BYTES} bytes)"
+            );
             let table = parse_xlsx_sheet(&xml, &shared);
             if !table.is_empty() {
                 sections.push(format!("[Sheet {}]\n{table}", i + 1));
@@ -1916,6 +1964,7 @@ pub fn extract_office_document_text(bytes: &[u8], hint: &str) -> Result<String> 
 
     // 3. PPTX
     if entries.iter().any(|e| e.starts_with("ppt/slides/slide")) || lower.contains("pptx") || lower.contains("presentationml") {
+        let mut total_bytes: usize = 0;
         let mut slides: Vec<String> = entries
             .iter()
             .filter(|e| e.starts_with("ppt/slides/slide") && e.ends_with(".xml"))
@@ -1930,6 +1979,11 @@ pub fn extract_office_document_text(bytes: &[u8], hint: &str) -> Result<String> 
         let mut sections = Vec::new();
         for (i, sl) in slides.iter().enumerate() {
             let xml = unzip_entry(&tmp_zip, sl)?;
+            total_bytes = total_bytes.saturating_add(xml.len());
+            ensure!(
+                total_bytes <= MAX_OFFICE_ARCHIVE_BYTES,
+                "Office archive exceeded max total decompressed size ({MAX_OFFICE_ARCHIVE_BYTES} bytes)"
+            );
             let body = strip_xml_tags(&xml, &["/a:p", "/a:tr"], &["/a:tc"]);
             if !body.is_empty() {
                 sections.push(format!("[Slide {}]\n{body}", i + 1));
@@ -1996,4 +2050,21 @@ fn parse_ppm_p6(data: &[u8]) -> Result<(Vec<u8>, u32, u32)> {
         expected
     );
     Ok((data[i..i + expected].to_vec(), w, h))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zip_entry_validator_blocks_traversal_and_nulls() {
+        assert!(is_safe_zip_entry("word/document.xml"));
+        assert!(is_safe_zip_entry("xl/worksheets/sheet1.xml"));
+        assert!(!is_safe_zip_entry(""));
+        assert!(!is_safe_zip_entry("../etc/passwd"));
+        assert!(!is_safe_zip_entry("word/../../etc/passwd"));
+        assert!(!is_safe_zip_entry("/etc/passwd"));
+        assert!(!is_safe_zip_entry("\\windows\\system32"));
+        assert!(!is_safe_zip_entry("word/doc\0.xml"));
+    }
 }

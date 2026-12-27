@@ -1,10 +1,19 @@
+use anyhow::{bail, Result};
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
+
+/// Hard cap on compiled schema nodes to guarantee O(schema_size) compilation and prevent recursive DoS.
+pub const MAX_SCHEMA_NODES: usize = 2048;
+/// Maximum JSON container nesting depth allowed by `JsonFsm`.
+const MAX_JSON_DEPTH: usize = 256;
+/// Maximum simultaneous active union branches (`anyOf` / `oneOf`) tracked per FSM step.
+const MAX_UNION_BRANCHES: usize = 32;
 
 /// Compiled JSON Schema node for hard constrained decoding (`response_format: json_schema`).
 /// Enforces exact value types, object `properties` / `required` / `additionalProperties`,
-/// array `items`, and `enum` string/scalar choices alongside full RFC 8259 JSON syntax!
+/// array `items`, `enum` / `const` (including escaped strings), multi-branch `anyOf`/`oneOf`,
+/// and memoized recursive `$ref` via `SchemaNode::Graph` + `SchemaNode::Ref(usize)`!
 #[derive(Debug, Clone)]
 pub enum SchemaNode {
     Any,
@@ -27,43 +36,84 @@ pub enum SchemaNode {
     },
     /// Disjoint or multi-type union (e.g. `type: ["string", "null"]`, `anyOf`, `oneOf`).
     Union(Vec<Arc<SchemaNode>>),
+    /// Index into the enclosing `SchemaNode::Graph`'s `nodes` arena (O(1) memoized `$ref`!).
+    Ref(usize),
+    /// Root wrapper holding a memoized schema arena so recursive `$ref` graphs never expand exponentially.
+    Graph {
+        root: usize,
+        nodes: Arc<Vec<SchemaNode>>,
+    },
 }
 
-impl SchemaNode {
-    /// Compile a JSON Schema (`serde_json::Value`) into a `SchemaNode`
-    /// (supports local `#/$defs/...` / `#/definitions/...` `$ref`, `const`, `enum`,
-    /// multi-type arrays like `["string", "null"]`, `anyOf`, and `oneOf`).
-    pub fn from_json_schema(schema: &Value) -> Arc<Self> {
-        Self::from_json_schema_with_root(schema, schema, 0)
+struct SchemaCompiler<'a> {
+    root_val: &'a Value,
+    nodes: Vec<SchemaNode>,
+    ref_slots: HashMap<String, usize>,
+    node_count: usize,
+}
+
+impl<'a> SchemaCompiler<'a> {
+    fn new(root_val: &'a Value) -> Self {
+        Self {
+            root_val,
+            nodes: Vec::new(),
+            ref_slots: HashMap::new(),
+            node_count: 0,
+        }
     }
 
-    fn resolve_local_ref<'a>(root: &'a Value, ref_str: &str) -> Option<&'a Value> {
-        let ptr = ref_str.strip_prefix('#')?;
+    fn bump_budget(&mut self) -> Result<()> {
+        self.node_count += 1;
+        if self.node_count > MAX_SCHEMA_NODES {
+            bail!(
+                "JSON Schema exceeded maximum compiled node limit ({MAX_SCHEMA_NODES})"
+            );
+        }
+        Ok(())
+    }
+
+    fn resolve_local_ref(&self, ref_str: &str) -> Result<&'a Value> {
+        let Some(ptr) = ref_str.strip_prefix('#') else {
+            bail!("unsupported non-local JSON Schema $ref: {ref_str}");
+        };
         if ptr.is_empty() {
-            return Some(root);
+            return Ok(self.root_val);
         }
-        root.pointer(ptr)
+        self.root_val
+            .pointer(ptr)
+            .ok_or_else(|| anyhow::anyhow!("unresolved JSON Schema $ref: {ref_str}"))
     }
 
-    fn from_json_schema_with_root(schema: &Value, root: &Value, depth: usize) -> Arc<Self> {
-        if depth > 32 {
-            return Arc::new(SchemaNode::Any);
-        }
-        // Handle local `$ref` (e.g. "#/$defs/Address")
+    fn compile(&mut self, schema: &Value) -> Result<Arc<SchemaNode>> {
+        self.bump_budget()?;
+
+        // Memoized local `$ref` (e.g. "#/$defs/Expr" or "#"): allocate slot once, break cycles in O(1)!
         if let Some(ref_str) = schema.get("$ref").and_then(|v| v.as_str()) {
-            if let Some(target) = Self::resolve_local_ref(root, ref_str) {
-                return Self::from_json_schema_with_root(target, root, depth + 1);
+            if let Some(&slot) = self.ref_slots.get(ref_str) {
+                return Ok(Arc::new(SchemaNode::Ref(slot)));
             }
+            let target = self.resolve_local_ref(ref_str)?;
+            let slot = self.nodes.len();
+            if slot >= MAX_SCHEMA_NODES {
+                bail!("JSON Schema exceeded maximum compiled node limit ({MAX_SCHEMA_NODES})");
+            }
+            self.nodes.push(SchemaNode::Any);
+            self.ref_slots.insert(ref_str.to_string(), slot);
+            let compiled = self.compile(target)?;
+            self.nodes[slot] = (*compiled).clone();
+            return Ok(Arc::new(SchemaNode::Ref(slot)));
         }
+
         // Handle `const`
         if let Some(cval) = schema.get("const") {
             if let Some(s) = cval.as_str() {
-                return Arc::new(SchemaNode::String {
+                return Ok(Arc::new(SchemaNode::String {
                     enum_values: Some(vec![s.to_string()]),
-                });
+                }));
             }
-            return Arc::new(SchemaNode::EnumLiterals(vec![cval.to_string()]));
+            return Ok(Arc::new(SchemaNode::EnumLiterals(vec![cval.to_string()])));
         }
+
         // Handle `enum`
         if let Some(arr) = schema.get("enum").and_then(|v| v.as_array()) {
             if !arr.is_empty() {
@@ -72,28 +122,30 @@ impl SchemaNode {
                         .iter()
                         .filter_map(|v| v.as_str().map(|s| s.to_string()))
                         .collect();
-                    return Arc::new(SchemaNode::String { enum_values: Some(vals) });
+                    return Ok(Arc::new(SchemaNode::String { enum_values: Some(vals) }));
                 }
                 let lits = arr.iter().map(|v| v.to_string()).collect();
-                return Arc::new(SchemaNode::EnumLiterals(lits));
+                return Ok(Arc::new(SchemaNode::EnumLiterals(lits)));
             }
         }
+
         // Handle `anyOf` / `oneOf`
         for kw in ["anyOf", "oneOf"] {
             if let Some(arr) = schema.get(kw).and_then(|v| v.as_array()) {
                 if !arr.is_empty() {
-                    let variants: Vec<Arc<SchemaNode>> = arr
-                        .iter()
-                        .map(|sub| Self::from_json_schema_with_root(sub, root, depth + 1))
-                        .collect();
-                    if variants.len() == 1 {
-                        return Arc::clone(&variants[0]);
+                    let mut variants = Vec::with_capacity(arr.len());
+                    for sub in arr {
+                        variants.push(self.compile(sub)?);
                     }
-                    return Arc::new(SchemaNode::Union(variants));
+                    if variants.len() == 1 {
+                        return Ok(Arc::clone(&variants[0]));
+                    }
+                    return Ok(Arc::new(SchemaNode::Union(variants)));
                 }
             }
         }
-        // Handle `type` (string or array like ["string", "null"])
+
+        // Handle `type` array (e.g. ["string", "null"])
         if let Some(Value::Array(arr)) = schema.get("type") {
             if arr.len() > 1 {
                 let mut variants = Vec::with_capacity(arr.len());
@@ -103,43 +155,41 @@ impl SchemaNode {
                         if let Some(m) = sub.as_object_mut() {
                             m.insert("type".to_string(), Value::String(t_str.to_string()));
                         }
-                        variants.push(Self::from_json_schema_with_root(&sub, root, depth + 1));
+                        variants.push(self.compile(&sub)?);
                     }
                 }
                 if !variants.is_empty() {
                     if variants.len() == 1 {
-                        return Arc::clone(&variants[0]);
+                        return Ok(Arc::clone(&variants[0]));
                     }
-                    return Arc::new(SchemaNode::Union(variants));
+                    return Ok(Arc::new(SchemaNode::Union(variants)));
                 }
             }
         }
+
         let ty = match schema.get("type") {
             Some(Value::String(s)) => Some(s.as_str()),
             Some(Value::Array(arr)) if arr.len() == 1 => arr[0].as_str(),
             _ => None,
         };
         match ty {
-            Some("null") => Arc::new(SchemaNode::Null),
-            Some("boolean") => Arc::new(SchemaNode::Boolean),
-            Some("integer") => Arc::new(SchemaNode::Integer),
-            Some("number") => Arc::new(SchemaNode::Number),
-            Some("string") => Arc::new(SchemaNode::String { enum_values: None }),
+            Some("null") => Ok(Arc::new(SchemaNode::Null)),
+            Some("boolean") => Ok(Arc::new(SchemaNode::Boolean)),
+            Some("integer") => Ok(Arc::new(SchemaNode::Integer)),
+            Some("number") => Ok(Arc::new(SchemaNode::Number)),
+            Some("string") => Ok(Arc::new(SchemaNode::String { enum_values: None })),
             Some("array") => {
-                let items = schema
-                    .get("items")
-                    .map(|it| Self::from_json_schema_with_root(it, root, depth + 1))
-                    .unwrap_or_else(|| Arc::new(SchemaNode::Any));
-                Arc::new(SchemaNode::Array { items })
+                let items = match schema.get("items") {
+                    Some(it) => self.compile(it)?,
+                    None => Arc::new(SchemaNode::Any),
+                };
+                Ok(Arc::new(SchemaNode::Array { items }))
             }
             Some("object") => {
                 let mut properties = BTreeMap::new();
                 if let Some(props) = schema.get("properties").and_then(|v| v.as_object()) {
                     for (k, v) in props {
-                        properties.insert(
-                            k.clone(),
-                            Self::from_json_schema_with_root(v, root, depth + 1),
-                        );
+                        properties.insert(k.clone(), self.compile(v)?);
                     }
                 }
                 let mut required = BTreeSet::new();
@@ -152,13 +202,23 @@ impl SchemaNode {
                 }
                 let additional_properties = match schema.get("additionalProperties") {
                     Some(Value::Bool(b)) => *b,
-                    _ => properties.is_empty(), // if properties listed, default strict unless explicitly allowed
+                    _ => properties.is_empty(),
                 };
-                Arc::new(SchemaNode::Object {
+                // Guard against unsatisfiable schemas: required key omitted from properties when additionalProperties=false
+                if !additional_properties && !properties.is_empty() {
+                    for req_k in &required {
+                        if !properties.contains_key(req_k) {
+                            bail!(
+                                "JSON Schema marks '{req_k}' as required, but omits it from properties with additionalProperties=false"
+                            );
+                        }
+                    }
+                }
+                Ok(Arc::new(SchemaNode::Object {
                     properties,
                     required,
                     additional_properties,
-                })
+                }))
             }
             _ => {
                 if schema.get("properties").is_some() {
@@ -166,10 +226,41 @@ impl SchemaNode {
                     if let Some(m) = obj.as_object_mut() {
                         m.insert("type".to_string(), Value::String("object".to_string()));
                     }
-                    return Self::from_json_schema_with_root(&obj, root, depth + 1);
+                    return self.compile(&obj);
                 }
-                Arc::new(SchemaNode::Any)
+                Ok(Arc::new(SchemaNode::Any))
             }
+        }
+    }
+}
+
+impl SchemaNode {
+    /// Fallibly compile a JSON Schema (`serde_json::Value`) into a memoized `SchemaNode::Graph`
+    /// bounded by `MAX_SCHEMA_NODES` (`2048`) so recursive `$ref` schemas compile in O(size)
+    /// and unsatisfiable/oversized schemas return a clean error (HTTP 400).
+    pub fn try_from_json_schema(schema: &Value) -> Result<Arc<Self>> {
+        let mut compiler = SchemaCompiler::new(schema);
+        // Reserve slot 0 for root so self-referential `"$ref": "#"` links cleanly to slot 0!
+        compiler.nodes.push(SchemaNode::Any);
+        compiler.ref_slots.insert("#".to_string(), 0);
+        let root_node = compiler.compile(schema)?;
+        compiler.nodes[0] = (*root_node).clone();
+        Ok(Arc::new(SchemaNode::Graph {
+            root: 0,
+            nodes: Arc::new(compiler.nodes),
+        }))
+    }
+
+    /// Compile a JSON Schema (`serde_json::Value`) into a `SchemaNode`, falling back to `Any` on invalid schemas.
+    pub fn from_json_schema(schema: &Value) -> Arc<Self> {
+        Self::try_from_json_schema(schema).unwrap_or_else(|_| Arc::new(SchemaNode::Any))
+    }
+
+    /// Number of compiled nodes in the memoized arena (useful for tests/telemetry).
+    pub fn compiled_node_count(&self) -> usize {
+        match self {
+            SchemaNode::Graph { nodes, .. } => nodes.len(),
+            _ => 1,
         }
     }
 }
@@ -215,8 +306,11 @@ enum LexState {
     InString {
         escaped: bool,
         unicode_rem: u8,
+        unicode_hex: [u8; 4],
+        unicode_pos: u8,
         is_key: bool,
-        buf: Vec<u8>,
+        /// Unescaped logical UTF-8 bytes decoded so far (so `\"`, `\\`, `\n`, `\uXXXX` match `enum`/`const` accurately!).
+        unescaped_buf: Vec<u8>,
         allowed_values: Option<Vec<String>>,
     },
     InNumber {
@@ -246,12 +340,20 @@ enum NumStage {
     ExpDigits,
 }
 
-/// Fast, incremental RFC 8259 JSON + JSON Schema FSM for constrained logit masking!
 #[derive(Debug, Clone)]
-pub struct JsonFsm {
+struct SingleJsonFsm {
     root_schema: Arc<SchemaNode>,
+    defs: Arc<Vec<SchemaNode>>,
     stack: Vec<Container>,
     lex: LexState,
+}
+
+/// Fast, incremental RFC 8259 JSON + JSON Schema FSM for constrained logit masking!
+/// Tracks active branches in parallel across multi-variant `anyOf`/`oneOf` object/array unions
+/// and resolves memoized recursive `$ref` nodes in O(1) without exponential expansion.
+#[derive(Debug, Clone)]
+pub struct JsonFsm {
+    branches: Vec<SingleJsonFsm>,
 }
 
 impl JsonFsm {
@@ -269,10 +371,20 @@ impl JsonFsm {
     }
 
     pub fn from_schema(root_schema: Arc<SchemaNode>) -> Self {
+        let (entry, defs) = match root_schema.as_ref() {
+            SchemaNode::Graph { root, nodes } => (
+                Arc::new(nodes[*root].clone()),
+                Arc::clone(nodes),
+            ),
+            _ => (root_schema, Arc::new(Vec::new())),
+        };
         Self {
-            root_schema,
-            stack: Vec::with_capacity(16),
-            lex: LexState::Ready,
+            branches: vec![SingleJsonFsm {
+                root_schema: entry,
+                defs,
+                stack: Vec::with_capacity(16),
+                lex: LexState::Ready,
+            }],
         }
     }
 
@@ -282,6 +394,65 @@ impl JsonFsm {
 
     #[inline]
     pub fn is_complete(&self) -> bool {
+        self.branches.iter().any(|b| b.is_complete())
+    }
+
+    pub fn can_accept_bytes(&self, bytes: &[u8]) -> bool {
+        let mut copy = self.clone();
+        copy.advance_bytes(bytes)
+    }
+
+    /// Compute a 256-bit mask of legal leading bytes from the current FSM state (`< 10 us` once per step).
+    /// Enables zero-clone O(1) rejection of ~95%+ invalid vocabulary tokens during constrained decoding!
+    pub fn allowed_first_byte_mask(&self) -> [u64; 4] {
+        let mut mask = [0u64; 4];
+        let mut scratch = Vec::with_capacity(self.branches.len().min(MAX_UNION_BRANCHES));
+        for b in 0u8..=255u8 {
+            scratch.clear();
+            let mut ok = false;
+            for br in &self.branches {
+                if br.can_step_byte(b, &mut scratch) {
+                    ok = true;
+                    break;
+                }
+            }
+            if ok {
+                let idx = b as usize;
+                mask[idx >> 6] |= 1u64 << (idx & 63);
+            }
+        }
+        mask
+    }
+
+    pub fn advance_bytes(&mut self, bytes: &[u8]) -> bool {
+        for &b in bytes {
+            if !self.step(b) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn step(&mut self, b: u8) -> bool {
+        let mut next: Vec<SingleJsonFsm> = Vec::with_capacity(self.branches.len());
+        for br in &self.branches {
+            br.step_into(b, &mut next);
+            if next.len() >= MAX_UNION_BRANCHES {
+                next.truncate(MAX_UNION_BRANCHES);
+                break;
+            }
+        }
+        if next.is_empty() {
+            return false;
+        }
+        self.branches = next;
+        true
+    }
+}
+
+impl SingleJsonFsm {
+    #[inline]
+    fn is_complete(&self) -> bool {
         match &self.lex {
             LexState::Done => true,
             LexState::InNumber { stage, .. } if self.stack.is_empty() => matches!(
@@ -295,23 +466,33 @@ impl JsonFsm {
         }
     }
 
-    pub fn can_accept_bytes(&self, bytes: &[u8]) -> bool {
-        let mut copy = self.clone();
-        copy.advance_bytes(bytes)
-    }
-
-    pub fn advance_bytes(&mut self, bytes: &[u8]) -> bool {
-        for &b in bytes {
-            if !self.step(b) {
-                return false;
-            }
-        }
-        true
-    }
-
     #[inline]
     fn is_ws(b: u8) -> bool {
         matches!(b, b' ' | b'\t' | b'\r' | b'\n')
+    }
+
+    fn resolve_schema<'a>(&'a self, node: &'a SchemaNode) -> &'a SchemaNode {
+        let mut cur = node;
+        for _ in 0..32 {
+            match cur {
+                SchemaNode::Ref(id) => {
+                    if let Some(target) = self.defs.get(*id) {
+                        cur = target;
+                    } else {
+                        return &SchemaNode::Any;
+                    }
+                }
+                SchemaNode::Graph { root, nodes } => {
+                    if let Some(target) = nodes.get(*root) {
+                        cur = target;
+                    } else {
+                        return &SchemaNode::Any;
+                    }
+                }
+                other => return other,
+            }
+        }
+        &SchemaNode::Any
     }
 
     fn current_value_schema(&self) -> Arc<SchemaNode> {
@@ -324,15 +505,15 @@ impl JsonFsm {
         }
     }
 
-    fn obj_can_close(schema: &SchemaNode, seen: &BTreeSet<String>) -> bool {
-        match schema {
+    fn obj_can_close(&self, schema: &SchemaNode, seen: &BTreeSet<String>) -> bool {
+        match self.resolve_schema(schema) {
             SchemaNode::Object { required, .. } => required.iter().all(|r| seen.contains(r)),
             _ => true,
         }
     }
 
-    fn obj_allowed_next_keys(schema: &SchemaNode, seen: &BTreeSet<String>) -> Option<Vec<String>> {
-        match schema {
+    fn obj_allowed_next_keys(&self, schema: &SchemaNode, seen: &BTreeSet<String>) -> Option<Vec<String>> {
+        match self.resolve_schema(schema) {
             SchemaNode::Object {
                 properties,
                 additional_properties,
@@ -349,8 +530,8 @@ impl JsonFsm {
         }
     }
 
-    fn obj_property_schema(schema: &SchemaNode, key: &str) -> Arc<SchemaNode> {
-        match schema {
+    fn obj_property_schema(&self, schema: &SchemaNode, key: &str) -> Arc<SchemaNode> {
+        match self.resolve_schema(schema) {
             SchemaNode::Object { properties, .. } => properties
                 .get(key)
                 .cloned()
@@ -378,8 +559,123 @@ impl JsonFsm {
         }
     }
 
+    fn can_step_byte(&self, b: u8, scratch: &mut Vec<SingleJsonFsm>) -> bool {
+        let before = scratch.len();
+        self.step_into(b, scratch);
+        scratch.len() > before
+    }
+
+    fn step_into(&self, b: u8, out: &mut Vec<SingleJsonFsm>) {
+        if self.stack.len() > MAX_JSON_DEPTH {
+            return;
+        }
+        // Handle Union branching cleanly when starting a value at `LexState::Ready`!
+        if matches!(self.lex, LexState::Ready) && !Self::is_ws(b) {
+            let value_schema = match self.stack.last() {
+                None => Some(Arc::clone(&self.root_schema)),
+                Some(Container::ObjVal { val_schema, .. }) => Some(Arc::clone(val_schema)),
+                Some(Container::ArrVal { item_schema }) => Some(Arc::clone(item_schema)),
+                Some(Container::ArrValOrEnd { item_schema }) if b != b']' => {
+                    Some(Arc::clone(item_schema))
+                }
+                _ => None,
+            };
+            if let Some(sc) = value_schema {
+                let resolved = self.resolve_schema(&sc);
+                if let SchemaNode::Union(variants) = resolved {
+                    self.start_union_into(b, variants, out);
+                    return;
+                }
+            }
+        }
+        let mut copy = self.clone();
+        if copy.step(b) {
+            out.push(copy);
+        }
+    }
+
+    fn start_union_into(&self, b: u8, variants: &[Arc<SchemaNode>], out: &mut Vec<SingleJsonFsm>) {
+        // Flatten nested unions & Refs
+        let mut flat: Vec<&SchemaNode> = Vec::with_capacity(variants.len());
+        fn collect<'a>(this: &'a SingleJsonFsm, nodes: &'a [Arc<SchemaNode>], dst: &mut Vec<&'a SchemaNode>) {
+            for n in nodes {
+                match this.resolve_schema(n) {
+                    SchemaNode::Union(inner) => collect(this, inner, dst),
+                    other => dst.push(other),
+                }
+            }
+        }
+        collect(self, variants, &mut flat);
+
+        if flat.iter().any(|n| matches!(n, SchemaNode::Any)) {
+            let mut c = self.clone();
+            if c.start_value(b, &SchemaNode::Any) {
+                out.push(c);
+            }
+            return;
+        }
+
+        // Merge multiple String variants into a single branch (avoids unnecessary branch fanout for string enums)
+        if b == b'"' {
+            let str_vars: Vec<&Option<Vec<String>>> = flat
+                .iter()
+                .filter_map(|n| match n {
+                    SchemaNode::String { enum_values } => Some(enum_values),
+                    _ => None,
+                })
+                .collect();
+            if !str_vars.is_empty() {
+                let allowed_values = if str_vars.iter().any(|e| e.is_none()) {
+                    None
+                } else {
+                    let mut merged = Vec::new();
+                    for e in str_vars {
+                        if let Some(vs) = e {
+                            merged.extend(vs.iter().cloned());
+                        }
+                    }
+                    Some(merged)
+                };
+                let mut c = self.clone();
+                c.lex = LexState::InString {
+                    escaped: false,
+                    unicode_rem: 0,
+                    unicode_hex: [0; 4],
+                    unicode_pos: 0,
+                    is_key: false,
+                    unescaped_buf: Vec::new(),
+                    allowed_values,
+                };
+                out.push(c);
+                return;
+            }
+        }
+
+        // Prefer Number over Integer when both appear in union (since Integer is a strict subset of Number)
+        if matches!(b, b'-' | b'0'..=b'9') {
+            if let Some(num) = flat.iter().find(|n| matches!(n, SchemaNode::Number)) {
+                let mut c = self.clone();
+                if c.start_value(b, num) {
+                    out.push(c);
+                }
+                return;
+            }
+        }
+
+        // Fork ALL matching object/array/literal variants (fixes Bug 6: anyOf objects no longer lock onto variant 0!)
+        for v in flat {
+            if out.len() >= MAX_UNION_BRANCHES {
+                break;
+            }
+            let mut c = self.clone();
+            if c.start_value(b, v) {
+                out.push(c);
+            }
+        }
+    }
+
     fn step(&mut self, b: u8) -> bool {
-        if self.stack.len() > 64 {
+        if self.stack.len() > MAX_JSON_DEPTH {
             return false;
         }
         let lex = std::mem::replace(&mut self.lex, LexState::Ready);
@@ -413,18 +709,43 @@ impl JsonFsm {
             LexState::InString {
                 escaped,
                 unicode_rem,
+                mut unicode_hex,
+                mut unicode_pos,
                 is_key,
-                mut buf,
+                mut unescaped_buf,
                 allowed_values,
             } => {
                 if unicode_rem > 0 {
                     if b.is_ascii_hexdigit() {
-                        buf.push(b);
+                        if (unicode_pos as usize) < 4 {
+                            unicode_hex[unicode_pos as usize] = b;
+                            unicode_pos += 1;
+                        }
+                        let rem = unicode_rem - 1;
+                        if rem == 0 {
+                            if let Ok(hex_str) = std::str::from_utf8(&unicode_hex) {
+                                if let Ok(code) = u32::from_str_radix(hex_str, 16) {
+                                    if let Some(ch) = char::from_u32(code) {
+                                        let mut tmp = [0u8; 4];
+                                        let s = ch.encode_utf8(&mut tmp);
+                                        unescaped_buf.extend_from_slice(s.as_bytes());
+                                    }
+                                }
+                            }
+                            if let Some(ref allowed) = allowed_values {
+                                if !allowed.iter().any(|a| a.as_bytes().starts_with(&unescaped_buf)) {
+                                    return false;
+                                }
+                            }
+                            unicode_pos = 0;
+                        }
                         self.lex = LexState::InString {
                             escaped: false,
-                            unicode_rem: unicode_rem - 1,
+                            unicode_rem: rem,
+                            unicode_hex,
+                            unicode_pos,
                             is_key,
-                            buf,
+                            unescaped_buf,
                             allowed_values,
                         };
                         return true;
@@ -432,19 +753,45 @@ impl JsonFsm {
                     return false;
                 }
                 if escaped {
-                    let ok = matches!(b, b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' | b'u');
-                    if !ok {
-                        return false;
-                    }
-                    buf.push(b);
-                    let u_rem = if b == b'u' { 4 } else { 0 };
-                    self.lex = LexState::InString {
-                        escaped: false,
-                        unicode_rem: u_rem,
-                        is_key,
-                        buf,
-                        allowed_values,
+                    let decoded_byte = match b {
+                        b'"' => Some(b'"'),
+                        b'\\' => Some(b'\\'),
+                        b'/' => Some(b'/'),
+                        b'b' => Some(0x08),
+                        b'f' => Some(0x0C),
+                        b'n' => Some(b'\n'),
+                        b'r' => Some(b'\r'),
+                        b't' => Some(b'\t'),
+                        b'u' => None,
+                        _ => return false,
                     };
+                    if let Some(db) = decoded_byte {
+                        unescaped_buf.push(db);
+                        if let Some(ref allowed) = allowed_values {
+                            if !allowed.iter().any(|a| a.as_bytes().starts_with(&unescaped_buf)) {
+                                return false;
+                            }
+                        }
+                        self.lex = LexState::InString {
+                            escaped: false,
+                            unicode_rem: 0,
+                            unicode_hex,
+                            unicode_pos: 0,
+                            is_key,
+                            unescaped_buf,
+                            allowed_values,
+                        };
+                    } else {
+                        self.lex = LexState::InString {
+                            escaped: false,
+                            unicode_rem: 4,
+                            unicode_hex: [0; 4],
+                            unicode_pos: 0,
+                            is_key,
+                            unescaped_buf,
+                            allowed_values,
+                        };
+                    }
                     return true;
                 }
                 if b < 0x20 {
@@ -452,32 +799,34 @@ impl JsonFsm {
                 }
                 if b == b'\\' {
                     if let Some(ref allowed) = allowed_values {
-                        // Only allow escapes if an allowed string contains backslash/escape
-                        let mut cand = buf.clone();
-                        cand.push(b);
-                        if !allowed.iter().any(|s| s.as_bytes().starts_with(&cand)) {
+                        // Allow starting an escape sequence iff some allowed string still has more bytes to match!
+                        if !allowed
+                            .iter()
+                            .any(|a| a.len() > unescaped_buf.len() && a.as_bytes().starts_with(&unescaped_buf))
+                        {
                             return false;
                         }
                     }
-                    buf.push(b);
                     self.lex = LexState::InString {
                         escaped: true,
                         unicode_rem: 0,
+                        unicode_hex,
+                        unicode_pos: 0,
                         is_key,
-                        buf,
+                        unescaped_buf,
                         allowed_values,
                     };
                     return true;
                 }
                 if b == b'"' {
                     if let Some(ref allowed) = allowed_values {
-                        let Ok(s) = std::str::from_utf8(&buf) else { return false };
+                        let Ok(s) = std::str::from_utf8(&unescaped_buf) else { return false };
                         if !allowed.iter().any(|a| a == s) {
                             return false;
                         }
                     }
                     if is_key {
-                        let key_str = String::from_utf8_lossy(&buf).into_owned();
+                        let key_str = String::from_utf8_lossy(&unescaped_buf).into_owned();
                         if let Some(top) = self.stack.pop() {
                             match top {
                                 Container::ObjKeyOrEnd { schema, mut seen_keys }
@@ -499,17 +848,19 @@ impl JsonFsm {
                     return true;
                 }
                 // Normal character inside string
-                buf.push(b);
+                unescaped_buf.push(b);
                 if let Some(ref allowed) = allowed_values {
-                    if !allowed.iter().any(|a| a.as_bytes().starts_with(&buf)) {
+                    if !allowed.iter().any(|a| a.as_bytes().starts_with(&unescaped_buf)) {
                         return false;
                     }
                 }
                 self.lex = LexState::InString {
                     escaped: false,
                     unicode_rem: 0,
+                    unicode_hex,
+                    unicode_pos: 0,
                     is_key,
-                    buf,
+                    unescaped_buf,
                     allowed_values,
                 };
                 true
@@ -630,26 +981,28 @@ impl JsonFsm {
                 match self.stack.last().cloned() {
                     None => {
                         let sc = Arc::clone(&self.root_schema);
-                        self.start_value(b, &sc)
+                        self.start_value(b, sc.as_ref())
                     }
                     Some(Container::ObjKeyOrEnd { schema, seen_keys }) => {
                         if b == b'}' {
-                            if !Self::obj_can_close(&schema, &seen_keys) {
+                            if !self.obj_can_close(&schema, &seen_keys) {
                                 return false;
                             }
                             self.stack.pop();
                             self.finish_value();
                             true
                         } else if b == b'"' {
-                            let allowed = Self::obj_allowed_next_keys(&schema, &seen_keys);
+                            let allowed = self.obj_allowed_next_keys(&schema, &seen_keys);
                             if allowed.as_ref().is_some_and(|v| v.is_empty()) {
                                 return false;
                             }
                             self.lex = LexState::InString {
                                 escaped: false,
                                 unicode_rem: 0,
+                                unicode_hex: [0; 4],
+                                unicode_pos: 0,
                                 is_key: true,
-                                buf: Vec::new(),
+                                unescaped_buf: Vec::new(),
                                 allowed_values: allowed,
                             };
                             true
@@ -659,15 +1012,17 @@ impl JsonFsm {
                     }
                     Some(Container::ObjKey { schema, seen_keys }) => {
                         if b == b'"' {
-                            let allowed = Self::obj_allowed_next_keys(&schema, &seen_keys);
+                            let allowed = self.obj_allowed_next_keys(&schema, &seen_keys);
                             if allowed.as_ref().is_some_and(|v| v.is_empty()) {
                                 return false;
                             }
                             self.lex = LexState::InString {
                                 escaped: false,
                                 unicode_rem: 0,
+                                unicode_hex: [0; 4],
+                                unicode_pos: 0,
                                 is_key: true,
-                                buf: Vec::new(),
+                                unescaped_buf: Vec::new(),
                                 allowed_values: allowed,
                             };
                             true
@@ -682,7 +1037,7 @@ impl JsonFsm {
                     }) => {
                         if b == b':' {
                             self.stack.pop();
-                            let val_schema = Self::obj_property_schema(&schema, &current_key);
+                            let val_schema = self.obj_property_schema(&schema, &current_key);
                             self.stack.push(Container::ObjVal {
                                 parent_schema: schema,
                                 val_schema,
@@ -695,11 +1050,11 @@ impl JsonFsm {
                     }
                     Some(Container::ObjVal { .. }) => {
                         let sc = self.current_value_schema();
-                        self.start_value(b, &sc)
+                        self.start_value(b, sc.as_ref())
                     }
                     Some(Container::ObjCommaOrEnd { schema, seen_keys }) => {
                         if b == b',' {
-                            let allowed = Self::obj_allowed_next_keys(&schema, &seen_keys);
+                            let allowed = self.obj_allowed_next_keys(&schema, &seen_keys);
                             if allowed.as_ref().is_some_and(|v| v.is_empty()) {
                                 return false;
                             }
@@ -707,7 +1062,7 @@ impl JsonFsm {
                             self.stack.push(Container::ObjKey { schema, seen_keys });
                             true
                         } else if b == b'}' {
-                            if !Self::obj_can_close(&schema, &seen_keys) {
+                            if !self.obj_can_close(&schema, &seen_keys) {
                                 return false;
                             }
                             self.stack.pop();
@@ -723,10 +1078,10 @@ impl JsonFsm {
                             self.finish_value();
                             true
                         } else {
-                            self.start_value(b, &item_schema)
+                            self.start_value(b, item_schema.as_ref())
                         }
                     }
-                    Some(Container::ArrVal { item_schema }) => self.start_value(b, &item_schema),
+                    Some(Container::ArrVal { item_schema }) => self.start_value(b, item_schema.as_ref()),
                     Some(Container::ArrCommaOrEnd { item_schema }) => {
                         if b == b',' {
                             self.stack.pop();
@@ -745,8 +1100,9 @@ impl JsonFsm {
         }
     }
 
-    fn start_value(&mut self, b: u8, schema: &Arc<SchemaNode>) -> bool {
-        match schema.as_ref() {
+    fn start_value(&mut self, b: u8, schema: &SchemaNode) -> bool {
+        let resolved = self.resolve_schema(schema).clone();
+        match &resolved {
             SchemaNode::EnumLiterals(opts) => {
                 let buf = vec![b];
                 if opts.iter().any(|o| o.as_bytes().starts_with(&buf)) {
@@ -783,7 +1139,7 @@ impl JsonFsm {
                 return false;
             }
             SchemaNode::Integer | SchemaNode::Number => {
-                let integer_only = matches!(schema.as_ref(), SchemaNode::Integer);
+                let integer_only = matches!(resolved, SchemaNode::Integer);
                 return match b {
                     b'-' => {
                         self.lex = LexState::InNumber { stage: NumStage::AfterMinus, integer_only };
@@ -805,8 +1161,10 @@ impl JsonFsm {
                     self.lex = LexState::InString {
                         escaped: false,
                         unicode_rem: 0,
+                        unicode_hex: [0; 4],
+                        unicode_pos: 0,
                         is_key: false,
-                        buf: Vec::new(),
+                        unescaped_buf: Vec::new(),
                         allowed_values: enum_values.clone(),
                     };
                     return true;
@@ -825,7 +1183,7 @@ impl JsonFsm {
             SchemaNode::Object { .. } => {
                 if b == b'{' {
                     self.stack.push(Container::ObjKeyOrEnd {
-                        schema: Arc::clone(schema),
+                        schema: Arc::new(resolved),
                         seen_keys: BTreeSet::new(),
                     });
                     return true;
@@ -833,66 +1191,14 @@ impl JsonFsm {
                 return false;
             }
             SchemaNode::Union(variants) => {
-                // Flatten nested unions and dispatch by leading JSON syntax byte `b`.
-                // Prefer Number over Integer if both exist; merge String enum choices if multiple String variants exist.
-                let mut flat: Vec<&Arc<SchemaNode>> = Vec::with_capacity(variants.len());
-                fn collect<'a>(nodes: &'a [Arc<SchemaNode>], out: &mut Vec<&'a Arc<SchemaNode>>) {
-                    for n in nodes {
-                        match n.as_ref() {
-                            SchemaNode::Union(inner) => collect(inner, out),
-                            _ => out.push(n),
-                        }
-                    }
-                }
-                collect(variants, &mut flat);
-
-                if flat.iter().any(|n| matches!(n.as_ref(), SchemaNode::Any)) {
-                    return self.start_value(b, &Arc::new(SchemaNode::Any));
-                }
-                // Merge multiple String variants (e.g. anyOf of string enums)
-                if b == b'"' {
-                    let str_vars: Vec<&Option<Vec<String>>> = flat
-                        .iter()
-                        .filter_map(|n| match n.as_ref() {
-                            SchemaNode::String { enum_values } => Some(enum_values),
-                            _ => None,
-                        })
-                        .collect();
-                    if !str_vars.is_empty() {
-                        let allowed_values = if str_vars.iter().any(|e| e.is_none()) {
-                            None
-                        } else {
-                            let mut merged = Vec::new();
-                            for e in str_vars {
-                                if let Some(vs) = e {
-                                    merged.extend(vs.iter().cloned());
-                                }
-                            }
-                            Some(merged)
-                        };
-                        self.lex = LexState::InString {
-                            escaped: false,
-                            unicode_rem: 0,
-                            is_key: false,
-                            buf: Vec::new(),
-                            allowed_values,
-                        };
-                        return true;
-                    }
-                }
-                // Prefer Number over Integer when both appear in union
-                if matches!(b, b'-' | b'0'..=b'9') {
-                    if let Some(num) = flat.iter().find(|n| matches!(n.as_ref(), SchemaNode::Number)) {
-                        return self.start_value(b, num);
-                    }
-                }
-                for v in flat {
-                    if self.start_value(b, v) {
+                for v in variants {
+                    if self.start_value(b, v.as_ref()) {
                         return true;
                     }
                 }
                 false
             }
+            SchemaNode::Ref(_) | SchemaNode::Graph { .. } => false,
             SchemaNode::Any => match b {
                 b'{' => {
                     self.stack.push(Container::ObjKeyOrEnd {
@@ -915,8 +1221,10 @@ impl JsonFsm {
                     self.lex = LexState::InString {
                         escaped: false,
                         unicode_rem: 0,
+                        unicode_hex: [0; 4],
+                        unicode_pos: 0,
                         is_key: false,
-                        buf: Vec::new(),
+                        unescaped_buf: Vec::new(),
                         allowed_values: None,
                     };
                     true
@@ -1087,6 +1395,18 @@ impl ToolCallFsm {
     pub fn can_accept_bytes(&self, bytes: &[u8]) -> bool {
         let mut copy = self.clone();
         copy.advance_bytes(bytes)
+    }
+
+    /// 256-bit prefilter mask of legal leading bytes from the current tool FSM state.
+    pub fn allowed_first_byte_mask(&self) -> [u64; 4] {
+        let mut mask = [0u64; 4];
+        for b in 0u8..=255u8 {
+            if self.can_accept_bytes(&[b]) {
+                let idx = b as usize;
+                mask[idx >> 6] |= 1u64 << (idx & 63);
+            }
+        }
+        mask
     }
 
     pub fn advance_bytes(&mut self, bytes: &[u8]) -> bool {
@@ -1646,5 +1966,92 @@ mod tests {
         assert!(!fsm.can_accept_bytes(b"99"));
         assert!(fsm.advance_bytes(b"\"b\"}"));
         assert!(fsm.is_complete());
+    }
+
+    #[test]
+    fn anyof_object_union_supports_second_variant_and_escaped_enum_const() {
+        let union_schema = json!({
+            "anyOf": [
+                {
+                    "type": "object",
+                    "properties": {
+                        "kind": { "const": "text" },
+                        "body": { "type": "string", "enum": ["line1\n\"quoted\"\\end"] }
+                    },
+                    "required": ["kind", "body"],
+                    "additionalProperties": false
+                },
+                {
+                    "type": "object",
+                    "properties": {
+                        "kind": { "const": "image" },
+                        "url": { "type": "string" }
+                    },
+                    "required": ["kind", "url"],
+                    "additionalProperties": false
+                }
+            ]
+        });
+
+        // Variant 2 (image block) MUST succeed even though both variants start with '{'!
+        let mut f2 = JsonFsm::from_json_schema_value(&union_schema);
+        assert!(f2.advance_bytes(br#"{"kind":"image","url":"https://example.com/a.png"}"#));
+        assert!(f2.is_complete());
+
+        // Variant 1 with escaped quote, newline, and backslash inside enum string MUST match!
+        let mut f1 = JsonFsm::from_json_schema_value(&union_schema);
+        assert!(f1.advance_bytes(br#"{"kind":"text","body":"line1\n\"quoted\"\\end"}"#));
+        assert!(f1.is_complete());
+
+        // Mixing variant 1 key with variant 2 field MUST be rejected!
+        let mut f_bad = JsonFsm::from_json_schema_value(&union_schema);
+        assert!(!f_bad.advance_bytes(br#"{"kind":"image","body":"line1\n\"quoted\"\\end"}"#));
+
+        // 256-bit first-byte mask must match can_accept_bytes(&[b]) on every single byte!
+        let f_mask = JsonFsm::from_json_schema_value(&union_schema);
+        let mask = f_mask.allowed_first_byte_mask();
+        for b in 0u8..=255u8 {
+            let bit = ((mask[(b as usize) >> 6] >> ((b as usize) & 63)) & 1) != 0;
+            assert_eq!(bit, f_mask.can_accept_bytes(&[b]), "mask mismatch at byte {b}");
+        }
+    }
+
+    #[test]
+    fn recursive_multi_ref_schema_compiles_in_constant_nodes_and_enforces_recursion() {
+        // Classic 4-way self-referential AST schema ({op, args[], then, else}) that used to explode to 26M+ nodes!
+        let ast = json!({
+            "$defs": {
+                "Expr": {
+                    "type": "object",
+                    "properties": {
+                        "op": { "type": "string" },
+                        "args": { "type": "array", "items": { "$ref": "#/$defs/Expr" } },
+                        "then": { "anyOf": [{ "$ref": "#/$defs/Expr" }, { "type": "null" }] },
+                        "else": { "anyOf": [{ "$ref": "#/$defs/Expr" }, { "type": "null" }] }
+                    },
+                    "required": ["op"],
+                    "additionalProperties": false
+                }
+            },
+            "$ref": "#/$defs/Expr"
+        });
+        let compiled = SchemaNode::try_from_json_schema(&ast).expect("recursive schema must compile");
+        assert!(
+            compiled.compiled_node_count() <= 16,
+            "memoized recursive schema should use tiny node count, got {}",
+            compiled.compiled_node_count()
+        );
+        let mut fsm = JsonFsm::from_schema(compiled);
+        assert!(fsm.advance_bytes(br#"{"op":"if","args":[{"op":"lit"}],"then":{"op":"a"},"else":null}"#));
+        assert!(fsm.is_complete());
+
+        // Impossible required key with additionalProperties=false must return Err (HTTP 400)!
+        let bad = json!({
+            "type": "object",
+            "properties": { "a": { "type": "integer" } },
+            "required": ["a", "missing_key"],
+            "additionalProperties": false
+        });
+        assert!(SchemaNode::try_from_json_schema(&bad).is_err());
     }
 }

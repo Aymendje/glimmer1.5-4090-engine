@@ -734,7 +734,7 @@ fn parse_stream_response_format(
                 .and_then(|js| js.get("schema"))
                 .or_else(|| rf.get("schema"))
                 .context("json_schema response_format missing schema")?;
-            let node = SchemaNode::from_json_schema(schema_obj);
+            let node = SchemaNode::try_from_json_schema(schema_obj)?;
             let req_obj = schema_obj
                 .get("type")
                 .and_then(|t| t.as_str())

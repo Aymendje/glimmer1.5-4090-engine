@@ -2422,6 +2422,242 @@ where
     Ok(trees)
 }
 
+/// Env-gated toggle for Research 6.2 (Graft / Suffix-Retrieval into the 16-row DDTree).
+/// Default enabled (`true`); set `GLIMMER_SUFFIX_DRAFT=0` for controlled A/B benchmarking.
+#[inline]
+pub fn suffix_draft_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("GLIMMER_SUFFIX_DRAFT")
+            .map(|v| !(v == "0" || v.eq_ignore_ascii_case("false")))
+            .unwrap_or(true)
+    })
+}
+
+/// Zero-VRAM bounded CPU suffix matcher over the prompt + generated token history (`history` ends right before `next_tok`).
+/// Scans up to the last `32,768` tokens for the longest exact suffix match ending in `next_tok` (`>= 6` tokens,
+/// breaking ties toward the most recent match) and returns `(match_len, continuation_tokens)` (up to `max_len`).
+pub fn find_suffix_continuation(
+    history: &[u32],
+    next_tok: u32,
+    max_len: usize,
+) -> Option<(usize, Vec<u32>)> {
+    let n = history.len();
+    if n < 8 || max_len == 0 {
+        return None;
+    }
+    let window = 32_768usize;
+    let start = n.saturating_sub(window);
+    let p1 = history[n - 1];
+    let p2 = history[n - 2];
+    let p3 = history[n - 3];
+
+    let mut best_len = 0usize;
+    let mut best_pos = 0usize;
+    // Search backward so most recent occurrence wins ties naturally (ideal for iterative code edits & agent loops!).
+    // `pos` is the index inside `history` that matches `next_tok`; we need `pos >= start + 3` and `pos + 2 <= n`.
+    let hi = n.saturating_sub(2);
+    let lo = start + 3;
+    if hi < lo {
+        return None;
+    }
+    for pos in (lo..=hi).rev() {
+        if history[pos] == next_tok
+            && history[pos - 1] == p1
+            && history[pos - 2] == p2
+            && history[pos - 3] == p3
+        {
+            let mut mlen = 4usize;
+            let max_back = (pos - start).min(n).min(31);
+            while mlen <= max_back && history[pos - mlen] == history[n - mlen] {
+                mlen += 1;
+            }
+            if mlen > best_len {
+                best_len = mlen;
+                best_pos = pos;
+                if best_len >= 24 {
+                    break; // already a very strong exact match
+                }
+            }
+        }
+    }
+    let outside_dflash_swa = n.saturating_sub(best_pos) > 2048;
+    // Inside DFlash 2's 2048-token SWA window, DFlash already attends directly to every token,
+    // so require a strong >= 12-token exact match to avoid evicting useful branches on short
+    // repetitive JSON/code boilerplate. Outside the 2048-token window, DFlash cannot attend to
+    // the older source text, so trigger at >= 6 tokens (boosting 8K+ edits & RAG quotes!).
+    let min_required = if outside_dflash_swa { 6usize } else { 12usize };
+    if best_len < min_required {
+        return None;
+    }
+    let cont_start = best_pos + 1;
+    let cont_end = (cont_start + max_len).min(n);
+    if cont_end <= cont_start {
+        return None;
+    }
+    Some((best_len, history[cont_start..cont_end].to_vec()))
+}
+
+/// Losslessly graft a retrieved suffix continuation chain into a `<= 16`-node DDTree (Research 6.2).
+/// Walks any prefix already present in `tree`, then appends remaining retrieved tokens (evicting only
+/// the lowest-probability unprotected leaves when `tree` is full) and re-normalizes topological order,
+/// `children`, `depths[16]`, and `anc_mask[16]`. Returns number of newly grafted nodes.
+pub fn graft_suffix_into_tree(
+    tree: &mut DraftTree,
+    chain: &[u32],
+    match_len: usize,
+) -> usize {
+    if tree.nodes.is_empty() || chain.is_empty() || match_len < 6 {
+        return 0;
+    }
+
+    // 1. Walk existing tree along `chain` as far as already present
+    let mut cur = 0usize;
+    let mut matched = 0usize;
+    let mut protected_nodes = vec![0usize];
+    // Always retain DFlash's primary depth-1 branch so an edit/divergence point never loses its
+    // neural top-1 proposal in the same 16-row verify pass (`1 root + 1 top-1 + 14 grafted = 16`).
+    if tree.nodes.len() > 1 && tree.nodes[1].parent == 0 {
+        protected_nodes.push(1usize);
+    }
+    while matched < chain.len() {
+        let tok = chain[matched];
+        if let Some(&child) = tree.nodes[cur].children.iter().find(|&&c| tree.nodes[c].token == tok) {
+            cur = child;
+            protected_nodes.push(cur);
+            matched += 1;
+        } else {
+            break;
+        }
+    }
+    if matched >= chain.len() {
+        return 0;
+    }
+
+    let remaining = &chain[matched..];
+    let max_graft = if match_len >= 10 { 14usize } else { 6usize };
+    let want = remaining.len().min(max_graft);
+    let max_evict_score = if match_len >= 10 { 0.85f32 } else { 0.35f32 };
+
+    // Work on a mutable parent/token/score list, then rebuild clean topological DraftTree at the end.
+    #[derive(Clone)]
+    struct TempNode {
+        token: u32,
+        parent: i32,
+        score: f32,
+        alive: bool,
+        protected: bool,
+    }
+    let mut tmp: Vec<TempNode> = tree
+        .nodes
+        .iter()
+        .enumerate()
+        .map(|(i, n)| TempNode {
+            token: n.token,
+            parent: n.parent,
+            score: n.score,
+            alive: true,
+            protected: protected_nodes.contains(&i),
+        })
+        .collect();
+
+    let mut alive_count = tmp.len();
+    let mut cur_tmp = cur;
+    let mut grafted = 0usize;
+
+    for &tok in &remaining[..want] {
+        // Avoid adding a duplicate sibling token under `cur_tmp`
+        if tmp.iter().any(|n| n.alive && n.parent == cur_tmp as i32 && n.token == tok) {
+            break;
+        }
+        if alive_count >= 16 {
+            // Find lowest-score unprotected alive leaf node
+            let mut has_child = vec![false; tmp.len()];
+            for n in &tmp {
+                if n.alive && n.parent >= 0 {
+                    has_child[n.parent as usize] = true;
+                }
+            }
+            let victim = tmp
+                .iter()
+                .enumerate()
+                .filter(|(i, n)| n.alive && !n.protected && !has_child[*i] && n.score < max_evict_score)
+                .min_by(|(_, a), (_, b)| a.score.total_cmp(&b.score))
+                .map(|(i, _)| i);
+            let Some(v_idx) = victim else { break };
+            tmp[v_idx].alive = false;
+            alive_count -= 1;
+        }
+        let new_idx = tmp.len();
+        tmp.push(TempNode {
+            token: tok,
+            parent: cur_tmp as i32,
+            score: 0.99,
+            alive: true,
+            protected: true,
+        });
+        cur_tmp = new_idx;
+        alive_count += 1;
+        grafted += 1;
+    }
+
+    if grafted == 0 {
+        return 0;
+    }
+
+    // 2. Rebuild topological order via BFS from root 0 (`parent < node_idx` guaranteed!)
+    let mut old_to_new: Vec<Option<usize>> = vec![None; tmp.len()];
+    let mut queue = std::collections::VecDeque::new();
+    let mut new_nodes: Vec<DraftTreeNode> = Vec::with_capacity(alive_count);
+
+    old_to_new[0] = Some(0);
+    new_nodes.push(DraftTreeNode {
+        token: tmp[0].token,
+        parent: -1,
+        depth: 0,
+        anc_mask: 1u32,
+        children: Vec::new(),
+        score: tmp[0].score,
+    });
+    queue.push_back(0usize);
+
+    while let Some(old_p) = queue.pop_front() {
+        let new_p = old_to_new[old_p].unwrap();
+        for (old_c, tn) in tmp.iter().enumerate() {
+            if tn.alive && tn.parent == old_p as i32 && old_to_new[old_c].is_none() {
+                let new_c = new_nodes.len();
+                if new_c >= 16 {
+                    break;
+                }
+                let depth = new_nodes[new_p].depth + 1;
+                let anc_mask = new_nodes[new_p].anc_mask | (1u32 << new_c);
+                new_nodes[new_p].children.push(new_c);
+                new_nodes.push(DraftTreeNode {
+                    token: tn.token,
+                    parent: new_p as i32,
+                    depth,
+                    anc_mask,
+                    children: Vec::new(),
+                    score: tn.score,
+                });
+                old_to_new[old_c] = Some(new_c);
+                queue.push_back(old_c);
+            }
+        }
+    }
+
+    let mut depths = [0i32; 16];
+    let mut masks = [1u32; 16];
+    for (i, n) in new_nodes.iter().enumerate() {
+        depths[i] = n.depth as i32;
+        masks[i] = n.anc_mask;
+    }
+    tree.nodes = new_nodes;
+    tree.depths = depths;
+    tree.masks = masks;
+    grafted
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2488,6 +2724,78 @@ mod tests {
                     assert!(n.parent >= 0 && (n.parent as usize) < idx);
                     assert_eq!(n.anc_mask, t.nodes[n.parent as usize].anc_mask | (1u32 << idx));
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn suffix_retrieval_and_graft_preserve_tree_invariants_and_inject_missing_tokens() {
+        // 1. Short inside-SWA boilerplate match (8 tokens < 12) must NOT trigger spurious grafting.
+        let mut short_hist: Vec<u32> = vec![10, 11, 12, 13, 14, 15, 16, 17, 501, 502, 503];
+        short_hist.extend_from_slice(&[99, 98, 10, 11, 12, 13, 14, 15, 16]);
+        assert!(
+            find_suffix_continuation(&short_hist, 17, 5).is_none(),
+            "short <12-token match inside DFlash 2048-tok SWA must not evict neural branches"
+        );
+
+        // 2. Outside-SWA match (>2048 tokens ago, 8 tokens >= 6) MUST retrieve exact continuation.
+        let mut far_hist: Vec<u32> = vec![10, 11, 12, 13, 14, 15, 16, 17, 501, 502, 503, 504, 505];
+        far_hist.extend((0..2200u32).map(|i| 10_000 + i));
+        far_hist.extend_from_slice(&[10, 11, 12, 13, 14, 15, 16]);
+        let (far_mlen, far_chain) =
+            find_suffix_continuation(&far_hist, 17, 5).expect("must find 8-token match outside SWA");
+        assert_eq!(far_mlen, 8);
+        assert_eq!(far_chain, vec![501, 502, 503, 504, 505]);
+
+        // 3. Strong >= 12-token inside-SWA exact copy MUST retrieve & graft cleanly.
+        let mut hist: Vec<u32> = vec![10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 501, 502, 503, 504, 505];
+        hist.extend_from_slice(&[99, 98, 97, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]);
+        let (mlen, chain) = find_suffix_continuation(&hist, 21, 5).expect("must find 12-token suffix match");
+        assert_eq!(mlen, 12);
+        assert_eq!(chain, vec![501, 502, 503, 504, 505]);
+
+        // Build a full 16-node DDTree whose low-score leaves do NOT include 501..505
+        let mut nodes = Vec::new();
+        nodes.push(DraftTreeNode { token: 21, parent: -1, depth: 0, anc_mask: 1, children: vec![], score: 1.0 });
+        for i in 1..16usize {
+            let parent = if i <= 3 { 0 } else { (i - 1) / 3 };
+            let depth = nodes[parent].depth + 1;
+            let mask = nodes[parent].anc_mask | (1u32 << i);
+            nodes[parent].children.push(i);
+            nodes.push(DraftTreeNode {
+                token: 800 + i as u32,
+                parent: parent as i32,
+                depth,
+                anc_mask: mask,
+                children: vec![],
+                score: 0.90 / (i as f32 + 1.0),
+            });
+        }
+        let mut tree = DraftTree { nodes, depths: [0; 16], masks: [1; 16] };
+        let grafted = graft_suffix_into_tree(&mut tree, &chain, mlen);
+        assert_eq!(grafted, 5);
+        assert_eq!(tree.nodes.len(), 16);
+
+        // Verify grafted path 19 -> 501 -> 502 -> 503 -> 504 -> 505 exists and all tree invariants hold!
+        let mut cur = 0usize;
+        for &tok in &chain {
+            let next = tree.nodes[cur]
+                .children
+                .iter()
+                .copied()
+                .find(|&c| tree.nodes[c].token == tok)
+                .expect("grafted token must be reachable from root");
+            cur = next;
+        }
+        for (idx, n) in tree.nodes.iter().enumerate() {
+            assert_eq!(tree.depths[idx], n.depth as i32);
+            assert_eq!(tree.masks[idx], n.anc_mask);
+            if idx == 0 {
+                assert_eq!(n.parent, -1);
+                assert_eq!(n.anc_mask, 1);
+            } else {
+                assert!(n.parent >= 0 && (n.parent as usize) < idx);
+                assert_eq!(n.anc_mask, tree.nodes[n.parent as usize].anc_mask | (1u32 << idx));
             }
         }
     }

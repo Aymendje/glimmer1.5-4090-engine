@@ -3,8 +3,9 @@ mod stream_vision;
 
 use anyhow::Result;
 use axum::{
-    extract::{DefaultBodyLimit, State},
-    http::{header, HeaderMap, StatusCode},
+    extract::{DefaultBodyLimit, Request, State},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
+    middleware::{self, Next},
     response::{
         sse::{Event, KeepAlive, Sse},
         IntoResponse, Response,
@@ -178,6 +179,14 @@ struct Args {
     /// Maximum pinned DDR4 RAM in MiB for paused jobs before spilling to NVMe Tier-2 (default 49152 = 48 GiB)
     #[arg(long, default_value_t = 49152)]
     paused_ddr4_max_mb: usize,
+
+    /// Optional Bearer API key protecting /v1/* endpoints (or GLIMMER_API_KEY env var; unset = trusted local/private network)
+    #[arg(long)]
+    api_key: Option<String>,
+
+    /// Allow fetching http(s):// media URLs that resolve to private/LAN/loopback IPs (or GLIMMER_ALLOW_PRIVATE_MEDIA_URLS=1)
+    #[arg(long)]
+    allow_private_media_urls: bool,
 }
 
 #[derive(Deserialize)]
@@ -203,6 +212,10 @@ pub(crate) struct AppState {
     pub(crate) ingest_sem: Arc<Semaphore>,
     pub(crate) max_ctx: usize,
     pub(crate) model_name: String,
+    /// Optional Bearer API key for `/v1/chat/completions` and `/v1/models` (`GLIMMER_API_KEY`).
+    /// TODO(security): When unset, assumes trusted localhost / private Tailscale gateway isolation
+    /// behind LiteLLM, which also handles rate limiting and external TLS termination.
+    pub(crate) api_key: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -298,7 +311,59 @@ fn is_client_error_message(msg: &str) -> bool {
         || m.contains("invalid")
         || m.contains("missing")
         || m.contains("unsupported")
+        || m.contains("blocked")
         || m.contains("cancelled")
+}
+
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn check_api_auth(expected_key: Option<&str>, headers: &HeaderMap) -> Result<(), Response> {
+    let Some(expected) = expected_key else {
+        return Ok(());
+    };
+    let provided = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer ").or_else(|| s.strip_prefix("bearer ")))
+        .map(str::trim);
+    match provided {
+        Some(tok) if ct_eq(tok.as_bytes(), expected.as_bytes()) => Ok(()),
+        _ => Err(openai_error_response(
+            StatusCode::UNAUTHORIZED,
+            "authentication_error",
+            "Invalid or missing Bearer API key",
+        )),
+    }
+}
+
+async fn security_headers_middleware(req: Request, next: Next) -> Response {
+    let mut resp = next.run(req).await;
+    let h = resp.headers_mut();
+    h.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    h.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    h.insert(
+        header::HeaderName::from_static("permissions-policy"),
+        HeaderValue::from_static("camera=(), microphone=(), geolocation=()"),
+    );
+    h.entry(header::CACHE_CONTROL)
+        .or_insert_with(|| HeaderValue::from_static("no-store"));
+    resp
 }
 
 /// Exact Home Assistant / fast-lane model matcher: matches `"ha"`, `"*-ha"`, or `"*/ha"`
@@ -451,7 +516,10 @@ async fn prometheus_metrics(State(state): State<Arc<AppState>>) -> impl IntoResp
     )
 }
 
-async fn list_models(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
+async fn list_models(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Err(resp) = check_api_auth(state.api_key.as_deref(), &headers) {
+        return resp;
+    }
     Json(serde_json::json!({
         "object": "list",
         "data": [
@@ -469,6 +537,7 @@ async fn list_models(State(state): State<Arc<AppState>>) -> Json<serde_json::Val
             }
         ]
     }))
+    .into_response()
 }
 
 fn fnv1a_update(mut h: u64, bytes: &[u8]) -> u64 {
@@ -551,15 +620,15 @@ fn normalize_effort(raw: &str) -> String {
     }
 }
 
-fn build_response_format_instruction(
+async fn build_response_format_instruction(
     rf: Option<&serde_json::Value>,
-) -> (Option<String>, bool, bool, Option<Arc<SchemaNode>>) {
+) -> Result<(Option<String>, bool, bool, Option<Arc<SchemaNode>>), String> {
     let Some(rf) = rf else {
-        return (None, false, false, None);
+        return Ok((None, false, false, None));
     };
     let kind = rf.get("type").and_then(|v| v.as_str()).unwrap_or("");
     match kind {
-        "json_object" => (
+        "json_object" => Ok((
             Some(
                 "OUTPUT FORMAT REQUIREMENT: Respond ONLY with a single valid JSON object. \
                  Do not wrap the JSON in markdown code fences and do not include any text outside the JSON object."
@@ -568,12 +637,11 @@ fn build_response_format_instruction(
             true,
             true,
             None,
-        ),
+        )),
         "json_schema" => {
             let js = rf.get("json_schema").unwrap_or(rf);
             let name = js.get("name").and_then(|v| v.as_str()).unwrap_or("response");
             let schema_val = js.get("schema");
-            let compiled = schema_val.map(SchemaNode::from_json_schema);
             let req_obj = schema_val
                 .and_then(|s| s.get("type"))
                 .and_then(|t| t.as_str())
@@ -582,7 +650,22 @@ fn build_response_format_instruction(
             let schema_str = schema_val
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| "{}".to_string());
-            (
+            let compiled = if let Some(sv) = schema_val {
+                if schema_str.len() > 2048 {
+                    let owned = sv.clone();
+                    let node = tokio::task::spawn_blocking(move || {
+                        SchemaNode::try_from_json_schema(&owned).map_err(|e| e.to_string())
+                    })
+                    .await
+                    .map_err(|e| format!("schema compiler worker failed: {e}"))??;
+                    Some(node)
+                } else {
+                    Some(SchemaNode::try_from_json_schema(sv).map_err(|e| e.to_string())?)
+                }
+            } else {
+                None
+            };
+            Ok((
                 Some(format!(
                     "OUTPUT FORMAT REQUIREMENT: Respond ONLY with a single valid JSON value strictly conforming \
                      to the JSON Schema named \"{name}\":\n{schema_str}\n\
@@ -591,9 +674,9 @@ fn build_response_format_instruction(
                 true,
                 req_obj,
                 compiled,
-            )
+            ))
         }
-        _ => (None, false, false, None),
+        _ => Ok((None, false, false, None)),
     }
 }
 
@@ -629,6 +712,9 @@ async fn chat_completions(
     headers: HeaderMap,
     Json(req): Json<ChatCompletionRequest>,
 ) -> Response {
+    if let Err(resp) = check_api_auth(state.api_key.as_deref(), &headers) {
+        return resp;
+    }
     if let Some(n) = req.n {
         if n == 0 || n > 1 {
             return openai_error_response(
@@ -643,7 +729,16 @@ async fn chat_completions(
     let effort = resolve_reasoning_effort(&req, &slot_id);
     let stop_sequences = req.stop.map(StopParam::into_vec).unwrap_or_default();
     let (mut rf_instruction, is_json_mode, json_require_object, json_schema) =
-        build_response_format_instruction(req.response_format.as_ref());
+        match build_response_format_instruction(req.response_format.as_ref()).await {
+            Ok(v) => v,
+            Err(err) => {
+                return openai_error_response(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    format!("invalid response_format json_schema: {err}"),
+                );
+            }
+        };
 
     let tc_str = req.tool_choice.as_ref().and_then(|v| v.as_str());
     let tools = if tc_str == Some("none") {
@@ -1140,6 +1235,13 @@ async fn main() -> Result<()> {
     let stt_api_key = std::env::var("GLIMMER_STT_API_KEY")
         .ok()
         .filter(|s| !s.trim().is_empty());
+    let api_key = args
+        .api_key
+        .or_else(|| std::env::var("GLIMMER_API_KEY").ok())
+        .filter(|s| !s.trim().is_empty());
+    let allow_private_media_urls = args.allow_private_media_urls
+        || std::env::var("GLIMMER_ALLOW_PRIVATE_MEDIA_URLS")
+            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
 
     let (video_patch_hw, video_max_frame_tokens, video_max_frames_cap) = engine
         .vision
@@ -1158,6 +1260,7 @@ async fn main() -> Result<()> {
         stt_api_key: stt_api_key.clone(),
         stt_model: stt_model.clone(),
         stt_language: stt_language.clone(),
+        allow_private_media_urls,
         tokenizer: Arc::clone(&engine.tokenizer),
     };
     let ingest_sem = Arc::new(Semaphore::new(4));
@@ -1180,6 +1283,7 @@ async fn main() -> Result<()> {
             slot_snapshot_dir: args.slot_snapshot_dir,
             paused_ddr4_budget_bytes,
             adaptive_spec,
+            allow_private_media_urls,
         },
     );
 
@@ -1189,7 +1293,8 @@ async fn main() -> Result<()> {
         .unwrap_or(16);
     let stream_api_key = std::env::var("GLIMMER_STREAM_API_KEY")
         .ok()
-        .filter(|s| !s.trim().is_empty());
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| api_key.clone());
     let streams = Arc::new(StreamRegistry::new(stream_max_sessions, stream_api_key));
 
     let state = Arc::new(AppState {
@@ -1199,6 +1304,7 @@ async fn main() -> Result<()> {
         ingest_sem,
         max_ctx: args.max_ctx,
         model_name,
+        api_key,
     });
 
     let app = Router::new()
@@ -1212,6 +1318,7 @@ async fn main() -> Result<()> {
         .route("/v1/stream/vision/{session_id}/frame", post(http_push_vision_frame))
         .route("/v1/stream/vision/{session_id}/query", post(http_query_vision_stream))
         .route("/v1/stream/vision/{session_id}", delete(http_delete_vision_stream))
+        .layer(middleware::from_fn(security_headers_middleware))
         .layer(DefaultBodyLimit::max(128 * 1024 * 1024))
         .with_state(Arc::clone(&state));
 
@@ -1227,7 +1334,7 @@ async fn main() -> Result<()> {
 
     let (ack_tx, ack_rx) = oneshot::channel();
     let _ = state.scheduler.cmd_tx.send(SchedulerCmd::Shutdown(ack_tx));
-    let _ = ack_rx.await;
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(20), ack_rx).await;
     Ok(())
 }
 
@@ -1250,10 +1357,41 @@ mod tests {
         assert!(is_ha_model("ha"));
         assert!(is_ha_model("local/ha"));
         assert!(is_ha_model("muse-glimmer-ha"));
-        assert!(is_ha_model("local/ambrose-ha"));
+        assert!(is_ha_model("local/glimmer-ha"));
         assert!(!is_ha_model("chat"));
         assert!(!is_ha_model("haiku"));
         assert!(!is_ha_model("alpha-model"));
         assert!(!is_ha_model("muse-glimmer-1.5"));
+    }
+
+    #[test]
+    fn api_key_bearer_auth_enforces_constant_time_match() {
+        let mut h = HeaderMap::new();
+        assert!(check_api_auth(None, &h).is_ok());
+        assert!(check_api_auth(Some("secret-123"), &h).is_err());
+
+        h.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer wrong-key"));
+        assert!(check_api_auth(Some("secret-123"), &h).is_err());
+
+        h.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer secret-123"));
+        assert!(check_api_auth(Some("secret-123"), &h).is_ok());
+    }
+
+    #[tokio::test]
+    async fn invalid_json_schema_returns_err_for_http_400() {
+        let impossible = serde_json::json!({
+            "type": "json_schema",
+            "json_schema": {
+                "name": "bad",
+                "schema": {
+                    "type": "object",
+                    "properties": { "a": { "type": "string" } },
+                    "required": ["missing_key"],
+                    "additionalProperties": false
+                }
+            }
+        });
+        let res = build_response_format_instruction(Some(&impossible)).await;
+        assert!(res.is_err(), "unsatisfiable schema must return Err -> HTTP 400");
     }
 }

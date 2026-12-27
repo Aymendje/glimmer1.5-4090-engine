@@ -40,6 +40,8 @@ COPY --from=builder /src/target/release/glimmer-server /usr/local/bin/glimmer-se
 COPY --from=builder /src/target/release/glimmer-cli /usr/local/bin/glimmer-cli
 COPY --from=builder /src/target/release/glimmer-bench /usr/local/bin/glimmer-bench
 
+# TODO(security): Container runs as UID 0 by default for compatibility with host bind-mounted
+# /slots snapshot directories; deployments may override with `user: "1000:1000"` once /slots is chowned.
 EXPOSE 8080
 ENTRYPOINT ["/usr/local/bin/glimmer-server"]
-CMD ["--model-dir", "/models", "--host", "0.0.0.0", "--port", "8080", "--max-ctx", "1048576", "--ubatch", "512"]
+CMD ["--model-dir", "/models", "--host", "0.0.0.0", "--port", "8080", "--max-ctx", "1048576", "--ubatch", "1024"]

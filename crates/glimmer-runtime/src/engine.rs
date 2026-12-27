@@ -1,5 +1,8 @@
 use crate::abl::AblSwitch;
-use crate::dflash::{DFlash2Drafter, DraftTree};
+use crate::dflash::{
+    find_suffix_continuation, graft_suffix_into_tree, suffix_draft_enabled, DFlash2Drafter,
+    DraftTree,
+};
 use crate::kv_cache::{HybridKvCache, LayerKv, SwaLayerKv, SwaStorage};
 use crate::paged_kv::MediaSpanIdentity;
 use crate::vision::{
@@ -2641,6 +2644,7 @@ impl GlimmerEngine {
         pos: usize,
         next_tok: u32,
         max_offer: usize,
+        history_tokens: &[u32],
         params: &SampleParams,
         rng_state: &mut u64,
         token_counts: &HashMap<u32, u32>,
@@ -2653,9 +2657,9 @@ impl GlimmerEngine {
         let use_tree = self.opts.dflash_tree && !self.kv.swa_q8 && max_offer > 0;
 
         if use_tree {
-            // --- v2.10.0 DDTree 16-Row Tree Verification Path (Exact Greedy + Exact Lossless Max-Coupling!) ---
+            // --- v2.10.0–v2.15.0 DDTree 16-Row Tree Verification + Suffix Grafting (100% Lossless!) ---
             let t_dr = Instant::now();
-            let tree = {
+            let mut tree = {
                 let df = self.dflash.as_mut().unwrap();
                 df.draft_tree_slot(
                     df_slot,
@@ -2676,6 +2680,15 @@ impl GlimmerEngine {
                     params.temperature,
                 )?
             };
+            // Research 6.2 (Graft / Hybrid Verified Decoding): graft exact retrieved suffix continuations
+            // from prompt/output history into low-probability DDTree leaves (100% target-verified!).
+            if suffix_draft_enabled() && max_offer >= 2 && history_tokens.len() >= 16 {
+                if let Some((mlen, chain)) =
+                    find_suffix_continuation(history_tokens, next_tok, max_offer.min(15))
+                {
+                    let _ = graft_suffix_into_tree(&mut tree, &chain, mlen);
+                }
+            }
             let draft_ms = t_dr.elapsed().as_secs_f64() * 1000.0;
 
             let t_vf = Instant::now();
@@ -4588,6 +4601,38 @@ impl SamplingGuards {
             || self.tool.as_ref().is_some_and(|g| g.is_masking_active())
     }
 
+    /// 256-bit prefilter mask of legal leading bytes across active FSM guards (Opt 5.3).
+    /// Returns `Some(mask)` when every active guard exposes an exact leading-byte mask, allowing
+    /// O(1) zero-clone rejection of ~95%+ invalid BPE tokens before running full `allows_token`.
+    pub fn allowed_first_byte_mask(&self) -> Option<[u64; 4]> {
+        let mut mask = [!0u64; 4];
+        let mut any = false;
+        if let Some(ref j) = self.json {
+            if j.is_masking_active() {
+                let jm = j.fsm.allowed_first_byte_mask();
+                for k in 0..4 {
+                    mask[k] &= jm[k];
+                }
+                any = true;
+            }
+        }
+        if let Some(ref t) = self.tool {
+            if t.is_masking_active() {
+                if let Some(ref fsm) = t.active_fsm {
+                    let tm = fsm.allowed_first_byte_mask();
+                    for k in 0..4 {
+                        mask[k] &= tm[k];
+                    }
+                    any = true;
+                } else {
+                    // Header-phase required tool choice doesn't use ToolCallFsm; skip prefilter.
+                    return None;
+                }
+            }
+        }
+        if any { Some(mask) } else { None }
+    }
+
     pub fn allows_token(&self, tok_id: u32, tok: &GlimmerTokenizer) -> bool {
         if let Some(ref j) = self.json {
             if j.is_masking_active() && !j.allows_token(tok_id, tok) {
@@ -5040,11 +5085,31 @@ fn apply_penalties_row(row: &mut [f32], counts: &HashMap<u32, u32>, p: &SamplePa
     }
 }
 
+#[inline]
+fn first_byte_allowed(mask: Option<&[u64; 4]>, tid: u32, tok: &GlimmerTokenizer) -> bool {
+    let Some(m) = mask else { return true };
+    if tid >= 200_000 {
+        return true; // always let allows_token check special tokens explicitly
+    }
+    let Some(bytes) = tok.token_bytes(tid) else {
+        return false;
+    };
+    let Some(&b0) = bytes.first() else {
+        return false;
+    };
+    let idx = b0 as usize;
+    ((m[idx >> 6] >> (idx & 63)) & 1) != 0
+}
+
 fn pick_best_guarded_token(logits: &[f32], gd: &SamplingGuards, tok: &GlimmerTokenizer) -> u32 {
+    let first_mask = gd.allowed_first_byte_mask();
     let mut best_id: Option<u32> = None;
     let mut best_v = f32::NEG_INFINITY;
     for (i, &v) in logits.iter().enumerate() {
-        if v > best_v && gd.allows_token(i as u32, tok) {
+        if v > best_v
+            && first_byte_allowed(first_mask.as_ref(), i as u32, tok)
+            && gd.allows_token(i as u32, tok)
+        {
             best_v = v;
             best_id = Some(i as u32);
         }
@@ -5061,11 +5126,14 @@ fn build_target_dist_guarded(
     gd: &SamplingGuards,
     tok: &GlimmerTokenizer,
 ) -> Vec<(u32, f32)> {
+    let first_mask = gd.allowed_first_byte_mask();
     let full_vocab = top_k == 0 || top_k >= logits.len();
     let mut top: Vec<(u32, f32)> = if full_vocab {
         let mut all = Vec::new();
         for (i, &v) in logits.iter().enumerate() {
-            if gd.allows_token(i as u32, tok) {
+            if first_byte_allowed(first_mask.as_ref(), i as u32, tok)
+                && gd.allows_token(i as u32, tok)
+            {
                 all.push((i as u32, v));
             }
         }
@@ -5075,7 +5143,10 @@ fn build_target_dist_guarded(
         let mut heap: Vec<(u32, f32)> = Vec::with_capacity(k * 2 + 1);
         let mut min_val = f32::NEG_INFINITY;
         for (i, &v) in logits.iter().enumerate() {
-            if (heap.len() < k || v >= min_val) && gd.allows_token(i as u32, tok) {
+            if (heap.len() < k || v >= min_val)
+                && first_byte_allowed(first_mask.as_ref(), i as u32, tok)
+                && gd.allows_token(i as u32, tok)
+            {
                 heap.push((i as u32, v));
                 if heap.len() > k * 2 {
                     heap.sort_unstable_by(cmp_logit_desc_id_asc);

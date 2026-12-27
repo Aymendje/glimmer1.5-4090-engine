@@ -47,6 +47,7 @@ pub struct HealthSnapshot {
     pub dflash_slots: usize,
     pub dflash_tree: bool,
     pub dflash_tree_branch: usize,
+    pub suffix_draft: bool,
     pub draft_vocab: usize,
     pub adaptive_spec: bool,
     pub vision_enabled: bool,
@@ -146,6 +147,7 @@ pub struct IngestConfig {
     pub stt_api_key: Option<String>,
     pub stt_model: String,
     pub stt_language: String,
+    pub allow_private_media_urls: bool,
     pub tokenizer: Arc<GlimmerTokenizer>,
 }
 
@@ -207,6 +209,7 @@ pub struct SchedulerConfig {
     pub slot_snapshot_dir: Option<PathBuf>,
     pub paused_ddr4_budget_bytes: usize,
     pub adaptive_spec: bool,
+    pub allow_private_media_urls: bool,
 }
 
 pub struct SchedulerHandle {
@@ -282,35 +285,239 @@ struct PausedJob {
     paused_at: Instant,
 }
 
-fn fetch_media_bytes(url: &str) -> Result<Vec<u8>> {
+const MAX_MEDIA_BYTES: usize = 104_857_600; // 100 MiB hard cap
+const MAX_MEDIA_REDIRECTS: usize = 5;
+
+fn is_forbidden_media_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let o = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || v4.is_documentation()
+                || o[0] == 0 // 0.0.0.0/8 "this network"
+                || (o[0] == 100 && (o[1] & 0xC0) == 64) // 100.64.0.0/10 CGNAT / Tailscale
+                || (o[0] == 198 && (o[1] == 18 || o[1] == 19)) // 198.18.0.0/15 benchmark
+                || o[0] >= 240 // 240.0.0.0/4 reserved
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_forbidden_media_ip(std::net::IpAddr::V4(v4));
+            }
+            let segs = v6.segments();
+            // IPv4-compatible deprecated ::a.b.c.d
+            if segs[0..6] == [0, 0, 0, 0, 0, 0] && (segs[6] != 0 || segs[7] > 1) {
+                let v4 = std::net::Ipv4Addr::new(
+                    (segs[6] >> 8) as u8,
+                    (segs[6] & 0xff) as u8,
+                    (segs[7] >> 8) as u8,
+                    (segs[7] & 0xff) as u8,
+                );
+                return is_forbidden_media_ip(std::net::IpAddr::V4(v4));
+            }
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (segs[0] & 0xfe00) == 0xfc00 // fc00::/7 ULA
+                || (segs[0] & 0xffc0) == 0xfe80 // fe80::/10 link-local
+                || (segs[0] & 0xffc0) == 0xfec0 // fec0::/10 site-local
+        }
+    }
+}
+
+fn parse_http_url_parts(url: &str) -> Result<(&str, String, u16, String)> {
+    if url.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        bail!("blocked media URL containing control characters");
+    }
+    let (scheme, default_port, rest) = if let Some(r) = url.strip_prefix("http://") {
+        ("http", 80u16, r)
+    } else if let Some(r) = url.strip_prefix("https://") {
+        ("https", 443u16, r)
+    } else {
+        bail!("unsupported media URL scheme (expected http:// or https://)");
+    };
+    let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..auth_end];
+    if authority.is_empty() {
+        bail!("invalid media URL: empty host");
+    }
+    if authority.contains('@') {
+        bail!("blocked media URL containing userinfo (@)");
+    }
+    let (host, port) = if let Some(after_lb) = authority.strip_prefix('[') {
+        let rb = after_lb
+            .find(']')
+            .context("invalid IPv6 media URL: missing ']'")?;
+        let host_part = &after_lb[..rb];
+        let rem = &after_lb[rb + 1..];
+        let port = if rem.is_empty() {
+            default_port
+        } else if let Some(pstr) = rem.strip_prefix(':') {
+            pstr.parse::<u16>().context("invalid port in media URL")?
+        } else {
+            bail!("invalid authority in IPv6 media URL");
+        };
+        (host_part.to_string(), port)
+    } else if let Some((h, pstr)) = authority.rsplit_once(':') {
+        let port = pstr.parse::<u16>().context("invalid port in media URL")?;
+        (h.to_string(), port)
+    } else {
+        (authority.to_string(), default_port)
+    };
+    if host.is_empty() || host.contains(char::is_whitespace) {
+        bail!("invalid host in media URL");
+    }
+    let origin = format!("{scheme}://{authority}");
+    Ok((scheme, host, port, origin))
+}
+
+fn validate_and_resolve_http_url(url: &str, allow_private: bool) -> Result<(String, u16, std::net::IpAddr, String)> {
+    use std::net::ToSocketAddrs as _;
+    let (_scheme, host, port, origin) = parse_http_url_parts(url)?;
+    let addrs: Vec<std::net::IpAddr> = (host.as_str(), port)
+        .to_socket_addrs()
+        .with_context(|| format!("failed to resolve media URL host '{host}'"))?
+        .map(|sa| sa.ip())
+        .collect();
+    if addrs.is_empty() {
+        bail!("media URL host '{host}' resolved to no IP addresses");
+    }
+    if !allow_private {
+        for &ip in &addrs {
+            if is_forbidden_media_ip(ip) {
+                bail!(
+                    "blocked media URL targeting private/local address ({ip}); set GLIMMER_ALLOW_PRIVATE_MEDIA_URLS=1 to opt in"
+                );
+            }
+        }
+    }
+    let pinned = addrs
+        .iter()
+        .copied()
+        .find(|ip| ip.is_ipv4())
+        .unwrap_or(addrs[0]);
+    Ok((host, port, pinned, origin))
+}
+
+fn resolve_redirect_url(origin: &str, current_url: &str, location: &str) -> Result<String> {
+    let loc = location.trim();
+    if loc.starts_with("http://") || loc.starts_with("https://") {
+        return Ok(loc.to_string());
+    }
+    if loc.starts_with("//") {
+        let scheme = if current_url.starts_with("https://") { "https:" } else { "http:" };
+        return Ok(format!("{scheme}{loc}"));
+    }
+    if loc.starts_with('/') {
+        return Ok(format!("{origin}{loc}"));
+    }
+    if loc.contains("://") {
+        bail!("blocked media redirect to unsupported scheme");
+    }
+    let base = current_url.rsplit_once('/').map(|(b, _)| b).unwrap_or(origin);
+    Ok(format!("{base}/{loc}"))
+}
+
+fn fetch_media_bytes(url: &str, allow_private: bool) -> Result<Vec<u8>> {
     if let Some(rest) = url.strip_prefix("data:") {
         let (_meta, b64) = rest.split_once(',').context("invalid data: URI")?;
         let cleaned: String = b64.chars().filter(|c| !c.is_whitespace()).collect();
-        return base64::engine::general_purpose::STANDARD
+        if cleaned.len() > (MAX_MEDIA_BYTES / 3) * 4 + 16 {
+            bail!("data: media payload exceeds max size ({MAX_MEDIA_BYTES} bytes)");
+        }
+        let decoded = base64::engine::general_purpose::STANDARD
             .decode(cleaned)
-            .context("invalid base64 media payload");
+            .context("invalid base64 media payload")?;
+        if decoded.len() > MAX_MEDIA_BYTES {
+            bail!("data: media payload exceeds max size ({MAX_MEDIA_BYTES} bytes)");
+        }
+        return Ok(decoded);
     }
     if url.starts_with("http://") || url.starts_with("https://") {
-        let out = Command::new("curl")
-            .args([
-                "-fsSL",
+        static FETCH_SEQ: AtomicU64 = AtomicU64::new(1);
+        let pid = std::process::id();
+        let seq = FETCH_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_dir = std::env::temp_dir().join(format!("glimmer-fetch-{pid}-{seq}"));
+        std::fs::create_dir_all(&tmp_dir).context("failed to create temp dir for media fetch")?;
+        struct DirGuard(PathBuf);
+        impl Drop for DirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _guard = DirGuard(tmp_dir.clone());
+        let hdr_path = tmp_dir.join("headers.txt");
+        let body_path = tmp_dir.join("body.bin");
+
+        let mut current_url = url.to_string();
+        for _hop in 0..=MAX_MEDIA_REDIRECTS {
+            let (host, port, pinned_ip, origin) =
+                validate_and_resolve_http_url(&current_url, allow_private)?;
+            let mut cmd = Command::new("curl");
+            cmd.args([
+                "-sS",
+                "--max-redirs",
+                "0",
                 "--proto",
-                "=http,https",
-                "--proto-redir",
                 "=http,https",
                 "--max-time",
                 "30",
                 "--max-filesize",
                 "104857600",
-                "--",
-                url,
-            ])
-            .output()
-            .context("failed to execute curl to fetch media URL")?;
-        if !out.status.success() {
-            bail!("failed to fetch media URL: {}", String::from_utf8_lossy(&out.stderr));
+                "-D",
+            ]);
+            cmd.arg(&hdr_path);
+            cmd.args(["-o"]);
+            cmd.arg(&body_path);
+            cmd.args(["-w", "%{http_code}"]);
+            // Pin DNS resolution for hostnames to eliminate DNS-rebinding TOCTOU between check and fetch.
+            if host.parse::<std::net::IpAddr>().is_err() {
+                let ip_fmt = match pinned_ip {
+                    std::net::IpAddr::V4(v4) => v4.to_string(),
+                    std::net::IpAddr::V6(v6) => format!("[{v6}]"),
+                };
+                cmd.args(["--resolve", &format!("{host}:{port}:{ip_fmt}")]);
+            }
+            cmd.arg("--").arg(&current_url);
+
+            let out = cmd.output().context("failed to execute curl to fetch media URL")?;
+            if !out.status.success() {
+                bail!("failed to fetch media URL: {}", String::from_utf8_lossy(&out.stderr));
+            }
+            let status_code: u16 = String::from_utf8_lossy(&out.stdout)
+                .trim()
+                .parse()
+                .unwrap_or(0);
+            if matches!(status_code, 301 | 302 | 303 | 307 | 308) {
+                let hdrs = std::fs::read_to_string(&hdr_path).unwrap_or_default();
+                let loc = hdrs
+                    .lines()
+                    .find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        if k.trim().eq_ignore_ascii_case("location") {
+                            Some(v.trim().to_string())
+                        } else {
+                            None
+                        }
+                    })
+                    .context("media URL returned redirect without Location header")?;
+                current_url = resolve_redirect_url(&origin, &current_url, &loc)?;
+                continue;
+            }
+            if !(200..=299).contains(&status_code) {
+                bail!("failed to fetch media URL: HTTP {status_code}");
+            }
+            let bytes = std::fs::read(&body_path).context("failed to read fetched media body")?;
+            if bytes.len() > MAX_MEDIA_BYTES {
+                bail!("fetched media payload exceeds max size ({MAX_MEDIA_BYTES} bytes)");
+            }
+            return Ok(bytes);
         }
-        return Ok(out.stdout);
+        bail!("media URL exceeded maximum redirect hops ({MAX_MEDIA_REDIRECTS})")
     }
     bail!("unsupported media URL scheme (expected data:...;base64,... or http(s)://...)")
 }
@@ -422,7 +629,7 @@ fn preprocess_messages_blocking(
                     "image" | "input_image" | "image_url" | "file" | "input_file" | "pdf_url" | "document" => {
                         let url = extract_media_url(part).context("missing media URL in image/file part")?;
                         let hint = extract_filename_hint(part, &url);
-                        let bytes = fetch_media_bytes(&url)?;
+                        let bytes = fetch_media_bytes(&url, cfg.allow_private_media_urls)?;
                         let is_pdf = url.starts_with("data:application/pdf")
                             || ptype == "pdf_url"
                             || hint.to_lowercase().ends_with(".pdf")
@@ -502,7 +709,7 @@ fn preprocess_messages_blocking(
                             } else {
                                 "wav"
                             };
-                            (fetch_media_bytes(&url)?, ext.to_string())
+                            (fetch_media_bytes(&url, cfg.allow_private_media_urls)?, ext.to_string())
                         };
                         let transcript = transcribe_audio_bytes(
                             &bytes,
@@ -519,7 +726,7 @@ fn preprocess_messages_blocking(
                     }
                     "video" | "input_video" | "video_url" => {
                         let url = extract_media_url(part).context("missing video_url.url in video part")?;
-                        let bytes = fetch_media_bytes(&url)?;
+                        let bytes = fetch_media_bytes(&url, cfg.allow_private_media_urls)?;
                         let video_hash = hash_bytes_128(&bytes);
                         if cancel.load(Ordering::Relaxed) {
                             bail!("request cancelled during video download");
@@ -820,7 +1027,7 @@ fn prepare_multimodal_prompt(
                     "image" | "input_image" | "image_url" | "file" | "input_file" | "pdf_url" | "document" => {
                         let url = extract_media_url(part).context("missing media URL in image/file part")?;
                         let hint = extract_filename_hint(part, &url);
-                        let bytes = fetch_media_bytes(&url)?;
+                        let bytes = fetch_media_bytes(&url, cfg.allow_private_media_urls)?;
                         let is_pdf = url.starts_with("data:application/pdf")
                             || ptype == "pdf_url"
                             || hint.to_lowercase().ends_with(".pdf")
@@ -891,7 +1098,7 @@ fn prepare_multimodal_prompt(
                             } else {
                                 "wav"
                             };
-                            (fetch_media_bytes(&url)?, ext.to_string())
+                            (fetch_media_bytes(&url, cfg.allow_private_media_urls)?, ext.to_string())
                         };
                         let transcript = transcribe_audio_bytes(
                             &bytes,
@@ -908,7 +1115,7 @@ fn prepare_multimodal_prompt(
                     }
                     "video" | "input_video" | "video_url" => {
                         let url = extract_media_url(part).context("missing video_url.url in video part")?;
-                        let bytes = fetch_media_bytes(&url)?;
+                        let bytes = fetch_media_bytes(&url, cfg.allow_private_media_urls)?;
                         // Overlap video audio-track STT on CPU/network IN PARALLEL with GPU 50L ViT frame encoding!
                         let stt_handle = if !cfg.stt_url.is_empty() {
                             let b_clone = bytes.clone();
@@ -1003,7 +1210,7 @@ fn snapshot_health(
     HealthSnapshot {
         status: "ok",
         loaded: true,
-        engine: "glimmer1.5-4090-engine-v2.14.0",
+        engine: "glimmer1.5-4090-engine-v2.15.0",
         model: cfg.model_name.clone(),
         max_ctx: cfg.max_ctx,
         max_batch: cfg.max_batch,
@@ -1013,6 +1220,7 @@ fn snapshot_health(
         dflash_slots: if eng.dflash.is_some() && eng.opts.use_dflash { MAX_DFLASH_SLOTS } else { 0 },
         dflash_tree: eng.opts.dflash_tree && !eng.kv.swa_q8,
         dflash_tree_branch: eng.opts.dflash_tree_branch,
+        suffix_draft: glimmer_runtime::dflash::suffix_draft_enabled(),
         draft_vocab: eng.weights.draft_vocab,
         adaptive_spec: cfg.adaptive_spec,
         vision_enabled: eng.vision.is_some(),
@@ -2591,6 +2799,7 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                             pos,
                             cur_next,
                             max_offer,
+                            &active_decode[0].all_tokens,
                             &params,
                             &mut rng,
                             &active_decode[0].token_counts,
@@ -3080,5 +3289,31 @@ mod tests {
             tool_calls: None,
         }];
         assert!(request_needs_async_ingest(&remote_img));
+    }
+
+    #[test]
+    fn ssrf_blocks_loopback_metadata_private_cgnat_and_ipv4_mapped_v6() {
+        for blocked in [
+            "http://127.0.0.1/img.png",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://10.0.0.5/secret.png",
+            "http://172.16.0.1/img.png",
+            "http://192.168.1.10/img.png",
+            "http://100.64.0.1/tailscale.png",
+            "http://0.0.0.0/img.png",
+            "http://[::1]/img.png",
+            "http://[::ffff:127.0.0.1]/img.png",
+            "http://[::ffff:169.254.169.254]/latest",
+            "http://[fe80::1]/img.png",
+            "http://[fc00::1]/img.png",
+            "http://user@127.0.0.1/img.png",
+            "file:///etc/passwd",
+        ] {
+            let res = validate_and_resolve_http_url(blocked, false);
+            assert!(res.is_err(), "URL must be blocked when allow_private=false: {blocked}");
+        }
+        // When explicitly opted in, private IP literals are permitted (userinfo still rejected).
+        assert!(validate_and_resolve_http_url("http://127.0.0.1:8080/img.png", true).is_ok());
+        assert!(validate_and_resolve_http_url("http://user@127.0.0.1/img.png", true).is_err());
     }
 }

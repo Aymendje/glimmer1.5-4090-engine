@@ -8,21 +8,21 @@ For a complete deep-dive into every kernel, VRAM/DDR4 memory layout, DDTree veri
 
 ---
 
-## Key Capabilities (`v2.13.0`)
+## Key Capabilities (`v2.15.0`)
 
 - **Native 1M Context in 24 GiB VRAM**:
   - 39 Sliding-Window Attention layers in **exact FP16** (`swa_q8=0`, 2,560-token ring per slot) + 13 Global NoPE layers in 128B-aligned **Planar `uint4` (`Q4_0`)** paged blocks (`22,946 / 24,564 MiB` idle VRAM with `max_ctx=1,048,576` and `max_batch=16`).
-- **Lossless DFlash 2 + Joint-Frontier DDTree Speculative Decoding**:
-  - Branching tree drafting (`K=4`, 16-token parallel verification) with exact greedy parity and TVD=0 max-coupling sampling, **dynamic 16-row joint-frontier allocation** across `B=2..4` (reclaiming unused rows and donating rows from cooled-down / near-EOS requests), **shared Q-tiled Split-K Global Q4 batched attention** (`128 regs`, `0 spill`, 1-wave SM occupancy), and **2-launch fused all-layer KV compaction**.
-- **Continuous Batching, Coalesced Offload & Paged Radix Prefix Sharing (`B=1..16`)**:
-  - Unified paged global KV pool with 128-bit `MediaSpanIdentity` + `abl_on` prefix hashing, exact `earliest_valid_pos` sub-prefix SWA ring reuse, coalesced plane-major page park/restore (`GKP5`/`GKP6` fingerprinted atomic snapshots), non-blocking fast-finish pooled SWA snapshotting (`0.04 ms` median last-token-to-Finished tail), and priority preemption with pinned DDR4 + optional NVMe pause/resume.
+- **Lossless DFlash 2 + Joint-Frontier DDTree + SWA-Aware Suffix Grafting**:
+  - Branching tree drafting (`K=4`, 16-token parallel verification) with exact greedy parity and TVD=0 max-coupling sampling, **dynamic 16-row joint-frontier allocation** across `B=2..4`, **SWA-aware Suffix-Retrieval Grafting** (`GLIMMER_SUFFIX_DRAFT=1`, recovering `+31–36%` decode speed on 8K+ code edits & RAG quotes beyond DFlash 2's 2,048-token SWA window with zero short-JSON/prose regression), **batched DFlash tap recording** so concurrent prefills never starve speculation (`6.3×` faster streaming during 26K cold prefill), **shared Q-tiled Split-K Global Q4 batched attention** (`128 regs`, `0 spill`, 1-wave SM occupancy), and **2-launch fused all-layer KV compaction**.
+- **Continuous Batching, Reasoning-Safe Prefix Caching & Paged Radix Sharing (`B=1..16`)**:
+  - Unified paged global KV pool with **system+tools boundary + prompt-end pooled SWA snapshots** (`97%–99%` cache reuse across multi-turn reasoning chats even when OpenAI clients drop `reasoning_content`, and `13×` faster cold-chat TTFT with shared system prompts), 128-bit `MediaSpanIdentity` + `abl_on` prefix hashing, weight+tokenizer+ABL content-fingerprinted `GKP5`/`GKP6` atomic snapshots (`glimmer-kv-fp-v2`), non-blocking fast-finish pooled SWA snapshotting (`0.04 ms` median SSE finish tail), and priority preemption with pinned DDR4 + optional NVMe pause/resume.
 - **Zero-Extra-VRAM Non-Blocking Multimodal & Document Pipeline**:
-  - GPU-streamed 50-layer ViT (`0.00 GiB` permanent VRAM) with **async bounded CPU ingest workers** (`Semaphore(4)` + `spawn_blocking`, keeping concurrent text decode completely unblocked during HTTP fetches, PDF rasterization, and video demuxing) supporting images (`data:` & URLs), video (`ffmpeg` + Lanczos + `temporal_pair` 2×2 pooling + scene detection), **Hybrid Digital + Scanned PDF OCR** (up to 128 pages @ 185 DPI with zero-copy `Arc` DDR4 LRU vision caching), Office documents (`.docx`, `.xlsx`, `.pptx`), and optional OpenAI-compatible Speech-to-Text (`GLIMMER_STT_URL`).
+  - GPU-streamed 50-layer ViT (`0.00 GiB` permanent VRAM) with **async bounded CPU ingest workers** (`Semaphore(4)` + `spawn_blocking` covering HTTP fetches, PDF rasterization, video `ffmpeg` extraction, Office unzip, audio STT, and `>= 4 KB` plain-text BPE tokenization) supporting images (`data:` & URLs), video (`ffmpeg` + Lanczos + `temporal_pair` 2×2 pooling + scene detection), **Hybrid Digital + Scanned PDF OCR** (up to 128 pages @ 185 DPI with `pdfinfo` count validation and zero-copy `Arc` DDR4 LRU caching), Office documents (`.docx`, `.xlsx`, `.pptx` with zip-slip validation and 16 MiB/entry + 32 MiB archive caps), and optional OpenAI-compatible Speech-to-Text (`GLIMMER_STT_URL`).
 - **Real-Time Push Vision Streaming (`WS /v1/stream/vision` + Companion HTTP API)**:
   - Push camera/screen frames into always-active `watch`, `memory`, or `on_demand` sessions with CPU `8×6` tile-diff change gating (`~1.6–2.2 ms`, 0% GPU on static frames), validated ROI cropping, generation-guarded clear/history isolation, and warm rolling visual queries.
-- **OpenAI-Compatible Server & Exact Tokenizer**:
-  - `/v1/chat/completions` (streaming SSE + non-streaming, `reasoning_effort`, `tools`, `tool_choice` including `required` & named ATEM tool calls, strict `response_format` JSON Schema FSM logit masking with nullable unions / `$ref` / `const`, exact byte-aligned `logprobs`, `logit_bias`, `stop`, `stream_options.include_usage`), `/v1/models`, `/health`, and Prometheus `/metrics`.
-  - Stateful incremental UTF-8 token decoding across all streaming, non-streaming, FSM, and CLI paths (multi-token checkboxes, emoji, and non-ASCII sequences never split into `U+FFFD`), plus automatic `LLAMA_VOCAB_PRE_TYPE_GPT4O` (`o200k`, `\p{N}{1,3}`) recovery when a `llama4` pack carries a `QWEN35` single-digit fallback regex.
+- **Hardened OpenAI-Compatible Server, Schema Engine & Exact Tokenizer**:
+  - `/v1/chat/completions` (streaming SSE + non-streaming, `reasoning_effort`, `tools`, `tool_choice` including `required` & named ATEM tool calls with schema-aware type preservation & key order preservation, multi-branch `anyOf`/`oneOf` + escaped-string `enum`/`const` + memoized `$ref` DAG `response_format` JSON Schema FSM with O(1) first-byte prefilter and off-thread HTTP 400 validation, exact byte-aligned `logprobs`, `logit_bias`, `stop`, `stream_options.include_usage`), `/v1/models`, heartbeat-monitored `/health` (`503` on dead/stalled scheduler), and Prometheus `/metrics`.
+  - Segment-based chat template encoder (immune to `<|eot|>` / control-token injection while preserving literal `<|` text), SplitMix64 RNG seeding across parallel unseeded draws, stateful incremental UTF-8 token decoding (`U+FFFD`-free checkboxes & 4-byte emoji), automatic `LLAMA_VOCAB_PRE_TYPE_GPT4O` (`o200k`) recovery, SSRF-hardened DNS-pinned media fetches (`GLIMMER_ALLOW_PRIVATE_MEDIA_URLS=0` default), optional constant-time `GLIMMER_API_KEY` Bearer auth, and default security headers (`nosniff`, `DENY`, `no-referrer`, `no-store`).
 
 ---
 
@@ -34,7 +34,11 @@ Measured on an RTX 4090 (`24 GiB` GDDR6X, PCIe 4.0 x16) + DDR4 host running **Mu
 |---|---:|---|
 | **Cold startup** | **~2.5 s** | `token_embd`, selector & `mmproj` remain in host RAM |
 | **Idle VRAM (`1M` ctx, `B=16`)** | **22,946 / 24,564 MiB** | Exact FP16 SWA + Planar Q4_0 Global + `0 GiB` permanent ViT |
-| **Solo `B=1` Greedy Code (256 tok)** | **187.6–201.6 tok/s** (`4.69 tok/step`) | Lossless DDTree (`K=4`) + `GPT4O` (`o200k`) pre-tokenizer |
+| **Solo `B=1` Greedy Code (256 tok)** | **187.6–376.7 tok/s** | Lossless DDTree (`K=4`) + zero-overhead lazy tool-guard check |
+| **8.3K Long-Context Code-Edit (793 tok)** | **580.6–601.6 tok/s** (`14.4–15.0 tok/st`) | **`+31%–+36%`** via SWA-aware Suffix-Retrieval Grafting (`443.5 tok/s` off) |
+| **Strict JSON Schema (10 complex items)** | **360.5 tok/s** (`9.44 tok/step`) | O(1) first-byte FSM prefilter + multi-branch `anyOf` + `$ref` DAG |
+| **15K Reasoning Chat Turn 2 / New Chat** | **97.4% / 99.1% cached** (`4.8 s` / `0.44 s`) | **`2.2–2.5×`** Turn 2/3 & **`13–15.6×`** shared-sys NewChat (`0%` before) |
+| **Stream Decode During 26K Cold Prefill** | **13.2–18.7 tok/s** | **`6.3×`** faster via concurrent prefill DFlash + batched tap recording |
 | **Solo `B=1` Sampled Code (`temp=0.6`)** | **173.3 tok/s** (`4.05+ tok/step`) | Exact TVD=0 max-coupling DDTree |
 | **Solo `B=1` Greedy Prose (256 tok)** | **117.5 tok/s** (`2.92 tok/step`) | Lossless DDTree (`K=4`) |
 | **Solo `B=1` @ 3.9K Full SWA** | **235.3 tok/s** (`5.80 tok/step`) | Full SWA window active |
@@ -92,11 +96,11 @@ curl -s http://127.0.0.1:8080/health | jq .
 ### Run via Docker CLI
 
 ```bash
-docker build -t glimmer1.5-4090-engine:2.13.0 .
+docker build -t glimmer1.5-4090-engine:2.15.0 .
 
 docker run --rm --gpus all --ulimit memlock=-1 -p 8080:8080 \
   -v /path/to/muse-glimmer-1.5:/models:ro \
-  glimmer1.5-4090-engine:2.13.0 \
+  glimmer1.5-4090-engine:2.15.0 \
   --model-dir /models --max-ctx 1048576 --ubatch 1024
 ```
 
@@ -125,10 +129,13 @@ python3 scripts/glimmer_stream_client.py \
 | `GLIMMER_EXACT_PREFILL` / `--exact-prefill` | `1` (FP16) | Exact FP16 FFN prefill (set `0` for INT8 prefill) |
 | `GLIMMER_DFLASH_TREE` | `1` | Enable DDTree branching speculative decoding |
 | `GLIMMER_DFLASH_TREE_BRANCH` | `4` | DDTree branch factor (`1..=16`) |
+| `GLIMMER_SUFFIX_DRAFT` | `1` | Enable SWA-aware Suffix-Retrieval Grafting (`>= 6` tok outside SWA, `>= 12` inside) |
 | `GLIMMER_ADAPTIVE_SPEC` | `1` | Auto-throttle speculation when acceptance drops |
 | `GLIMMER_EXL3_BM32` | `1` | Enable specialized `BM=32` short-prefill EXL3 GEMM |
 | `GLIMMER_VISION_CACHE_MB` | `2048` | Host RAM LRU cache for encoded images/PDF pages/video frames |
-| `GLIMMER_STREAM_API_KEY` | *(unset)* | Optional Bearer auth token for `/v1/stream/vision` endpoints |
+| `GLIMMER_API_KEY` / `--api-key` | *(unset)* | Optional Bearer auth key protecting `/v1/*` (and stream fallback) |
+| `GLIMMER_ALLOW_PRIVATE_MEDIA_URLS` | `0` | Opt-in to allow fetching private/LAN/loopback HTTP(S) media URLs |
+| `GLIMMER_STREAM_API_KEY` | *(unset)* | Optional dedicated Bearer auth token for `/v1/stream/vision` endpoints |
 | `GLIMMER_STT_URL` / `GLIMMER_STT_API_KEY` | *(unset)* | Optional OpenAI-compatible Whisper/STT endpoint for audio tracks |
 
 ---
