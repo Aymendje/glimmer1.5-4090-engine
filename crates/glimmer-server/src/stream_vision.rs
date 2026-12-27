@@ -1008,6 +1008,7 @@ async fn run_stream_inference(
         tools,
         effort: effort.to_string(),
         rf_instruction,
+        forced_tool_name: None,
         forced_tool_prefix: None,
         require_tool_call: false,
         params,
@@ -1018,6 +1019,7 @@ async fn run_stream_inference(
         started_in_user,
         pre_encoded_chunks,
         preprocessed_media: Vec::new(),
+        pre_tokenized: None,
         cancel,
         event_tx: ev_tx,
     };

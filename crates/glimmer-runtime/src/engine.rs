@@ -3,8 +3,8 @@ use crate::dflash::{DFlash2Drafter, DraftTree};
 use crate::kv_cache::{HybridKvCache, LayerKv, SwaLayerKv, SwaStorage};
 use crate::paged_kv::MediaSpanIdentity;
 use crate::vision::{
-    compute_media_identity, hash_bytes_128, EncodedMediaChunk, GlimmerVisionEncoder,
-    PdfPageContent, PdfPageRaw,
+    compute_media_identity, hash_bytes_128, EncodedMediaChunk, ExtractedVideoFrames,
+    GlimmerVisionEncoder, PdfPageContent, PdfPageRaw,
 };
 use crate::weights::{LayerWeights, LinearWeight, ModelWeights, VisionEmbeddingMap};
 use anyhow::{bail, ensure, Context, Result};
@@ -26,6 +26,7 @@ use glimmer_cuda::runtime::{
     GpuBuf, PinnedHostBuf,
 };
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -47,11 +48,37 @@ struct PdfDocCacheKey {
     max_toks: u32,
 }
 
+fn mix_file_sample_into_fingerprint(path: &Path, mix: &mut impl FnMut(&[u8])) {
+    let Ok(mut f) = std::fs::File::open(path) else { return; };
+    let Ok(meta) = f.metadata() else { return; };
+    let len = meta.len();
+    if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
+        mix(name.as_bytes());
+    }
+    mix(&len.to_le_bytes());
+    let mut buf = [0u8; 65536];
+    let offsets = [0u64, len / 2, len.saturating_sub(buf.len() as u64)];
+    for off in offsets {
+        if f.seek(SeekFrom::Start(off)).is_ok() {
+            if let Ok(n) = f.read(&mut buf) {
+                if n > 0 {
+                    mix(&buf[..n]);
+                }
+            }
+        }
+    }
+}
+
 fn compute_model_config_fingerprint(
     weights: &ModelWeights,
+    model_dir: &Path,
+    tok_dir: &Path,
     max_ctx: usize,
     swa_ring: usize,
     swa_q8: bool,
+    int8_ffn_prefill: bool,
+    abl_enabled: bool,
+    abl_scale: f32,
 ) -> u64 {
     let hp = &weights.hparams;
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
@@ -61,7 +88,7 @@ fn compute_model_config_fingerprint(
             h = h.wrapping_mul(0x0000_0100_0000_01b3);
         }
     };
-    mix(b"glimmer-kv-fp-v1");
+    mix(b"glimmer-kv-fp-v2");
     mix(&(hp.n_layers as u64).to_le_bytes());
     mix(&(hp.d_model as u64).to_le_bytes());
     mix(&(hp.d_ff as u64).to_le_bytes());
@@ -71,9 +98,41 @@ fn compute_model_config_fingerprint(
     mix(&hp.rms_eps.to_bits().to_le_bytes());
     mix(&(max_ctx as u64).to_le_bytes());
     mix(&(swa_ring as u64).to_le_bytes());
-    mix(&[u8::from(swa_q8)]);
+    mix(&[u8::from(swa_q8), u8::from(int8_ffn_prefill), u8::from(abl_enabled)]);
+    if abl_enabled {
+        mix(&abl_scale.to_bits().to_le_bytes());
+    }
     for &is_swa in &hp.swa_pattern {
         mix(&[u8::from(is_swa)]);
+    }
+    // Hash sampled content & sizes of weight, tokenizer, and sidecar files so swapping quants/finetunes
+    // or toggling prefill/ABL mode NEVER reuses stale KV snapshots!
+    for rel in [
+        "dense.exl3",
+        "index.json",
+        "exl3/dense.exl3",
+        "exl3/index.json",
+    ] {
+        mix_file_sample_into_fingerprint(&model_dir.join(rel), &mut mix);
+    }
+    if let Ok(entries) = std::fs::read_dir(model_dir) {
+        let mut extra: Vec<std::path::PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("");
+                let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+                (ext == "gguf" && !name.contains("dflash") && !name.contains("mmproj"))
+                    || (abl_enabled && ext == "abl2")
+            })
+            .collect();
+        extra.sort();
+        for p in extra {
+            mix_file_sample_into_fingerprint(&p, &mut mix);
+        }
+    }
+    for tf in ["vocab.json", "merges.txt", "tokenizer.json"] {
+        mix_file_sample_into_fingerprint(&tok_dir.join(tf), &mut mix);
     }
     h
 }
@@ -435,7 +494,9 @@ pub struct GlimmerEngine {
     pdf_doc_cache: VecDeque<(PdfDocCacheKey, Vec<PdfPageContent>)>,
     host_emb_pinned: PinnedHostBuf,
     host_logits_buf: Vec<f32>,
-    host_logits_m16: Vec<f32>,
+    /// Pinned 16-row logit staging buffer (`16 * vocab * 4` = 12.9 MiB host DDR4, 0 MiB VRAM)
+    /// for full-speed PCIe 4.0 DMA when constrained decoding or logprobs require full host logits.
+    host_logits_m16: PinnedHostBuf,
     host_logits_unperm_tmp: Vec<f32>,
     host_top64_ids: Vec<u32>,
     host_top64_vals: Vec<f32>,
@@ -443,8 +504,8 @@ pub struct GlimmerEngine {
     decode_graph_long: Option<CudaGraphExec>,
     verify_graph_16: Option<CudaGraphExec>,
     verify_graph_16_abl: Option<CudaGraphExec>,
-    /// #1: Bucketed Batched Decode CUDA Graphs keyed by `(bucket_b ∈ {2,4,8,12,16}, abl_on, use_tc_v2, record_taps, use_tree)`.
-    batched_graphs: HashMap<(usize, bool, bool, bool, bool), CudaGraphExec>,
+    /// #1: Bucketed Batched Decode CUDA Graphs keyed by `(bucket_b ∈ {2,4,8,12,16}, abl_on, use_tc_v2, record_taps, use_qtiled_global, use_tree)`.
+    batched_graphs: HashMap<(usize, bool, bool, bool, bool, bool), CudaGraphExec>,
     /// #2: Unified Paged DFlash 2 M=16 Verify CUDA Graphs keyed by `(swa_slot, abl_on, use_tree)`.
     verify_paged_graphs: HashMap<(usize, bool, bool), CudaGraphExec>,
     /// #5 (v2.2.0): Resident GPU block-table mirror for zero-copy batched decode (0 bytes H2D on 98.4% of steps!).
@@ -503,7 +564,6 @@ impl GlimmerEngine {
             max_batch,
             opts.swa_q8,
         )?;
-        kv.config_fingerprint = compute_model_config_fingerprint(&weights, opts.max_ctx, swa_ring, opts.swa_q8);
         kv.slot_idle_ttl = if opts.slot_idle_ttl_secs == 0 {
             None
         } else {
@@ -529,6 +589,17 @@ impl GlimmerEngine {
         } else {
             None
         };
+        kv.config_fingerprint = compute_model_config_fingerprint(
+            &weights,
+            model_dir,
+            &tok_dir,
+            opts.max_ctx,
+            swa_ring,
+            opts.swa_q8,
+            opts.int8_ffn_prefill,
+            abl.is_some(),
+            opts.abl_scale,
+        );
         let ws = Workspace::new(
             opts.ubatch,
             weights.hparams.d_model,
@@ -543,7 +614,7 @@ impl GlimmerEngine {
         ws.part_l.copy_from_f32(&zeros_ml, &stream)?;
         let host_emb_pinned = PinnedHostBuf::alloc(opts.ubatch * weights.hparams.d_model * 4)?;
         let host_logits_buf = vec![0.0f32; weights.hparams.vocab_size];
-        let host_logits_m16 = vec![0.0f32; 16 * weights.hparams.vocab_size];
+        let host_logits_m16 = PinnedHostBuf::alloc(16 * weights.hparams.vocab_size * 4)?;
         let host_logits_unperm_tmp = if weights.is_output_permuted() {
             vec![0.0f32; weights.hparams.vocab_size]
         } else {
@@ -645,16 +716,44 @@ impl GlimmerEngine {
     }
 
     #[inline]
-    fn unpermute_host_logits_m16(&mut self, n_rows: usize) {
+    fn host_logits_m16_slice(&self) -> &[f32] {
+        let len = 16 * self.weights.hparams.vocab_size;
+        unsafe { std::slice::from_raw_parts(self.host_logits_m16.as_ptr() as *const f32, len) }
+    }
+
+    #[inline]
+    fn host_logits_m16_mut(&mut self) -> &mut [f32] {
+        let len = 16 * self.weights.hparams.vocab_size;
+        unsafe { std::slice::from_raw_parts_mut(self.host_logits_m16.as_mut_ptr() as *mut f32, len) }
+    }
+
+    #[inline]
+    fn unpermute_host_logits_m16_range(&mut self, start_row: usize, n_rows: usize) {
         if self.weights.is_output_permuted() {
             let vocab = self.weights.hparams.vocab_size;
-            for r in 0..n_rows {
-                let slice = &self.host_logits_m16[r * vocab..(r + 1) * vocab];
+            let base = self.host_logits_m16.as_mut_ptr() as *mut f32;
+            for r in start_row..start_row + n_rows {
+                let slice = unsafe { std::slice::from_raw_parts_mut(base.add(r * vocab), vocab) };
                 self.weights.unpermute_logits_row(slice, &mut self.host_logits_unperm_tmp);
-                self.host_logits_m16[r * vocab..(r + 1) * vocab]
-                    .copy_from_slice(&self.host_logits_unperm_tmp);
+                slice.copy_from_slice(&self.host_logits_unperm_tmp);
             }
         }
+    }
+
+    /// Copy ONLY `rows [start_row .. start_row + n_rows)` from GPU `ws.logits_m16` into pinned DDR4
+    /// `host_logits_m16`, sync, and unpermute in-place (enables lazy 808 KB single-row fallback!).
+    fn fetch_logits_m16_rows(&mut self, start_row: usize, n_rows: usize) -> Result<()> {
+        if n_rows == 0 {
+            return Ok(());
+        }
+        let vocab = self.weights.hparams.vocab_size;
+        let byte_off = start_row * vocab * 4;
+        let byte_len = n_rows * vocab * 4;
+        let dst = &mut self.host_logits_m16.as_mut_slice()[byte_off..byte_off + byte_len];
+        self.ws.logits_m16.copy_to_host_from_offset(byte_off, dst, &self.stream)?;
+        self.stream.sync()?;
+        self.unpermute_host_logits_m16_range(start_row, n_rows);
+        Ok(())
     }
 
     #[inline]
@@ -1815,6 +1914,46 @@ impl GlimmerEngine {
         Ok(chunks)
     }
 
+    /// Encode pre-extracted CPU video frames (`ExtractedVideoFrames`, produced off the GPU scheduler thread)
+    /// into 2-frame temporal chunks backed by DDR4 LRU cache, checking `cancel` between ViT batches!
+    pub fn encode_extracted_video_frames(
+        &mut self,
+        video_hash: u128,
+        max_frames: usize,
+        target_fps: f32,
+        scene_threshold: f32,
+        extracted: &ExtractedVideoFrames,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Vec<EncodedMediaChunk>> {
+        ensure!(self.vision.is_some(), "mmproj vision encoder not loaded in model_dir");
+        let key = VisionCacheKey {
+            content_hash: video_hash,
+            is_video: true,
+            param0: max_frames as u32,
+            param1: ((target_fps * 1000.0).round() as u32)
+                ^ (((scene_threshold * 1000.0).round() as u32).wrapping_shl(16)),
+        };
+        if let Some(hit) = self.vision_cache_get(key) {
+            let total_toks: usize = hit.iter().map(|c| c.n_tokens).sum();
+            eprintln!(
+                "[glimmer-vision] Cache HIT video ({} chunks, {} tokens, 0.0 ms encode)",
+                hit.len(),
+                total_toks
+            );
+            return Ok(hit);
+        }
+        let vis = self.vision.as_ref().unwrap();
+        let chunks = vis.encode_extracted_video_frames(
+            extracted,
+            &self.stream,
+            &self.cublas,
+            &self.ws.ws_wtmp,
+            cancel,
+        )?;
+        self.vision_cache_put(key, chunks.clone());
+        Ok(chunks)
+    }
+
     /// Hybrid Digital + Scanned PDF ingestion (`v2.3.0`, up to 128 pages!):
     /// Pure-text digital pages return exact `PdfPageContent::DigitalText` in ~10 ms (0 OCR typos),
     /// while scanned or image-bearing pages stream through pipelined zero-PNG PPM + 50L ViT (with LRU cache!).
@@ -2581,13 +2720,24 @@ impl GlimmerEngine {
                     let raw_id = u32::from_le_bytes(argmax_bytes[i * 4..(i + 1) * 4].try_into().unwrap());
                     argmax_ids[i] = self.weights.perm_to_vocab(raw_id);
                 }
+                let mut tmp_guard = guards.filter(|g| g.has_any()).cloned();
                 let mut path = Vec::with_capacity(m);
                 let mut emitted = Vec::with_capacity(m);
                 let mut cur = 0usize;
                 loop {
                     path.push(cur);
-                    let tid = argmax_ids[cur];
+                    let tid = if let Some(ref g) = tmp_guard.as_ref().filter(|g| g.is_masking_active()) {
+                        // Rare mid-step transition into tool/JSON channel: lazily fetch ONLY this 1 row (808 KB pinned)!
+                        self.fetch_logits_m16_rows(cur, 1)?;
+                        let row = &self.host_logits_m16_slice()[cur * vocab..(cur + 1) * vocab];
+                        pick_best_guarded_token(row, g, &self.tokenizer)
+                    } else {
+                        argmax_ids[cur]
+                    };
                     emitted.push(tid);
+                    if let Some(ref mut g) = tmp_guard {
+                        g.commit_token(tid, &self.tokenizer);
+                    }
                     if let Some(&child) = tree.nodes[cur].children.iter().find(|&&c| tree.nodes[c].token == tid) {
                         cur = child;
                     } else {
@@ -2610,9 +2760,7 @@ impl GlimmerEngine {
                     self.stream.sync()?;
                     self.unpermute_top64_ids(m);
                 } else {
-                    self.ws.logits_m16.copy_to_f32(&mut self.host_logits_m16[..m * vocab], &self.stream)?;
-                    self.stream.sync()?;
-                    self.unpermute_host_logits_m16(m);
+                    self.fetch_logits_m16_rows(0, m)?;
                 }
                 self.verify_tree_rows(
                     0, &tree, params, rng_state, token_counts, guards, logit_bias, use_gpu_top64,
@@ -2674,7 +2822,7 @@ impl GlimmerEngine {
             for (step, &tok) in emitted_tokens.iter().enumerate() {
                 if params.want_logprobs {
                     let row_idx = path[step];
-                    let row = &self.host_logits_m16[row_idx * vocab..(row_idx + 1) * vocab];
+                    let row = &self.host_logits_m16_slice()[row_idx * vocab..(row_idx + 1) * vocab];
                     emitted_logprobs.push(Some(compute_token_logprob(
                         row, tok, params.top_logprobs, &self.tokenizer,
                     )));
@@ -2765,11 +2913,21 @@ impl GlimmerEngine {
             let mut argmax_bytes = [0u8; 64];
             self.ws.d_argmax_m16.copy_to_host(&mut argmax_bytes[..m * 4], &self.stream)?;
             self.stream.sync()?;
+            let mut tmp_guard = guards.filter(|g| g.has_any()).cloned();
             let mut chosen = 0u32;
             for i in 0..m {
-                let raw_id = u32::from_le_bytes(argmax_bytes[i * 4..(i + 1) * 4].try_into().unwrap());
-                let tid = self.weights.perm_to_vocab(raw_id);
+                let tid = if let Some(ref g) = tmp_guard.as_ref().filter(|g| g.is_masking_active()) {
+                    self.fetch_logits_m16_rows(i, 1)?;
+                    let row = &self.host_logits_m16_slice()[i * vocab..(i + 1) * vocab];
+                    pick_best_guarded_token(row, g, &self.tokenizer)
+                } else {
+                    let raw_id = u32::from_le_bytes(argmax_bytes[i * 4..(i + 1) * 4].try_into().unwrap());
+                    self.weights.perm_to_vocab(raw_id)
+                };
                 chosen = tid;
+                if let Some(ref mut g) = tmp_guard {
+                    g.commit_token(tid, &self.tokenizer);
+                }
                 if i < proposals.len() && tid == proposals[i].token {
                     accept += 1;
                 } else {
@@ -2792,9 +2950,7 @@ impl GlimmerEngine {
                 self.stream.sync()?;
                 self.unpermute_top64_ids(m);
             } else {
-                self.ws.logits_m16.copy_to_f32(&mut self.host_logits_m16[..m * vocab], &self.stream)?;
-                self.stream.sync()?;
-                self.unpermute_host_logits_m16(m);
+                self.fetch_logits_m16_rows(0, m)?;
             }
 
             let (acc, bon) = self.verify_sequence_rows(
@@ -2824,7 +2980,7 @@ impl GlimmerEngine {
         for (i, p) in proposals[..accept].iter().enumerate() {
             emitted_tokens.push(p.token);
             if params.want_logprobs {
-                let row = &self.host_logits_m16[i * vocab..(i + 1) * vocab];
+                let row = &self.host_logits_m16_slice()[i * vocab..(i + 1) * vocab];
                 emitted_logprobs.push(Some(compute_token_logprob(
                     row, p.token, params.top_logprobs, &self.tokenizer,
                 )));
@@ -2834,7 +2990,7 @@ impl GlimmerEngine {
         }
         emitted_tokens.push(bonus);
         if params.want_logprobs {
-            let row = &self.host_logits_m16[accept * vocab..(accept + 1) * vocab];
+            let row = &self.host_logits_m16_slice()[accept * vocab..(accept + 1) * vocab];
             emitted_logprobs.push(Some(compute_token_logprob(
                 row, bonus, params.top_logprobs, &self.tokenizer,
             )));
@@ -2997,11 +3153,11 @@ impl GlimmerEngine {
                         cached.extend_from_slice(bt);
                     }
                 }
-                let key = (16, abl_on, false, true, true);
+                let key = (16, abl_on, false, true, true, true);
                 if !self.batched_graphs.contains_key(&key) {
                     self.stream.sync()?;
                     let exec = CudaGraphExec::capture(&self.stream, || {
-                        self.record_batched_decode_forward(16, BATCH_GRAPH_BT_STRIDE, abl_on, false, true, true)
+                        self.record_batched_decode_forward(16, BATCH_GRAPH_BT_STRIDE, abl_on, false, true, true, true)
                     })?;
                     self.batched_graphs.insert(key, exec);
                 }
@@ -3014,17 +3170,16 @@ impl GlimmerEngine {
                 }
                 let bt_bytes = unsafe { std::slice::from_raw_parts(flat_bt.as_ptr() as *const u8, flat_bt.len() * 4) };
                 self.ws.d_batch_bt.copy_from_host(bt_bytes, &self.stream)?;
-                self.record_batched_decode_forward(total_rows, max_bt_len, abl_on, false, true, true)?;
+                self.record_batched_decode_forward(total_rows, max_bt_len, abl_on, false, true, true, true)?;
             }
 
-            let any_full_logits = (0..b).any(|s| {
-                needs_full_host_logits_multi(&params_list[s], guards_list[s], logit_biases[s])
-            });
-            if any_full_logits {
-                self.ws.logits_m16.copy_to_f32(&mut self.host_logits_m16[..total_rows * vocab], &self.stream)?;
-                self.stream.sync()?;
-                self.unpermute_host_logits_m16(total_rows);
-            } else {
+            // Copy lightweight GPU Top-64 (<= 8 KiB) for all rows, and ONLY copy full pinned logits for
+            // individual sequences that actually need them (so 1 logprobs/masked seq NEVER slows its neighbors!).
+            let need_full_seq: Vec<bool> = (0..b)
+                .map(|s| needs_full_host_logits_multi(&params_list[s], guards_list[s], logit_biases[s]))
+                .collect();
+            let any_top64 = need_full_seq.iter().any(|&f| !f);
+            if any_top64 {
                 let id_bytes = unsafe {
                     std::slice::from_raw_parts_mut(self.host_top64_ids.as_mut_ptr() as *mut u8, total_rows * 64 * 4)
                 };
@@ -3033,6 +3188,11 @@ impl GlimmerEngine {
                 self.stream.sync()?;
                 self.unpermute_top64_ids(total_rows);
             }
+            for s in 0..b {
+                if need_full_seq[s] {
+                    self.fetch_logits_m16_rows(row_offsets[s], trees[s].nodes.len())?;
+                }
+            }
 
             let mut outcomes = Vec::with_capacity(b);
             let mut inj_df_slots = [-1i32; 16];
@@ -3040,7 +3200,7 @@ impl GlimmerEngine {
             for s in 0..b {
                 let r0 = row_offsets[s];
                 let len_s = trees[s].nodes.len();
-                let use_top64_s = !any_full_logits;
+                let use_top64_s = !need_full_seq[s];
                 let (path, emitted_tokens) = self.verify_tree_rows(
                     r0,
                     &trees[s],
@@ -3065,7 +3225,7 @@ impl GlimmerEngine {
                 let top_lp = params_list[s].top_logprobs;
                 for (step, &tok) in emitted_tokens.iter().enumerate() {
                     if want_lp {
-                        let row = &self.host_logits_m16[(r0 + path[step]) * vocab..(r0 + path[step] + 1) * vocab];
+                        let row = &self.host_logits_m16_slice()[(r0 + path[step]) * vocab..(r0 + path[step] + 1) * vocab];
                         emitted_logprobs.push(Some(compute_token_logprob(row, tok, top_lp, &self.tokenizer)));
                     } else {
                         emitted_logprobs.push(None);
@@ -3190,11 +3350,11 @@ impl GlimmerEngine {
                     cached.extend_from_slice(bt);
                 }
             }
-            let key = (16, abl_on, false, true, false);
+            let key = (16, abl_on, false, true, true, false);
             if !self.batched_graphs.contains_key(&key) {
                 self.stream.sync()?;
                 let exec = CudaGraphExec::capture(&self.stream, || {
-                    self.record_batched_decode_forward(16, BATCH_GRAPH_BT_STRIDE, abl_on, false, true, false)
+                    self.record_batched_decode_forward(16, BATCH_GRAPH_BT_STRIDE, abl_on, false, true, true, false)
                 })?;
                 self.batched_graphs.insert(key, exec);
             }
@@ -3207,18 +3367,15 @@ impl GlimmerEngine {
             }
             let bt_bytes = unsafe { std::slice::from_raw_parts(flat_bt.as_ptr() as *const u8, flat_bt.len() * 4) };
             self.ws.d_batch_bt.copy_from_host(bt_bytes, &self.stream)?;
-            self.record_batched_decode_forward(total_rows, max_bt_len, abl_on, false, true, false)?;
+            self.record_batched_decode_forward(total_rows, max_bt_len, abl_on, false, true, true, false)?;
         }
 
-        // 3. Read back Top-64 for all `total_rows` ONLY when no sequence needs full host logits
-        let any_full_logits = (0..b).any(|s| {
-            needs_full_host_logits_multi(&params_list[s], guards_list[s], logit_biases[s])
-        });
-        if any_full_logits {
-            self.ws.logits_m16.copy_to_f32(&mut self.host_logits_m16[..total_rows * vocab], &self.stream)?;
-            self.stream.sync()?;
-            self.unpermute_host_logits_m16(total_rows);
-        } else {
+        // 3. Read back lightweight Top-64 for fast sequences, and full pinned logits ONLY for sequences needing them!
+        let need_full_seq: Vec<bool> = (0..b)
+            .map(|s| needs_full_host_logits_multi(&params_list[s], guards_list[s], logit_biases[s]))
+            .collect();
+        let any_top64 = need_full_seq.iter().any(|&f| !f);
+        if any_top64 {
             let id_bytes = unsafe {
                 std::slice::from_raw_parts_mut(self.host_top64_ids.as_mut_ptr() as *mut u8, total_rows * 64 * 4)
             };
@@ -3226,6 +3383,11 @@ impl GlimmerEngine {
             self.ws.d_top64_vals.copy_to_f32(&mut self.host_top64_vals[..total_rows * 64], &self.stream)?;
             self.stream.sync()?;
             self.unpermute_top64_ids(total_rows);
+        }
+        for s in 0..b {
+            if need_full_seq[s] {
+                self.fetch_logits_m16_rows(row_offsets[s], row_lens[s])?;
+            }
         }
 
         // 4. Verify each sequence losslessly, then run ONE Single-Pass Batched Tap Injection (`M=16` CUDA Graph)!
@@ -3235,7 +3397,7 @@ impl GlimmerEngine {
         for s in 0..b {
             let r0 = row_offsets[s];
             let m_s = row_lens[s];
-            let use_top64_s = !any_full_logits;
+            let use_top64_s = !need_full_seq[s];
             let (accept, bonus) = self.verify_sequence_rows(
                 r0,
                 m_s,
@@ -3261,7 +3423,7 @@ impl GlimmerEngine {
             for (j, p) in all_proposals[s][..accept].iter().enumerate() {
                 emitted_tokens.push(p.token);
                 if want_lp {
-                    let row = &self.host_logits_m16[(r0 + j) * vocab..(r0 + j + 1) * vocab];
+                    let row = &self.host_logits_m16_slice()[(r0 + j) * vocab..(r0 + j + 1) * vocab];
                     emitted_logprobs.push(Some(compute_token_logprob(row, p.token, top_lp, &self.tokenizer)));
                 } else {
                     emitted_logprobs.push(None);
@@ -3269,7 +3431,7 @@ impl GlimmerEngine {
             }
             emitted_tokens.push(bonus);
             if want_lp {
-                let row = &self.host_logits_m16[(r0 + accept) * vocab..(r0 + accept + 1) * vocab];
+                let row = &self.host_logits_m16_slice()[(r0 + accept) * vocab..(r0 + accept + 1) * vocab];
                 emitted_logprobs.push(Some(compute_token_logprob(row, bonus, top_lp, &self.tokenizer)));
             } else {
                 emitted_logprobs.push(None);
@@ -3320,8 +3482,10 @@ impl GlimmerEngine {
     ) -> Result<(Vec<usize>, Vec<u32>)> {
         let vocab = self.weights.hparams.vocab_size;
         if !use_gpu_top64 {
+            let tok_arc = Arc::clone(&self.tokenizer);
+            let slice = &mut self.host_logits_m16_mut()[row_off * vocab..(row_off + tree.nodes.len()) * vocab];
             return Ok(verify_tree_logits_exact(
-                &mut self.host_logits_m16[row_off * vocab..(row_off + tree.nodes.len()) * vocab],
+                slice,
                 vocab,
                 tree,
                 params,
@@ -3329,20 +3493,62 @@ impl GlimmerEngine {
                 token_counts,
                 guards,
                 logit_bias,
-                &self.tokenizer,
+                &tok_arc,
             ));
         }
 
-        // Fast GPU top-64 path: guaranteed no penalties, no guards, no logit_bias, and 1 <= top_k <= 64!
+        // Fast GPU top-64 path: guaranteed no penalties, no logit_bias, 1 <= top_k <= 64, and no active guard at row 0.
+        // If an inactive guard (e.g. declared tools / JSON channel) activates mid-step, lazily fetch ONLY that 1 row!
+        let mut tmp_guard = guards.filter(|g| g.has_any()).cloned();
         let mut path = Vec::with_capacity(tree.nodes.len());
         let mut emitted = Vec::with_capacity(tree.nodes.len());
         let mut cur = 0usize;
         loop {
             path.push(cur);
             let r = row_off + cur;
-            if params.temperature <= 0.0 {
+            let masking_now = tmp_guard.as_ref().is_some_and(|g| g.is_masking_active());
+            if masking_now {
+                self.fetch_logits_m16_rows(r, 1)?;
+                let g = tmp_guard.as_ref().unwrap();
+                let row = &self.host_logits_m16_slice()[r * vocab..(r + 1) * vocab];
+                if params.temperature <= 0.0 {
+                    let tid = pick_best_guarded_token(row, g, &self.tokenizer);
+                    emitted.push(tid);
+                    if let Some(ref mut gm) = tmp_guard {
+                        gm.commit_token(tid, &self.tokenizer);
+                    }
+                    if let Some(&child) = tree.nodes[cur].children.iter().find(|&&c| tree.nodes[c].token == tid) {
+                        cur = child;
+                    } else {
+                        break;
+                    }
+                } else {
+                    let p_dist = build_target_dist_guarded(
+                        row,
+                        params.temperature,
+                        params.top_k,
+                        params.min_p,
+                        params.top_p,
+                        g,
+                        &self.tokenizer,
+                    );
+                    let (tok, next_child) = verify_tree_step_stochastic(&p_dist, tree, cur, rng_state);
+                    emitted.push(tok);
+                    if let Some(ref mut gm) = tmp_guard {
+                        gm.commit_token(tok, &self.tokenizer);
+                    }
+                    if let Some(child) = next_child {
+                        cur = child;
+                    } else {
+                        break;
+                    }
+                }
+            } else if params.temperature <= 0.0 {
                 let tid = self.host_top64_ids[r * 64];
                 emitted.push(tid);
+                if let Some(ref mut gm) = tmp_guard {
+                    gm.commit_token(tid, &self.tokenizer);
+                }
                 if let Some(&child) = tree.nodes[cur].children.iter().find(|&&c| tree.nodes[c].token == tid) {
                     cur = child;
                 } else {
@@ -3359,6 +3565,9 @@ impl GlimmerEngine {
                 );
                 let (tok, next_child) = verify_tree_step_stochastic(&p_dist, tree, cur, rng_state);
                 emitted.push(tok);
+                if let Some(ref mut gm) = tmp_guard {
+                    gm.commit_token(tok, &self.tokenizer);
+                }
                 if let Some(child) = next_child {
                     cur = child;
                 } else {
@@ -3386,8 +3595,10 @@ impl GlimmerEngine {
     ) -> Result<(usize, u32)> {
         let vocab = self.weights.hparams.vocab_size;
         if !use_gpu_top64 {
+            let tok_arc = Arc::clone(&self.tokenizer);
+            let slice = &mut self.host_logits_m16_mut()[row_off * vocab..(row_off + m) * vocab];
             return Ok(verify_sequence_logits_exact(
-                &mut self.host_logits_m16[row_off * vocab..(row_off + m) * vocab],
+                slice,
                 vocab,
                 m,
                 proposals,
@@ -3396,18 +3607,67 @@ impl GlimmerEngine {
                 token_counts,
                 guards,
                 logit_bias,
-                &self.tokenizer,
+                &tok_arc,
             ));
         }
 
-        // Fast GPU top-64 path: guaranteed no penalties, no guards, no logit_bias, and 1 <= top_k <= 64!
+        // Fast GPU top-64 path with lazy 1-row pinned fallback if an inactive guard activates mid-step!
+        let mut tmp_guard = guards.filter(|g| g.has_any()).cloned();
         let mut accept = 0usize;
         let mut chosen = 0u32;
         for i in 0..m {
             let r = row_off + i;
-            if params.temperature <= 0.0 {
+            let masking_now = tmp_guard.as_ref().is_some_and(|g| g.is_masking_active());
+            if masking_now {
+                self.fetch_logits_m16_rows(r, 1)?;
+                let g = tmp_guard.as_ref().unwrap();
+                let row = &self.host_logits_m16_slice()[r * vocab..(r + 1) * vocab];
+                if params.temperature <= 0.0 {
+                    let tid = pick_best_guarded_token(row, g, &self.tokenizer);
+                    chosen = tid;
+                    if let Some(ref mut gm) = tmp_guard {
+                        gm.commit_token(tid, &self.tokenizer);
+                    }
+                    if i < proposals.len() && tid == proposals[i].token {
+                        accept += 1;
+                    } else {
+                        break;
+                    }
+                } else {
+                    let p_dist = build_target_dist_guarded(
+                        row,
+                        params.temperature,
+                        params.top_k,
+                        params.min_p,
+                        params.top_p,
+                        g,
+                        &self.tokenizer,
+                    );
+                    if i < proposals.len() {
+                        let prop = &proposals[i];
+                        let d_tok = prop.token;
+                        let p_d = p_dist.iter().find(|(id, _)| *id == d_tok).map(|(_, p)| *p).unwrap_or(0.0);
+                        let q_d = prop.q_prob(d_tok);
+                        let accept_prob = if q_d > 0.0 { (p_d / q_d).min(1.0) } else { 0.0 };
+                        if (xorshift64(rng_state) as f32) < accept_prob {
+                            accept += 1;
+                            if let Some(ref mut gm) = tmp_guard {
+                                gm.commit_token(d_tok, &self.tokenizer);
+                            }
+                            continue;
+                        }
+                        chosen = sample_residual_dist(&p_dist, prop, rng_state);
+                        break;
+                    } else {
+                        chosen = sample_from_dist(&p_dist, rng_state);
+                    }
+                }
+            } else if params.temperature <= 0.0 {
                 let tid = self.host_top64_ids[r * 64];
                 chosen = tid;
+                if let Some(ref mut gm) = tmp_guard {
+                    gm.commit_token(tid, &self.tokenizer);
+                }
                 if i < proposals.len() && tid == proposals[i].token {
                     accept += 1;
                 } else {
@@ -3430,6 +3690,9 @@ impl GlimmerEngine {
                     let accept_prob = if q_d > 0.0 { (p_d / q_d).min(1.0) } else { 0.0 };
                     if (xorshift64(rng_state) as f32) < accept_prob {
                         accept += 1;
+                        if let Some(ref mut gm) = tmp_guard {
+                            gm.commit_token(d_tok, &self.tokenizer);
+                        }
                         continue;
                     }
                     chosen = sample_residual_dist(&p_dist, prop, rng_state);
@@ -3472,7 +3735,9 @@ impl GlimmerEngine {
     }
 
     /// Record full 52-layer Batched Decode + lm_head + softcap + Top-64 (CUDA Graph capturable!).
-    /// When `record_taps = true`, also records all 5 DFlash 2 residual stream taps for Batched DFlash 2!
+    /// When `record_taps = true`, also records all 5 DFlash 2 residual stream taps (both for Batched DFlash 2
+    /// AND for keeping owned DFlash 2 drafter slots synchronized across normal decode steps!).
+    #[allow(clippy::too_many_arguments)]
     fn record_batched_decode_forward(
         &self,
         b: usize,
@@ -3480,6 +3745,7 @@ impl GlimmerEngine {
         abl_on: bool,
         use_tc_v2: bool,
         record_taps: bool,
+        use_qtiled_global: bool,
         use_tree: bool,
     ) -> Result<()> {
         let hp = &self.weights.hparams;
@@ -3507,7 +3773,7 @@ impl GlimmerEngine {
                 match &self.kv.layers[il] {
                     LayerKv::Swa(s) => self.dispatch_swa_batched_tree(s, b_i32, use_tree),
                     LayerKv::Global(g) => {
-                        if record_taps {
+                        if use_qtiled_global {
                             rt_global_decode_q4_paged_batched_qtiled(
                                 &self.stream, &self.ws.q, &self.ws.k, &self.ws.v,
                                 &g.k_qs, &g.k_sc, &g.v_qs, &g.v_sc,
@@ -3585,8 +3851,10 @@ impl GlimmerEngine {
     }
 
     /// Run ONE continuous-batched decode step across `B` independent active sequences (`1 <= B <= 16`)!
-    /// - #1: Uses Bucketed Batched Decode CUDA Graphs (`B ∈ {2, 4, 8, 12, 16}` with padded dummy slots) -> ~480-540 tok/s!
+    /// - #1: Uses Bucketed Batched Decode CUDA Graphs (`B ∈ {2, 4, 8, 12, 16}` with padded dummy slots) -> ~480-600+ tok/s!
     /// - #6: Auto-dispatches Paged v2 GQA-16 Tensor Core Global Decode when `max_pos > 32,768`!
+    /// - v2.14.0 (Bug 3): When `dflash_tap_slots` has any slot `>= 0`, records residual taps during this normal decode step
+    ///   and injects them via `df.inject_taps_batched` so DFlash 2 NEVER loses its 2,048-token context on normal steps!
     #[allow(clippy::too_many_arguments)]
     pub fn decode_batched_paged(
         &mut self,
@@ -3600,6 +3868,7 @@ impl GlimmerEngine {
         guards_list: &[Option<&SamplingGuards>],
         logit_biases: &[Option<&HashMap<u32, f32>>],
         abl_on: bool,
+        dflash_tap_slots: Option<&[i32]>,
     ) -> Result<Vec<(u32, Option<TokenLogprob>)>> {
         let b = tokens.len();
         ensure!(b >= 1 && b <= self.kv.max_batch && b <= 16, "invalid batch size {b}");
@@ -3608,6 +3877,9 @@ impl GlimmerEngine {
 
         let max_pos = positions.iter().copied().max().unwrap_or(0);
         let use_tc_v2 = max_pos > 32_768;
+        let record_taps = self.dflash.is_some()
+            && self.opts.use_dflash
+            && dflash_tap_slots.is_some_and(|s| s.iter().any(|&id| id >= 0));
         let max_bt_len = block_tables.iter().map(|t| t.len()).max().unwrap_or(1).max(1);
         let graph_bucket = if self.opts.use_cuda_graphs && max_bt_len <= BATCH_GRAPH_BT_STRIDE {
             batch_graph_bucket(b)
@@ -3668,17 +3940,44 @@ impl GlimmerEngine {
 
         // 2. Launch captured Bucketed Batched Decode CUDA Graph OR eager fallback!
         if let Some(bucket) = graph_bucket {
-            let key = (bucket, abl_on, use_tc_v2, false, false);
+            let key = (bucket, abl_on, use_tc_v2, record_taps, false, false);
             if !self.batched_graphs.contains_key(&key) {
                 self.stream.sync()?;
                 let exec = CudaGraphExec::capture(&self.stream, || {
-                    self.record_batched_decode_forward(bucket, BATCH_GRAPH_BT_STRIDE, abl_on, use_tc_v2, false, false)
+                    self.record_batched_decode_forward(
+                        bucket, BATCH_GRAPH_BT_STRIDE, abl_on, use_tc_v2, record_taps, false, false,
+                    )
                 })?;
                 self.batched_graphs.insert(key, exec);
             }
             self.batched_graphs.get(&key).unwrap().launch(&self.stream)?;
         } else {
-            self.record_batched_decode_forward(b, bt_stride, abl_on, use_tc_v2, false, false)?;
+            self.record_batched_decode_forward(b, bt_stride, abl_on, use_tc_v2, record_taps, false, false)?;
+        }
+
+        // Feed recorded residual taps into owned DFlash 2 slots BEFORE sync so drafter context stays 100% live!
+        if record_taps {
+            if let Some(df_slots) = dflash_tap_slots {
+                let mut inj_df_slots = [-1i32; 16];
+                let mut inj_positions = [-1i32; 16];
+                for i in 0..b {
+                    if df_slots[i] >= 0 {
+                        inj_df_slots[i] = df_slots[i];
+                        inj_positions[i] = positions[i];
+                    }
+                }
+                let use_cg = self.opts.use_cuda_graphs;
+                if let Some(ref mut df) = self.dflash {
+                    df.inject_taps_batched(
+                        &inj_df_slots,
+                        &inj_positions,
+                        &self.stream,
+                        &self.cublas,
+                        &self.ws.ws_wtmp,
+                        use_cg,
+                    )?;
+                }
+            }
         }
 
         // 3. Copy ONLY real rows `0..b` Top-64 IDs & values back to host (b * 512 B)!
@@ -3689,8 +3988,6 @@ impl GlimmerEngine {
         self.ws.d_top64_vals.copy_to_f32(&mut self.host_top64_vals[..b * 64], &self.stream)?;
         self.stream.sync()?;
         self.unpermute_top64_ids(b);
-
-        let mut full_logits_copied = false;
 
         // 4. Sample each sequence row independently using unified exact semantics!
         let mut out = Vec::with_capacity(b);
@@ -3709,16 +4006,12 @@ impl GlimmerEngine {
                 || (p.temperature > 0.0 && (p.top_k == 0 || p.top_k > 64));
 
             if need_full {
-                if !full_logits_copied {
-                    self.ws.logits_m16.copy_to_f32(&mut self.host_logits_m16[..b * vocab], &self.stream)?;
-                    self.stream.sync()?;
-                    self.unpermute_host_logits_m16(b);
-                    full_logits_copied = true;
-                }
-                let row = &mut self.host_logits_m16[i * vocab..(i + 1) * vocab];
-                let tok = sample_host_logits_row(row, p, &mut rng_states[i], counts, gd, lb, &self.tokenizer);
+                self.fetch_logits_m16_rows(i, 1)?;
+                let tok_arc = Arc::clone(&self.tokenizer);
+                let row = &mut self.host_logits_m16_mut()[i * vocab..(i + 1) * vocab];
+                let tok = sample_host_logits_row(row, p, &mut rng_states[i], counts, gd, lb, &tok_arc);
                 let lp = if p.want_logprobs {
-                    Some(compute_token_logprob(row, tok, p.top_logprobs, &self.tokenizer))
+                    Some(compute_token_logprob(row, tok, p.top_logprobs, &tok_arc))
                 } else {
                     None
                 };
@@ -3832,7 +4125,7 @@ impl GlimmerEngine {
             stats.abl_triggered = true;
         }
 
-        let mut rng_state = params.seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut rng_state = init_rng_state(params.seed);
         let mut generated = Vec::with_capacity(params.max_tokens);
         let mut token_counts: HashMap<u32, u32> = HashMap::new();
         let mut json_guard = if params.json_constrained {
@@ -3963,9 +4256,7 @@ impl GlimmerEngine {
                         self.stream.sync()?;
                         self.unpermute_top64_ids(m);
                     } else {
-                        self.ws.logits_m16.copy_to_f32(&mut self.host_logits_m16[..m * vocab], &self.stream)?;
-                        self.stream.sync()?;
-                        self.unpermute_host_logits_m16(m);
+                        self.fetch_logits_m16_rows(0, m)?;
                     }
                     let (acc, bon) = self.verify_sequence_rows(
                         0,
@@ -4406,8 +4697,10 @@ fn argmax_smallest_idx(logits: &[f32]) -> u32 {
     best_id
 }
 
-/// True when multi-token verification MUST copy full unpermuted host logits (so guards, penalties,
-/// intra-step branch-local penalty updates, bias, `top_k == 0 / > 64`, or logprobs are 100% exact).
+/// True when multi-token verification MUST eagerly copy full unpermuted host logits upfront.
+/// Note (v2.14.0 Opt 5.2): Checks `is_masking_active()` instead of `has_any()`, so requests with
+/// declared tools/schemas stay on the zero-copy GPU argmax / Top-64 fast path while reasoning or
+/// replying normally, and lazily fetch ONLY the single row (808 KB pinned) if a guard activates mid-step!
 #[inline]
 fn needs_full_host_logits_multi(
     params: &SampleParams,
@@ -4416,7 +4709,7 @@ fn needs_full_host_logits_multi(
 ) -> bool {
     params.want_logprobs
         || params.has_penalties()
-        || guards.is_some_and(|g| g.has_any())
+        || guards.is_some_and(|g| g.is_masking_active())
         || logit_bias.is_some_and(|b| !b.is_empty())
         || (params.temperature > 0.0 && (params.top_k == 0 || params.top_k > 64))
 }
@@ -4805,6 +5098,16 @@ fn build_target_dist_guarded(
     build_target_dist_from_topk(&ids, &vals, temperature, ids.len(), min_p, top_p)
 }
 
+/// Mix a 64-bit seed via SplitMix64 finalizer so consecutive timestamps or small integer seeds
+/// produce uniform, well-distributed first draws from `xorshift64` (never zero!).
+#[inline]
+pub fn init_rng_state(seed: u64) -> u64 {
+    let mut z = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    (z ^ (z >> 31)).max(1)
+}
+
 fn xorshift64(state: &mut u64) -> f64 {
     let mut x = *state;
     x ^= x << 13;
@@ -5174,5 +5477,34 @@ mod tests {
             }
             assert_eq!(covered, total);
         }
+    }
+
+    #[test]
+    fn init_rng_state_produces_uniform_first_draws_across_consecutive_seeds() {
+        let mut sum = 0.0f64;
+        let mut min_u = 1.0f64;
+        let mut max_u = 0.0f64;
+        let mut seen = std::collections::HashSet::new();
+        let base = 1_766_800_000u64;
+        let n = 20_000usize;
+        for i in 0..n {
+            let mut st = init_rng_state(base + i as u64);
+            let u = xorshift64(&mut st);
+            assert!((0.0..1.0).contains(&u));
+            sum += u;
+            min_u = min_u.min(u);
+            max_u = max_u.max(u);
+            seen.insert(u.to_bits());
+        }
+        let mean = sum / n as f64;
+        assert!((mean - 0.5).abs() < 0.02, "first-draw mean={mean} far from 0.5");
+        assert!(min_u < 0.01 && max_u > 0.99, "first-draw range [{min_u}, {max_u}] collapsed");
+        assert_eq!(seen.len(), n, "consecutive seeds collided on first draw");
+
+        // Small integer seeds 0..5 must also produce distinct well-spread first draws
+        let small: Vec<f64> = (0u64..5).map(|s| xorshift64(&mut init_rng_state(s))).collect();
+        let spread = small.iter().copied().fold(f64::NEG_INFINITY, f64::max)
+            - small.iter().copied().fold(f64::INFINITY, f64::min);
+        assert!(spread > 0.3, "small seeds 0..5 had narrow spread: {small:?}");
     }
 }

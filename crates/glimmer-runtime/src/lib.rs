@@ -9,8 +9,9 @@ pub mod weights;
 pub use abl::AblSwitch;
 pub use dflash::{DFlash2Drafter, DraftTree, DraftTreeNode, MAX_DFLASH_SLOTS};
 pub use engine::{
-    DFlashStepOutcome, EngineOptions, GenerationStats, GlimmerEngine, JsonChannelGuard,
-    SampleParams, SamplingGuards, TokenLogprob, ToolCallChannelGuard, TopLogprobItem,
+    init_rng_state, DFlashStepOutcome, EngineOptions, GenerationStats, GlimmerEngine,
+    JsonChannelGuard, SampleParams, SamplingGuards, TokenLogprob, ToolCallChannelGuard,
+    TopLogprobItem,
 };
 pub use kv_cache::{HybridKvCache, SwaStorage};
 pub use paged_kv::{
@@ -19,7 +20,7 @@ pub use paged_kv::{
 };
 pub use vision::{
     compute_media_identity, extract_and_transcribe_video_audio, extract_office_document_text,
-    hash_bytes_128, transcribe_audio_bytes, EncodedMediaChunk, GlimmerVisionEncoder,
-    PdfPageContent, PdfPageRaw, VISION_ENCODER_REV,
+    extract_video_frames_cpu, hash_bytes_128, transcribe_audio_bytes, EncodedMediaChunk,
+    ExtractedVideoFrames, GlimmerVisionEncoder, PdfPageContent, PdfPageRaw, VISION_ENCODER_REV,
 };
 pub use weights::{ModelWeights, VisionEmbeddingMap};

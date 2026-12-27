@@ -10,8 +10,25 @@ use glimmer_cuda::runtime::{
 };
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
+
+static TMP_PATH_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Generate a collision-free temporary directory path unique across concurrent ingest workers.
+fn unique_temp_dir(prefix: &str, hash: u64) -> PathBuf {
+    let pid = std::process::id();
+    let seq = TMP_PATH_SEQ.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!("glimmer-{prefix}-{hash:016x}-{pid}-{seq}"))
+}
+
+/// Generate a collision-free temporary file path unique across concurrent ingest workers.
+fn unique_temp_file(prefix: &str, hash: u64, ext: &str) -> PathBuf {
+    let pid = std::process::id();
+    let seq = TMP_PATH_SEQ.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!("glimmer-{prefix}-{hash:016x}-{pid}-{seq}.{ext}"))
+}
 
 /// Bump whenever vision preprocessing or ViT math changes to invalidate cached embeddings & prefixes.
 pub const VISION_ENCODER_REV: u32 = 2;
@@ -992,8 +1009,7 @@ impl GlimmerVisionEncoder {
         let (tx, rx) = std::sync::mpsc::sync_channel(2);
         std::thread::spawn(move || {
             let hash = fnv1a_64(&bytes);
-            let dir = std::env::temp_dir().join(format!("glimmer-pdf-{hash:016x}"));
-            let _ = std::fs::remove_dir_all(&dir);
+            let dir = unique_temp_dir("pdf-ras", hash);
             if let Err(e) = std::fs::create_dir_all(&dir) {
                 let _ = tx.send(Err(e.into()));
                 return;
@@ -1079,8 +1095,7 @@ impl GlimmerVisionEncoder {
         let (tx, rx) = std::sync::mpsc::sync_channel(2);
         std::thread::spawn(move || {
             let hash = fnv1a_64(&bytes);
-            let dir = std::env::temp_dir().join(format!("glimmer-pdf-{hash:016x}"));
-            let _ = std::fs::remove_dir_all(&dir);
+            let dir = unique_temp_dir("pdf-hyb", hash);
             if let Err(e) = std::fs::create_dir_all(&dir) {
                 let _ = tx.send(Err(e.into()));
                 return;
@@ -1092,14 +1107,17 @@ impl GlimmerVisionEncoder {
                 return;
             }
 
-            // 1. Probe total page count via pdfinfo
+            // 1. Probe total page count via pdfinfo so mid-document raster failures are never silently truncated!
             let mut n_pages = max_pages.max(1);
+            let mut known_pages: Option<usize> = None;
             if let Ok(info) = Command::new("pdfinfo").arg(&pdf_path).output() {
                 if info.status.success() {
                     for line in String::from_utf8_lossy(&info.stdout).lines() {
                         if let Some(rest) = line.strip_prefix("Pages:") {
                             if let Ok(p) = rest.trim().parse::<usize>() {
-                                n_pages = p.min(max_pages.max(1)).max(1);
+                                let clamped = p.min(max_pages.max(1)).max(1);
+                                n_pages = clamped;
+                                known_pages = Some(clamped);
                             }
                         }
                     }
@@ -1208,10 +1226,11 @@ impl GlimmerVisionEncoder {
                             return;
                         }
                     },
-                    Ok(o) if produced > 0 && o.stdout.is_empty() => break,
+                    Ok(o) if known_pages.is_none() && produced > 0 && o.stdout.is_empty() => break,
                     Ok(o) => {
                         let _ = tx.send(Err(anyhow::anyhow!(
-                            "pdftoppm failed on page {page_no}: {}",
+                            "pdftoppm failed on page {page_no} (expected {:?} pages): {}",
+                            known_pages,
                             String::from_utf8_lossy(&o.stderr)
                         )));
                         return;
@@ -1224,6 +1243,12 @@ impl GlimmerVisionEncoder {
             }
             if produced == 0 {
                 let _ = tx.send(Err(anyhow::anyhow!("PDF produced 0 pages")));
+            } else if let Some(expected) = known_pages {
+                if produced != expected {
+                    let _ = tx.send(Err(anyhow::anyhow!(
+                        "PDF page count mismatch: produced {produced} pages, expected {expected}"
+                    )));
+                }
             }
         });
         rx
@@ -1232,8 +1257,7 @@ impl GlimmerVisionEncoder {
     /// Rasterize a PDF document into PNG pages via `pdftoppm` (`poppler-utils`) at `dpi` (up to `max_pages`).
     pub fn rasterize_pdf_pages(bytes: &[u8], max_pages: usize, dpi: u32) -> Result<Vec<Vec<u8>>> {
         let hash = fnv1a_64(bytes);
-        let dir = std::env::temp_dir().join(format!("glimmer-pdf-{hash:016x}"));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = unique_temp_dir("pdf-png", hash);
         std::fs::create_dir_all(&dir).context("failed to create temp PDF dir")?;
         let _guard = TempDirGuard(dir.clone());
 
@@ -1268,158 +1292,73 @@ impl GlimmerVisionEncoder {
         Ok(pages)
     }
 
-    /// Decode a video via `ffmpeg`, sample adaptive FPS OR scene-change + periodic keyframes up to `max_frames`,
-    /// pair into 2-frame temporal chunks, and GPU-encode up to 4 chunks per PCIe weight pass!
+    /// Video frame grid parameters `(patch_hw, video_max_frame_tokens, video_max_frames)` for off-thread CPU extraction.
+    pub fn video_grid_params(&self) -> (usize, usize, usize) {
+        (
+            self.patch_size * self.n_merge * self.video_pool_factor,
+            self.video_max_frame_tokens,
+            self.video_max_frames,
+        )
+    }
+
+    /// Encode pre-extracted CPU video frames (`ExtractedVideoFrames`, produced off the GPU scheduler thread)
+    /// into temporal-pair vision chunks on the 50L ViT, checking `cancel` between batches!
     #[allow(clippy::too_many_arguments)]
-    pub fn encode_video_bytes(
+    pub fn encode_extracted_video_frames(
         &self,
-        bytes: &[u8],
-        max_frames: usize,
-        target_fps: f32,
-        scene_threshold: f32,
+        extracted: &ExtractedVideoFrames,
         stream: &CudaStream,
         cublas: &CublasHandle,
         ws_wtmp: &GpuBuf,
+        cancel: Option<&AtomicBool>,
     ) -> Result<Vec<EncodedMediaChunk>> {
         let t0 = Instant::now();
-        let hash_base = fnv1a_64(bytes);
-        let tmp_path = std::env::temp_dir().join(format!("glimmer-vid-{hash_base:016x}.bin"));
-        std::fs::write(&tmp_path, bytes).context("failed to write temp video file")?;
-        let _guard = TempFileGuard(tmp_path.clone());
-
-        // 1. Probe width, height, duration via ffprobe
-        let probe = Command::new("ffprobe")
-            .args([
-                "-v", "error",
-                "-select_streams", "v:0",
-                "-show_entries", "stream=width,height:format=duration",
-                "-of", "csv=p=0:s=,",
-            ])
-            .arg(&tmp_path)
-            .output()
-            .context("failed to execute ffprobe (is ffmpeg installed?)")?;
-        ensure!(
-            probe.status.success(),
-            "ffprobe failed: {}",
-            String::from_utf8_lossy(&probe.stderr)
-        );
-        let probe_str = String::from_utf8_lossy(&probe.stdout);
-        let mut lines = probe_str.lines().map(str::trim).filter(|l| !l.is_empty());
-        let wh_line = lines.next().context("ffprobe returned no video stream")?;
-        let mut wh = wh_line.split(',');
-        let orig_w: u32 = wh.next().and_then(|s| s.parse().ok()).context("bad video width")?;
-        let orig_h: u32 = wh.next().and_then(|s| s.parse().ok()).context("bad video height")?;
-        let duration_s: f64 = lines
-            .next()
-            .and_then(|s| s.trim_matches(',').parse::<f64>().ok())
-            .unwrap_or(10.0f64)
-            .max(0.1);
-
-        let cap_frames = max_frames.min(self.video_max_frames).max(2);
-        let eff_fps = (target_fps as f64).min(cap_frames as f64 / duration_s).max(0.05);
-
-        let patch_hw = self.patch_size * self.n_merge * self.video_pool_factor; // 56
-        let (tw, th) = muse_glimmer_grid_size(orig_w, orig_h, patch_hw, self.video_max_frame_tokens);
+        let tw = extracted.tw;
+        let th = extracted.th;
+        let orig_w = extracted.orig_w;
+        let orig_h = extracted.orig_h;
         let frame_bytes = tw * th * 3;
-
-        // 2. For long videos (`duration > cap_frames / target_fps`) with `scene_threshold > 0`, use
-        //    scene-change + periodic keyframe hybrid sampling (with automatic uniform-FPS fallback!).
-        let use_scene = scene_threshold > 0.0 && duration_s > (cap_frames as f64 / (target_fps.max(0.1) as f64));
-        let mut raw_frames: Vec<u8> = Vec::new();
-        let mut frame_times: Vec<f64> = Vec::new();
-        let mut used_scene = false;
-
-        if use_scene {
-            let interval = (duration_s / ((cap_frames as f64) * 0.65)).max(1.0 / (target_fps.max(0.1) as f64));
-            let vf = format!(
-                "select='eq(n,0)+gt(scene,{:.3})+isnan(prev_selected_t)+gte(t-prev_selected_t,{:.3})',showinfo,scale={tw}:{th}:flags=lanczos",
-                scene_threshold.clamp(0.05, 0.9),
-                interval
-            );
-            if let Ok(ff_out) = Command::new("ffmpeg")
-                .args(["-v", "info", "-i"])
-                .arg(&tmp_path)
-                .args([
-                    "-vf", &vf,
-                    "-vsync", "vfr",
-                    "-vframes", &cap_frames.to_string(),
-                    "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1",
-                ])
-                .output()
-            {
-                let nf = ff_out.stdout.len() / frame_bytes;
-                if ff_out.status.success() && nf >= 2 {
-                    raw_frames = ff_out.stdout;
-                    for line in String::from_utf8_lossy(&ff_out.stderr).lines() {
-                        if let Some(pos) = line.find("pts_time:") {
-                            let rest = &line[pos + "pts_time:".len()..];
-                            if let Some(tok) = rest.split_whitespace().next() {
-                                if let Ok(ts) = tok.parse::<f64>() {
-                                    frame_times.push(ts);
-                                }
-                            }
-                        }
-                    }
-                    used_scene = true;
-                }
-            }
-        }
-
-        if raw_frames.is_empty() {
-            let vf = format!("fps={eff_fps:.4},scale={tw}:{th}:flags=lanczos");
-            let ff_out = Command::new("ffmpeg")
-                .args(["-v", "error", "-i"])
-                .arg(&tmp_path)
-                .args(["-vf", &vf, "-vframes", &cap_frames.to_string(), "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"])
-                .output()
-                .context("failed to execute ffmpeg")?;
-            ensure!(
-                ff_out.status.success(),
-                "ffmpeg frame extraction failed: {}",
-                String::from_utf8_lossy(&ff_out.stderr)
-            );
-            raw_frames = ff_out.stdout;
-        }
-
-        let n_frames = raw_frames.len() / frame_bytes;
+        let n_frames = extracted.raw_frames.len() / frame_bytes;
         if n_frames == 0 {
-            bail!("ffmpeg extracted 0 frames from video");
+            bail!("extracted video contains 0 frames");
         }
 
-        // 3. Pair into 2-frame temporal chunks (duplicate last frame if odd)
         let n_chunks = (n_frames + 1) / 2;
         let mut frame_pairs: Vec<(usize, usize, f64)> = Vec::with_capacity(n_chunks);
         for c in 0..n_chunks {
             let f0 = c * 2;
             let f1 = (f0 + 1).min(n_frames - 1);
-            let time_s = frame_times
+            let time_s = extracted
+                .frame_times
                 .get(f0)
                 .copied()
-                .unwrap_or_else(|| (f0 as f64) / eff_fps);
+                .unwrap_or_else(|| (f0 as f64) / extracted.eff_fps);
             frame_pairs.push((f0, f1, time_s));
         }
 
-        // 4. Batch up to `max_batch` chunks per 50-layer PCIe weight pass (up to 8 chunks/pass = 2x faster long video!)
         let n_tok_one = (tw / self.patch_size) * (th / self.patch_size);
         let max_batch = (8192 / n_tok_one).clamp(1, 8);
         let mut chunks = Vec::with_capacity(n_chunks);
 
         let mut idx = 0usize;
         while idx < n_chunks {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                bail!("request cancelled during video vision encoding");
+            }
             let cur_b = (n_chunks - idx).min(max_batch);
             let mut slice_pairs = Vec::with_capacity(cur_b);
             for k in 0..cur_b {
                 let (f0, f1, _) = frame_pairs[idx + k];
-                let r0 = &raw_frames[f0 * frame_bytes..(f0 + 1) * frame_bytes];
-                let r1 = &raw_frames[f1 * frame_bytes..(f1 + 1) * frame_bytes];
+                let r0 = &extracted.raw_frames[f0 * frame_bytes..(f0 + 1) * frame_bytes];
+                let r1 = &extracted.raw_frames[f1 * frame_bytes..(f1 + 1) * frame_bytes];
                 slice_pairs.push((r0, r1));
             }
             let embs = self.encode_frame_pairs_gpu(&slice_pairs, None, tw, th, true, stream, cublas, ws_wtmp)?;
             for (k, emb) in embs.into_iter().enumerate() {
                 let n_tokens = emb.len() / self.proj_dim;
                 let (f0, f1, time_s) = frame_pairs[idx + k];
-                let r0 = &raw_frames[f0 * frame_bytes..(f0 + 1) * frame_bytes];
-                let r1 = &raw_frames[f1 * frame_bytes..(f1 + 1) * frame_bytes];
+                let r0 = &extracted.raw_frames[f0 * frame_bytes..(f0 + 1) * frame_bytes];
+                let r1 = &extracted.raw_frames[f1 * frame_bytes..(f1 + 1) * frame_bytes];
                 let identity = compute_media_identity(
                     true,
                     hash_bytes_128(r0),
@@ -1431,7 +1370,9 @@ impl GlimmerVisionEncoder {
                     self.image_max_tokens,
                     n_tokens,
                 );
-                let c_hash = hash_base.wrapping_add(((idx + k) as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+                let c_hash = extracted
+                    .hash_base
+                    .wrapping_add(((idx + k) as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
                 chunks.push(EncodedMediaChunk {
                     time_s,
                     n_tokens,
@@ -1446,10 +1387,174 @@ impl GlimmerVisionEncoder {
         let total_toks: usize = chunks.iter().map(|c| c.n_tokens).sum();
         let ms = t0.elapsed().as_secs_f64() * 1000.0;
         eprintln!(
-            "[glimmer-vision] Encoded video {orig_w}x{orig_h} ({duration_s:.1}s, {n_frames} frames -> {n_chunks} chunks @ {tw}x{th}, scene={used_scene}, {total_toks} tokens, batch={max_batch}) in {ms:.1} ms"
+            "[glimmer-vision] Encoded video {orig_w}x{orig_h} ({:.1}s, {n_frames} frames -> {n_chunks} chunks @ {tw}x{th}, scene={}, {total_toks} tokens, batch={max_batch}) in {ms:.1} ms",
+            extracted.duration_s, extracted.used_scene
         );
         Ok(chunks)
     }
+
+    /// Decode a video via `ffmpeg`, sample adaptive FPS OR scene-change + periodic keyframes up to `max_frames`,
+    /// pair into 2-frame temporal chunks, and GPU-encode up to 4 chunks per PCIe weight pass!
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_video_bytes(
+        &self,
+        bytes: &[u8],
+        max_frames: usize,
+        target_fps: f32,
+        scene_threshold: f32,
+        stream: &CudaStream,
+        cublas: &CublasHandle,
+        ws_wtmp: &GpuBuf,
+    ) -> Result<Vec<EncodedMediaChunk>> {
+        let (patch_hw, video_max_frame_tokens, video_max_frames) = self.video_grid_params();
+        let extracted = extract_video_frames_cpu(
+            bytes,
+            max_frames.min(video_max_frames),
+            target_fps,
+            scene_threshold,
+            patch_hw,
+            video_max_frame_tokens,
+        )?;
+        self.encode_extracted_video_frames(&extracted, stream, cublas, ws_wtmp, None)
+    }
+}
+
+/// CPU-extracted RGB24 video frames produced off the GPU scheduler thread (`ffprobe` + `ffmpeg`).
+pub struct ExtractedVideoFrames {
+    pub hash_base: u64,
+    pub orig_w: u32,
+    pub orig_h: u32,
+    pub tw: usize,
+    pub th: usize,
+    pub duration_s: f64,
+    pub eff_fps: f64,
+    pub used_scene: bool,
+    pub raw_frames: Vec<u8>,
+    pub frame_times: Vec<f64>,
+}
+
+/// Pure CPU `ffprobe` + `ffmpeg` frame extraction safe to run on bounded async ingest workers
+/// (uses collision-free unique temp paths so simultaneous uploads of the same video never race!).
+pub fn extract_video_frames_cpu(
+    bytes: &[u8],
+    max_frames: usize,
+    target_fps: f32,
+    scene_threshold: f32,
+    patch_hw: usize,
+    video_max_frame_tokens: usize,
+) -> Result<ExtractedVideoFrames> {
+    let hash_base = fnv1a_64(bytes);
+    let tmp_path = unique_temp_file("vid", hash_base, "bin");
+    std::fs::write(&tmp_path, bytes).context("failed to write temp video file")?;
+    let _guard = TempFileGuard(tmp_path.clone());
+
+    let probe = Command::new("ffprobe")
+        .args([
+            "-v", "error",
+            "-select_streams", "v:0",
+            "-show_entries", "stream=width,height:format=duration",
+            "-of", "csv=p=0:s=,",
+        ])
+        .arg(&tmp_path)
+        .output()
+        .context("failed to execute ffprobe (is ffmpeg installed?)")?;
+    ensure!(
+        probe.status.success(),
+        "ffprobe failed: {}",
+        String::from_utf8_lossy(&probe.stderr)
+    );
+    let probe_str = String::from_utf8_lossy(&probe.stdout);
+    let mut lines = probe_str.lines().map(str::trim).filter(|l| !l.is_empty());
+    let wh_line = lines.next().context("ffprobe returned no video stream")?;
+    let mut wh = wh_line.split(',');
+    let orig_w: u32 = wh.next().and_then(|s| s.parse().ok()).context("bad video width")?;
+    let orig_h: u32 = wh.next().and_then(|s| s.parse().ok()).context("bad video height")?;
+    let duration_s: f64 = lines
+        .next()
+        .and_then(|s| s.trim_matches(',').parse::<f64>().ok())
+        .unwrap_or(10.0f64)
+        .max(0.1);
+
+    let cap_frames = max_frames.max(2);
+    let eff_fps = (target_fps as f64).min(cap_frames as f64 / duration_s).max(0.05);
+
+    let (tw, th) = muse_glimmer_grid_size(orig_w, orig_h, patch_hw.max(14), video_max_frame_tokens.max(16));
+    let frame_bytes = tw * th * 3;
+
+    let use_scene = scene_threshold > 0.0 && duration_s > (cap_frames as f64 / (target_fps.max(0.1) as f64));
+    let mut raw_frames: Vec<u8> = Vec::new();
+    let mut frame_times: Vec<f64> = Vec::new();
+    let mut used_scene = false;
+
+    if use_scene {
+        let interval = (duration_s / ((cap_frames as f64) * 0.65)).max(1.0 / (target_fps.max(0.1) as f64));
+        let vf = format!(
+            "select='eq(n,0)+gt(scene,{:.3})+isnan(prev_selected_t)+gte(t-prev_selected_t,{:.3})',showinfo,scale={tw}:{th}:flags=lanczos",
+            scene_threshold.clamp(0.05, 0.9),
+            interval
+        );
+        if let Ok(ff_out) = Command::new("ffmpeg")
+            .args(["-v", "info", "-i"])
+            .arg(&tmp_path)
+            .args([
+                "-vf", &vf,
+                "-vsync", "vfr",
+                "-vframes", &cap_frames.to_string(),
+                "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1",
+            ])
+            .output()
+        {
+            let nf = ff_out.stdout.len() / frame_bytes;
+            if ff_out.status.success() && nf >= 2 {
+                raw_frames = ff_out.stdout;
+                for line in String::from_utf8_lossy(&ff_out.stderr).lines() {
+                    if let Some(pos) = line.find("pts_time:") {
+                        let rest = &line[pos + "pts_time:".len()..];
+                        if let Some(tok) = rest.split_whitespace().next() {
+                            if let Ok(ts) = tok.parse::<f64>() {
+                                frame_times.push(ts);
+                            }
+                        }
+                    }
+                }
+                used_scene = true;
+            }
+        }
+    }
+
+    if raw_frames.is_empty() {
+        let vf = format!("fps={eff_fps:.4},scale={tw}:{th}:flags=lanczos");
+        let ff_out = Command::new("ffmpeg")
+            .args(["-v", "error", "-i"])
+            .arg(&tmp_path)
+            .args(["-vf", &vf, "-vframes", &cap_frames.to_string(), "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"])
+            .output()
+            .context("failed to execute ffmpeg")?;
+        ensure!(
+            ff_out.status.success(),
+            "ffmpeg frame extraction failed: {}",
+            String::from_utf8_lossy(&ff_out.stderr)
+        );
+        raw_frames = ff_out.stdout;
+    }
+
+    let n_frames = raw_frames.len() / frame_bytes;
+    if n_frames == 0 {
+        bail!("ffmpeg extracted 0 frames from video");
+    }
+
+    Ok(ExtractedVideoFrames {
+        hash_base,
+        orig_w,
+        orig_h,
+        tw,
+        th,
+        duration_s,
+        eff_fps,
+        used_scene,
+        raw_frames,
+        frame_times,
+    })
 }
 
 /// Raw page yielded by `spawn_pdf_hybrid_pipeline`.
@@ -1520,8 +1625,7 @@ pub fn transcribe_audio_bytes(
     ensure!(!stt_url.is_empty(), "STT URL not configured (set --stt-url / GLIMMER_STT_URL)");
     let t0 = Instant::now();
     let hash = fnv1a_64(bytes);
-    let dir = std::env::temp_dir().join(format!("glimmer-aud-{hash:016x}"));
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir = unique_temp_dir("aud", hash);
     std::fs::create_dir_all(&dir)?;
     let _guard = TempDirGuard(dir.clone());
 
@@ -1592,7 +1696,7 @@ pub fn extract_and_transcribe_video_audio(
         return Ok(None);
     }
     let hash = fnv1a_64(video_bytes);
-    let tmp_path = std::env::temp_dir().join(format!("glimmer-vidaud-{hash:016x}.bin"));
+    let tmp_path = unique_temp_file("vidaud", hash, "bin");
     std::fs::write(&tmp_path, video_bytes)?;
     let _guard = TempFileGuard(tmp_path.clone());
 
@@ -1769,7 +1873,7 @@ pub fn extract_office_document_text(bytes: &[u8], hint: &str) -> Result<String> 
     }
 
     let hash = fnv1a_64(bytes);
-    let tmp_zip = std::env::temp_dir().join(format!("glimmer-doc-{hash:016x}.zip"));
+    let tmp_zip = unique_temp_file("doc", hash, "zip");
     std::fs::write(&tmp_zip, bytes)?;
     let _guard = TempFileGuard(tmp_zip.clone());
     let entries = unzip_list(&tmp_zip)?;

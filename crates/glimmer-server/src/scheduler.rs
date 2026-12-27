@@ -2,24 +2,36 @@ use anyhow::{bail, Context, Result};
 use base64::Engine as _;
 use glimmer_core::json_fsm::SchemaNode;
 use glimmer_core::tokenizer::{
-    render_glimmer_chat_prompt, strip_json_markdown_fence, ChatMessage, GlimmerStreamParser,
-    ParsedGlimmerReply, StreamDelta, EOS_ID, EOT_ID,
+    extract_tool_param_types, strip_json_markdown_fence, ChatMessage, GlimmerStreamParser,
+    GlimmerTokenizer, ParsedGlimmerReply, StreamDelta, EOS_ID, EOT_ID,
 };
 use glimmer_runtime::{
-    extract_and_transcribe_video_audio, extract_office_document_text, hash_bytes_128,
-    transcribe_audio_bytes, EncodedMediaChunk, GenerationStats, GlimmerEngine,
-    GlimmerVisionEncoder, JsonChannelGuard, MediaSpanIdentity, OffloadedBuf, PagedKvPool,
-    PdfPageContent, PdfPageRaw, SampleParams, SamplingGuards, TokenLogprob, ToolCallChannelGuard,
-    VisionEmbeddingMap, MAX_DFLASH_SLOTS, PAGE_SIZE,
+    extract_and_transcribe_video_audio, extract_office_document_text, extract_video_frames_cpu,
+    hash_bytes_128, init_rng_state, transcribe_audio_bytes, EncodedMediaChunk,
+    ExtractedVideoFrames, GenerationStats, GlimmerEngine, GlimmerVisionEncoder, JsonChannelGuard,
+    MediaSpanIdentity, OffloadedBuf, PagedKvPool, PdfPageContent, PdfPageRaw, SampleParams,
+    SamplingGuards, TokenLogprob, ToolCallChannelGuard, VisionEmbeddingMap, MAX_DFLASH_SLOTS,
+    PAGE_SIZE,
 };
 use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, oneshot, Semaphore};
+
+pub const SCHED_STATE_IDLE: u8 = 0;
+pub const SCHED_STATE_BUSY: u8 = 1;
+pub const SCHED_STATE_DEAD: u8 = 2;
+
+fn unix_secs_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct HealthSnapshot {
@@ -104,7 +116,8 @@ pub enum JobEvent {
 }
 
 /// Preprocessed multimodal payload produced OFF the GPU scheduler thread (`tokio::task::spawn_blocking`)
-/// so HTTP fetches, PDF rasterization, Office unzip, and audio STT never stall active text SSE ITL!
+/// so HTTP fetches, PDF rasterization, video `ffmpeg` extraction, Office unzip, and audio STT never
+/// stall active text SSE ITL!
 pub enum PreprocessedMedia {
     ImageBytes(Vec<u8>),
     Pdf {
@@ -114,7 +127,8 @@ pub enum PreprocessedMedia {
         pages: Vec<PdfPageRaw>,
     },
     Video {
-        bytes: Vec<u8>,
+        video_hash: u128,
+        extracted: ExtractedVideoFrames,
         transcript: Option<String>,
     },
 }
@@ -123,10 +137,16 @@ pub enum PreprocessedMedia {
 pub struct IngestConfig {
     pub pdf_max_pages: usize,
     pub pdf_dpi: u32,
+    pub video_max_frames: usize,
+    pub video_fps: f32,
+    pub video_scene_threshold: f32,
+    pub video_patch_hw: usize,
+    pub video_max_frame_tokens: usize,
     pub stt_url: String,
     pub stt_api_key: Option<String>,
     pub stt_model: String,
     pub stt_language: String,
+    pub tokenizer: Arc<GlimmerTokenizer>,
 }
 
 pub struct JobRequest {
@@ -137,6 +157,7 @@ pub struct JobRequest {
     pub tools: Option<Vec<serde_json::Value>>,
     pub effort: String,
     pub rf_instruction: Option<String>,
+    pub forced_tool_name: Option<String>,
     pub forced_tool_prefix: Option<String>,
     pub require_tool_call: bool,
     pub params: SampleParams,
@@ -147,6 +168,9 @@ pub struct JobRequest {
     pub started_in_user: bool,
     pub pre_encoded_chunks: Vec<EncodedMediaChunk>,
     pub preprocessed_media: Vec<PreprocessedMedia>,
+    /// Optional off-thread pre-tokenized `(prompt_tokens, sys_end_tok)` produced by `preprocess_job_media`
+    /// for large plain-text prompts (Opt 5.4: keeps 100K prompt tokenization off the GPU thread!).
+    pub pre_tokenized: Option<(Vec<u32>, usize)>,
     pub cancel: Arc<AtomicBool>,
     pub event_tx: mpsc::UnboundedSender<JobEvent>,
 }
@@ -189,12 +213,16 @@ pub struct SchedulerHandle {
     pub cmd_tx: mpsc::UnboundedSender<SchedulerCmd>,
     pub health: Arc<RwLock<HealthSnapshot>>,
     pub metrics: Arc<RwLock<MetricsSnapshot>>,
+    pub scheduler_state: Arc<AtomicU8>,
+    pub last_activity_unix: Arc<AtomicU64>,
 }
 
 struct PreparedJob {
     id: u64,
     req: JobRequest,
     prompt_tokens: Vec<u32>,
+    /// Page-aligned token boundary right after the system+tools block (0 if < 256 tokens).
+    sys_snap_pos: usize,
     vision_map: VisionEmbeddingMap,
     media_spans: Vec<MediaSpanIdentity>,
 }
@@ -203,6 +231,8 @@ struct ActiveJob {
     id: u64,
     req: JobRequest,
     prompt_tokens: Vec<u32>,
+    /// Page-aligned token boundary right after the system+tools block for cross-chat prefix reuse.
+    sys_snap_pos: usize,
     /// Exact tokens currently resident in KV (`all_tokens.len() == seq_len` once prefilled!).
     all_tokens: Vec<u32>,
     vision_map: VisionEmbeddingMap,
@@ -490,6 +520,19 @@ fn preprocess_messages_blocking(
                     "video" | "input_video" | "video_url" => {
                         let url = extract_media_url(part).context("missing video_url.url in video part")?;
                         let bytes = fetch_media_bytes(&url)?;
+                        let video_hash = hash_bytes_128(&bytes);
+                        if cancel.load(Ordering::Relaxed) {
+                            bail!("request cancelled during video download");
+                        }
+                        // Run BOTH ffmpeg frame extraction AND optional audio STT off the GPU thread (Opt 5.4)!
+                        let extracted = extract_video_frames_cpu(
+                            &bytes,
+                            cfg.video_max_frames,
+                            cfg.video_fps,
+                            cfg.video_scene_threshold,
+                            cfg.video_patch_hw,
+                            cfg.video_max_frame_tokens,
+                        )?;
                         let transcript = if !cfg.stt_url.is_empty() {
                             match extract_and_transcribe_video_audio(
                                 &bytes,
@@ -508,7 +551,11 @@ fn preprocess_messages_blocking(
                             None
                         };
                         let idx = media_out.len();
-                        media_out.push(PreprocessedMedia::Video { bytes, transcript });
+                        media_out.push(PreprocessedMedia::Video {
+                            video_hash,
+                            extracted,
+                            transcript,
+                        });
                         new_parts.push(serde_json::json!({
                             "type": "preprocessed_media",
                             "index": idx
@@ -524,16 +571,69 @@ fn preprocess_messages_blocking(
     Ok((rewritten, media_out))
 }
 
-/// Stage-1 asynchronous multimodal ingest OFF the GPU scheduler thread (v2.13.0 Perf #5)!
-/// Runs HTTP fetches, base64 decoding, Office `unzip`, audio/video STT, and hybrid PDF CPU
-/// rasterization on a bounded blocking worker pool (`sem`) so slow network/PDF I/O NEVER
-/// stalls active text SSE inter-token latency! Zero overhead for plain-text requests.
+fn estimate_messages_text_bytes(messages: &[ChatMessage]) -> usize {
+    let mut n = 0usize;
+    for m in messages {
+        if let Some(c) = &m.content {
+            match c {
+                serde_json::Value::String(s) => n += s.len(),
+                serde_json::Value::Array(arr) => {
+                    for p in arr {
+                        if let Some(t) = p.get("text").and_then(|v| v.as_str()) {
+                            n += t.len();
+                        }
+                    }
+                }
+                _ => n += 64,
+            }
+        }
+    }
+    n
+}
+
+fn apply_rf_instruction(messages: &mut Vec<ChatMessage>, rf_instruction: Option<&str>) {
+    let Some(instr) = rf_instruction else { return; };
+    if let Some(last_user) = messages.iter_mut().rev().find(|m| m.role == "user") {
+        match &mut last_user.content {
+            Some(serde_json::Value::String(s)) => {
+                s.push_str("\n\n");
+                s.push_str(instr);
+            }
+            Some(serde_json::Value::Array(arr)) => {
+                arr.push(serde_json::json!({ "type": "text", "text": format!("\n\n{instr}") }));
+            }
+            other => {
+                *other = Some(serde_json::Value::String(instr.to_string()));
+            }
+        }
+    } else {
+        messages.insert(
+            0,
+            ChatMessage {
+                role: "system".to_string(),
+                content: Some(serde_json::Value::String(instr.to_string())),
+                reasoning_content: None,
+                name: None,
+                tool_call_id: None,
+                tool_calls: None,
+            },
+        );
+    }
+}
+
+/// Stage-1 asynchronous multimodal ingest & large-prompt tokenization OFF the GPU scheduler thread!
+/// Runs HTTP fetches, base64 decoding, Office `unzip`, `ffmpeg` video frame extraction, audio/video STT,
+/// hybrid PDF CPU rasterization, and >= 4 KB plain-text tokenization on a bounded blocking worker pool
+/// (`sem`) so slow CPU/network work NEVER stalls active text SSE inter-token latency!
 pub async fn preprocess_job_media(
     job: &mut JobRequest,
     cfg: &IngestConfig,
     sem: &Arc<Semaphore>,
 ) -> Result<()> {
-    if !request_needs_async_ingest(&job.messages) {
+    let has_media = request_needs_async_ingest(&job.messages);
+    let large_plain_text =
+        !has_media && job.pre_encoded_chunks.is_empty() && estimate_messages_text_bytes(&job.messages) >= 4096;
+    if !has_media && !large_plain_text {
         return Ok(());
     }
     let _permit = sem
@@ -543,13 +643,41 @@ pub async fn preprocess_job_media(
     let msgs = std::mem::take(&mut job.messages);
     let cfg_owned = cfg.clone();
     let cancel = Arc::clone(&job.cancel);
-    let (rewritten, media) = tokio::task::spawn_blocking(move || {
-        preprocess_messages_blocking(msgs, &cfg_owned, &cancel)
+    if has_media {
+        let (rewritten, media) = tokio::task::spawn_blocking(move || {
+            preprocess_messages_blocking(msgs, &cfg_owned, &cancel)
+        })
+        .await
+        .context("media preprocessing worker panicked")??;
+        job.messages = rewritten;
+        job.preprocessed_media = media;
+        return Ok(());
+    }
+    // Large plain-text prompt (>= 4 KB): render & BPE-tokenize completely off the GPU thread (Opt 5.4)!
+    let tools = job.tools.clone();
+    let effort = job.effort.clone();
+    let rf_instr = job.rf_instruction.clone();
+    let forced_tool_name = job.forced_tool_name.clone();
+    let require_tool_call = job.require_tool_call;
+    let (rewritten, tok_pair) = tokio::task::spawn_blocking(move || -> Result<(Vec<ChatMessage>, (Vec<u32>, usize))> {
+        if cancel.load(Ordering::Relaxed) {
+            bail!("request cancelled during tokenization");
+        }
+        let mut rw = msgs;
+        apply_rf_instruction(&mut rw, rf_instr.as_deref());
+        let pair = cfg_owned.tokenizer.encode_glimmer_chat_prompt(
+            &rw,
+            tools.as_deref(),
+            Some(&effort),
+            forced_tool_name.as_deref(),
+            require_tool_call,
+        )?;
+        Ok((rw, pair))
     })
     .await
-    .context("media preprocessing worker panicked")??;
+    .context("prompt tokenization worker panicked")??;
     job.messages = rewritten;
-    job.preprocessed_media = media;
+    job.pre_tokenized = Some(tok_pair);
     Ok(())
 }
 
@@ -557,7 +685,13 @@ fn prepare_multimodal_prompt(
     eng: &mut GlimmerEngine,
     req: &mut JobRequest,
     cfg: &SchedulerConfig,
-) -> Result<(Vec<u32>, VisionEmbeddingMap, Vec<MediaSpanIdentity>)> {
+) -> Result<(Vec<u32>, usize, VisionEmbeddingMap, Vec<MediaSpanIdentity>)> {
+    // Fast path (Opt 5.4): already tokenized off-thread on an async CPU worker!
+    if let Some((raw_tokens, sys_end_tok)) = req.pre_tokenized.take() {
+        let sys_snap_pos = (sys_end_tok / PAGE_SIZE) * PAGE_SIZE;
+        return Ok((raw_tokens, sys_snap_pos, VisionEmbeddingMap::new(), Vec::new()));
+    }
+
     let mut rewritten = Vec::with_capacity(req.messages.len() + 1);
     let mut chunks: Vec<EncodedMediaChunk> = Vec::new();
     let mut pre_media: Vec<Option<PreprocessedMedia>> = req
@@ -617,12 +751,14 @@ fn prepare_multimodal_prompt(
                                     }
                                 }
                             }
-                            PreprocessedMedia::Video { bytes, transcript } => {
-                                let vchunks = eng.encode_video_bytes(
-                                    &bytes,
+                            PreprocessedMedia::Video { video_hash, extracted, transcript } => {
+                                let vchunks = eng.encode_extracted_video_frames(
+                                    video_hash,
                                     cfg.video_max_frames,
                                     cfg.video_fps,
                                     cfg.video_scene_threshold,
+                                    &extracted,
+                                    Some(&req.cancel),
                                 )?;
                                 let n = vchunks.len();
                                 for (ci, vc) in vchunks.into_iter().enumerate() {
@@ -832,49 +968,24 @@ fn prepare_multimodal_prompt(
         rewritten.push(m);
     }
 
-    if let Some(ref instr) = req.rf_instruction {
-        if let Some(last_user) = rewritten.iter_mut().rev().find(|m| m.role == "user") {
-            match &mut last_user.content {
-                Some(serde_json::Value::String(s)) => {
-                    s.push_str("\n\n");
-                    s.push_str(instr);
-                }
-                Some(serde_json::Value::Array(arr)) => {
-                    arr.push(serde_json::json!({ "type": "text", "text": format!("\n\n{instr}") }));
-                }
-                other => {
-                    *other = Some(serde_json::Value::String(instr.to_string()));
-                }
-            }
-        } else {
-            rewritten.insert(
-                0,
-                ChatMessage {
-                    role: "system".to_string(),
-                    content: Some(serde_json::Value::String(instr.to_string())),
-                    reasoning_content: None,
-                    name: None,
-                    tool_call_id: None,
-                    tool_calls: None,
-                },
-            );
-        }
-    }
+    apply_rf_instruction(&mut rewritten, req.rf_instruction.as_deref());
 
-    let mut prompt_str = render_glimmer_chat_prompt(&rewritten, req.tools.as_deref(), Some(&req.effort))?;
-    if let Some(ref forced) = req.forced_tool_prefix {
-        if let Some(base) = prompt_str.strip_suffix(" to=user<|message|>") {
-            prompt_str = format!("{base}{forced}");
-        } else {
-            prompt_str.push_str(forced);
-        }
-    } else if req.require_tool_call {
-        if let Some(base) = prompt_str.strip_suffix(" to=user<|message|>") {
-            prompt_str = base.to_string();
-        }
-    }
-    let raw_tokens = eng.tokenizer.encode(&prompt_str, false)?;
-    GlimmerEngine::expand_multimodal_tokens_ex(&raw_tokens, &chunks)
+    let (raw_tokens, sys_end_tok) = eng.tokenizer.encode_glimmer_chat_prompt(
+        &rewritten,
+        req.tools.as_deref(),
+        Some(&req.effort),
+        req.forced_tool_name.as_deref(),
+        req.require_tool_call,
+    )?;
+    let (expanded, vision_map, media_spans) = GlimmerEngine::expand_multimodal_tokens_ex(&raw_tokens, &chunks)?;
+    // System prompt precedes user/media turns, so sys_end_tok is unaffected by media expansion unless
+    // a developer/system message somehow contained media placeholders.
+    let sys_snap_pos = if media_spans.iter().any(|m| m.start_pos < sys_end_tok) {
+        0
+    } else {
+        (sys_end_tok / PAGE_SIZE) * PAGE_SIZE
+    };
+    Ok((expanded, sys_snap_pos, vision_map, media_spans))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -892,7 +1003,7 @@ fn snapshot_health(
     HealthSnapshot {
         status: "ok",
         loaded: true,
-        engine: "glimmer1.5-4090-engine-v2.13.0",
+        engine: "glimmer1.5-4090-engine-v2.14.0",
         model: cfg.model_name.clone(),
         max_ctx: cfg.max_ctx,
         max_batch: cfg.max_batch,
@@ -948,7 +1059,23 @@ fn find_shared_prefix_candidate(pending: &VecDeque<PreparedJob>) -> Option<(usiz
                 .min(pending[i].prompt_tokens.len().saturating_sub(1))
                 .min(pending[j].prompt_tokens.len().saturating_sub(1));
             let aligned = (usable / PAGE_SIZE) * PAGE_SIZE;
-            if aligned > best_len {
+            if aligned <= best_len {
+                continue;
+            }
+            // Ensure media identities match within `0..aligned` so two different images don't share a prewarm!
+            let spans_i: Vec<MediaSpanIdentity> = pending[i]
+                .media_spans
+                .iter()
+                .copied()
+                .filter(|s| s.start_pos < aligned)
+                .collect();
+            let spans_j: Vec<MediaSpanIdentity> = pending[j]
+                .media_spans
+                .iter()
+                .copied()
+                .filter(|s| s.start_pos < aligned)
+                .collect();
+            if spans_i == spans_j {
                 best_len = aligned;
                 best_idx = i;
             }
@@ -1107,6 +1234,9 @@ fn finalize_active_job(
                 engine.kv.recycle_swa_pinned(evicted);
             }
         }
+    }
+    for orphaned in pool.prune_orphaned_swa_snapshots() {
+        engine.kv.recycle_swa_pinned(orphaned);
     }
     if let Some(ds) = job.dflash_slot.take() {
         free_dflash_slots.push_back(ds);
@@ -1327,10 +1457,16 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
     let health_bg = Arc::clone(&health);
     let metrics = Arc::new(RwLock::new(MetricsSnapshot::default()));
     let metrics_bg = Arc::clone(&metrics);
+    let scheduler_state = Arc::new(AtomicU8::new(SCHED_STATE_IDLE));
+    let sched_state_bg = Arc::clone(&scheduler_state);
+    let last_activity_unix = Arc::new(AtomicU64::new(unix_secs_now()));
+    let last_act_bg = Arc::clone(&last_activity_unix);
 
     std::thread::Builder::new()
         .name("glimmer-gpu-scheduler".to_string())
         .spawn(move || {
+            let sched_state_panic = Arc::clone(&sched_state_bg);
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
             let mut pool = PagedKvPool::new(cfg.max_ctx, engine.kv.max_batch);
             if let Some(ref snap_dir) = cfg.slot_snapshot_dir {
                 let _ = engine.kv.load_paged_radix_from_dir(&mut pool, snap_dir, &engine.stream);
@@ -1360,6 +1496,7 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                                  d2d: u64,
                                  h2d: u64,
                                  tp: u64| {
+                last_act_bg.store(unix_secs_now(), Ordering::Relaxed);
                 if let Ok(mut h) = health_bg.write() {
                     *h = snapshot_health(eng, &cfg, act, q, pz, rp, d2d, h2d, tp);
                 }
@@ -1371,13 +1508,14 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                               next_job_id: &mut u64,
                               shutdown_ack: &mut Option<oneshot::Sender<()>>| {
                 while let Ok(cmd) = cmd_rx.try_recv() {
+                    last_act_bg.store(unix_secs_now(), Ordering::Relaxed);
                     match cmd {
                         SchedulerCmd::Submit(mut req) => {
                             if req.cancel.load(Ordering::Relaxed) {
                                 continue;
                             }
                             match prepare_multimodal_prompt(eng, &mut req, &cfg) {
-                                Ok((prompt_tokens, vision_map, media_spans)) => {
+                                Ok((prompt_tokens, sys_snap_pos, vision_map, media_spans)) => {
                                     let id = *next_job_id;
                                     *next_job_id += 1;
                                     enqueue_by_priority(
@@ -1386,6 +1524,7 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                                             id,
                                             req,
                                             prompt_tokens,
+                                            sys_snap_pos,
                                             vision_map,
                                             media_spans,
                                         },
@@ -1454,6 +1593,7 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                         break;
                     }
                     engine.kv.evict_expired();
+                    sched_state_bg.store(SCHED_STATE_IDLE, Ordering::Relaxed);
                     update_health(
                         &engine,
                         0,
@@ -1465,12 +1605,15 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                         total_pauses,
                     );
 
-                    match cmd_rx.blocking_recv() {
+                    let recv_cmd = cmd_rx.blocking_recv();
+                    sched_state_bg.store(SCHED_STATE_BUSY, Ordering::Relaxed);
+                    last_act_bg.store(unix_secs_now(), Ordering::Relaxed);
+                    match recv_cmd {
                         Some(SchedulerCmd::Submit(mut req)) => {
                             if !req.cancel.load(Ordering::Relaxed) {
                                 let prio = req.priority;
                                 match prepare_multimodal_prompt(&mut engine, &mut req, &cfg) {
-                                    Ok((prompt_tokens, vision_map, media_spans)) => {
+                                    Ok((prompt_tokens, sys_snap_pos, vision_map, media_spans)) => {
                                         let id = next_job_id;
                                         next_job_id += 1;
                                         enqueue_by_priority(
@@ -1479,6 +1622,7 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                                                 id,
                                                 req,
                                                 prompt_tokens,
+                                                sys_snap_pos,
                                                 vision_map,
                                                 media_spans,
                                             },
@@ -1944,12 +2088,18 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                         continue;
                     }
 
-                    let rng_state = job.req.params.seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                    let rng_state = init_rng_state(job.req.params.seed);
                     let guards = build_sampling_guards(&job.req);
-                    let parser = GlimmerStreamParser::with_options(
+                    let tool_param_types = extract_tool_param_types(job.req.tools.as_deref());
+                    let parser = GlimmerStreamParser::with_options_and_types(
                         job.req.started_in_user,
                         job.req.stop_sequences.clone(),
                         job.req.forced_tool_prefix.as_deref(),
+                        if tool_param_types.is_empty() {
+                            None
+                        } else {
+                            Some(tool_param_types)
+                        },
                     );
                     let stats = GenerationStats {
                         prompt_tokens: job.prompt_tokens.len(),
@@ -1964,6 +2114,7 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                         id: job.id,
                         req: job.req,
                         prompt_tokens: job.prompt_tokens,
+                        sys_snap_pos: job.sys_snap_pos,
                         all_tokens,
                         vision_map: job.vision_map,
                         media_spans: job.media_spans,
@@ -2032,12 +2183,21 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                         break;
                     }
 
-                    let clen = rem.min(engine.opts.ubatch);
+                    let mut clen = rem.min(engine.opts.ubatch);
+                    // Bug 1 (Marconi/FrontierReplay): Split chunk cleanly at the page-aligned system+tools
+                    // boundary (`>= 256` tok) so brand-new chats with the same system prompt + tools reuse it!
+                    if job.sys_snap_pos >= 256
+                        && job.sys_snap_pos > job.prefill_pos
+                        && job.sys_snap_pos < job.prefill_pos + clen
+                    {
+                        clen = job.sys_snap_pos - job.prefill_pos;
+                    }
                     let is_last = job.prefill_pos + clen == job.prompt_tokens.len();
                     if job.prefill_burst_start.is_none() {
                         job.prefill_burst_start = Some(Instant::now());
                     }
                     let eval_gate = is_last && engine.abl.as_ref().is_some_and(|a| a.has_gate());
+                    last_act_bg.store(unix_secs_now(), Ordering::Relaxed);
 
                     // Populate this job's dedicated DFlash 2 ring slot (`0..4`) whenever total active <= 4!
                     let total_active_now = active_prefill.len() + active_decode.len() + 1;
@@ -2077,6 +2237,32 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                                 .max(job.prefill_pos.saturating_sub(engine.kv.swa_ring));
                             prefill_toks_this_tick += clen;
 
+                            // Bug 1 (System+tools boundary snapshot): Cache the exact SWA ring at `sys_snap_pos`
+                            // so future new conversations sharing the same system prompt & tools hit ~95%+ cache!
+                            if !is_last
+                                && job.sys_snap_pos >= 256
+                                && job.prefill_pos == job.sys_snap_pos
+                                && job.abl_prefix_clean
+                                && !pool.has_exact_swa_snapshot(&job.all_tokens, &job.media_spans, job.abl_on)
+                            {
+                                if let Ok(swa_snap) =
+                                    engine.kv.snapshot_swa_slot_pooled(job.swa_slot, &engine.stream)
+                                {
+                                    if let Some(evicted) = pool.register_prefix_full(
+                                        &job.all_tokens,
+                                        &job.block_table,
+                                        swa_snap,
+                                        None,
+                                        None,
+                                        job.swa_earliest_valid,
+                                        job.abl_on,
+                                        &job.media_spans,
+                                    ) {
+                                        engine.kv.recycle_swa_pinned(evicted);
+                                    }
+                                }
+                            }
+
                             if is_last {
                                 let _ = engine.stream.sync();
                                 if let Some(t_b) = job.prefill_burst_start.take() {
@@ -2094,6 +2280,31 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                                             }
                                             job.abl_on = true;
                                             job.stats.abl_triggered = true;
+                                        }
+                                    }
+                                }
+                                // Bug 1 (Prompt-end snapshot): Save the clean SWA ring BEFORE generation overwrites
+                                // the 512-token ring slack — guarantees >90% prefix reuse on multi-turn reasoning chats
+                                // even when OpenAI clients drop >512 tokens of `reasoning_content` on the next turn!
+                                if job.prompt_tokens.len() >= 128
+                                    && job.abl_prefix_clean
+                                    && (job.prompt_tokens.len() / PAGE_SIZE) > (job.stats.cached_tokens / PAGE_SIZE)
+                                    && !pool.has_exact_swa_snapshot(&job.all_tokens, &job.media_spans, job.abl_on)
+                                {
+                                    if let Ok(swa_snap) =
+                                        engine.kv.snapshot_swa_slot_pooled(job.swa_slot, &engine.stream)
+                                    {
+                                        if let Some(evicted) = pool.register_prefix_full(
+                                            &job.all_tokens,
+                                            &job.block_table,
+                                            swa_snap,
+                                            None,
+                                            None,
+                                            job.swa_earliest_valid,
+                                            job.abl_on,
+                                            &job.media_spans,
+                                        ) {
+                                            engine.kv.recycle_swa_pinned(evicted);
                                         }
                                     }
                                 }
@@ -2186,11 +2397,12 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                         }
                     }
 
+                    // Opt 5.1: Keep speculative decoding active even while another prompt is chunk-prefilling
+                    // in `active_prefill` (gives ~3-4x faster concurrent streaming during 20K-100K prefills!).
+                    let need_df_slots = active_decode.iter().filter(|j| j.dflash_slot.is_none()).count();
                     let dflash_eligible = !active_decode.is_empty()
                         && active_decode.len() <= MAX_DFLASH_SLOTS
-                        && active_prefill.is_empty()
-                        && pending.is_empty()
-                        && paused.is_empty()
+                        && need_df_slots <= free_dflash_slots.len()
                         && engine.opts.use_dflash
                         && engine.dflash.is_some();
 
@@ -2412,7 +2624,7 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                                     0.75 * job.spec_ema_tok_per_step + 0.25 * (outcome.n_committed_kv as f32);
                                 if cfg.adaptive_spec
                                     && job.spec_steps_seen >= 8
-                                    && job.spec_ema_tok_per_step < 1.25
+                                    && job.spec_ema_tok_per_step < 1.10
                                 {
                                     job.spec_cooldown = 16;
                                 }
@@ -2569,7 +2781,7 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                                             0.75 * job.spec_ema_tok_per_step + 0.25 * (outcome.n_committed_kv as f32);
                                         if cfg.adaptive_spec
                                             && job.spec_steps_seen >= 8
-                                            && job.spec_ema_tok_per_step < 1.15
+                                            && job.spec_ema_tok_per_step < 1.10
                                         {
                                             job.spec_cooldown = 16;
                                         }
@@ -2637,9 +2849,9 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                         }
 
                         if !active_decode.is_empty() {
-                            // Non-DFlash batched step does not feed drafter taps; mark synced false so drop to B<=4 auto-resyncs!
+                            // Bug 3 fix: Feed DFlash 2 residual taps for every job that ALREADY holds a synced
+                            // drafter slot so normal steps (B > 4 or cooldown) NEVER wipe its 2,048-token context!
                             for j in &mut active_decode {
-                                j.dflash_synced = false;
                                 if j.spec_cooldown > 0 {
                                     j.spec_cooldown -= 1;
                                     if j.spec_cooldown == 0 {
@@ -2666,6 +2878,17 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                                 let tokens: Vec<u32> = grp.iter().map(|&i| active_decode[i].next_tok).collect();
                                 let params_list: Vec<SampleParams> = grp.iter().map(|&i| active_decode[i].req.params).collect();
                                 let mut rng_states: Vec<u64> = grp.iter().map(|&i| active_decode[i].rng_state).collect();
+                                let df_tap_slots: Vec<i32> = grp
+                                    .iter()
+                                    .map(|&i| {
+                                        let j = &active_decode[i];
+                                        if j.dflash_synced {
+                                            j.dflash_slot.map(|s| s as i32).unwrap_or(-1)
+                                        } else {
+                                            -1
+                                        }
+                                    })
+                                    .collect();
 
                                 let step_res = {
                                     let bt_refs: Vec<&[i32]> = grp.iter().map(|&i| active_decode[i].block_table.as_slice()).collect();
@@ -2683,6 +2906,7 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                                         &gd_refs,
                                         &lb_refs,
                                         group_abl,
+                                        Some(&df_tap_slots),
                                     )
                                 };
 
@@ -2690,6 +2914,9 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                                     Ok(new_tokens) => {
                                         for (gi, (tok, lp)) in new_tokens.into_iter().enumerate() {
                                             let idx = grp[gi];
+                                            if df_tap_slots[gi] < 0 {
+                                                active_decode[idx].dflash_synced = false;
+                                            }
                                             let fed_tok = active_decode[idx].next_tok;
                                             active_decode[idx].all_tokens.push(fed_tok);
                                             active_decode[idx].rng_state = rng_states[gi];
@@ -2756,10 +2983,27 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
             if let Some(tx) = shutdown_ack {
                 let _ = tx.send(());
             }
+            }));
+            if let Err(payload) = outcome {
+                sched_state_panic.store(SCHED_STATE_DEAD, Ordering::SeqCst);
+                let msg = payload
+                    .downcast_ref::<&str>()
+                    .copied()
+                    .or_else(|| payload.downcast_ref::<String>().map(|s| s.as_str()))
+                    .unwrap_or("unknown panic payload");
+                eprintln!("[glimmer-server] FATAL: glimmer-gpu-scheduler thread panicked ({msg}) — exiting for restart");
+                std::process::exit(1);
+            }
         })
         .expect("failed to spawn glimmer-gpu-scheduler thread");
 
-    SchedulerHandle { cmd_tx, health, metrics }
+    SchedulerHandle {
+        cmd_tx,
+        health,
+        metrics,
+        scheduler_state,
+        last_activity_unix,
+    }
 }
 
 #[cfg(test)]

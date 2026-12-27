@@ -18,7 +18,7 @@ use glimmer_core::tokenizer::{ChatMessage, StreamDelta};
 use glimmer_runtime::{EngineOptions, GlimmerEngine, SampleParams};
 use scheduler::{
     preprocess_job_media, spawn_scheduler, IngestConfig, JobEvent, JobRequest, SchedulerCmd,
-    SchedulerConfig, SchedulerHandle,
+    SchedulerConfig, SchedulerHandle, SCHED_STATE_BUSY, SCHED_STATE_DEAD,
 };
 use stream_vision::{
     http_config_vision_stream, http_delete_vision_stream, http_list_vision_streams,
@@ -260,6 +260,8 @@ struct ChatCompletionRequest {
     logprobs: Option<bool>,
     #[serde(default)]
     top_logprobs: Option<usize>,
+    #[serde(default)]
+    n: Option<usize>,
 }
 
 fn default_model() -> String {
@@ -273,7 +275,46 @@ fn unix_ts() -> u64 {
         .unwrap_or(0)
 }
 
-async fn health(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
+fn openai_error_response(status: StatusCode, err_type: &str, msg: impl Into<String>) -> Response {
+    (
+        status,
+        Json(serde_json::json!({
+            "error": {
+                "message": msg.into(),
+                "type": err_type,
+                "param": null,
+                "code": null
+            }
+        })),
+    )
+        .into_response()
+}
+
+fn is_client_error_message(msg: &str) -> bool {
+    let m = msg.to_ascii_lowercase();
+    m.contains("max_ctx")
+        || m.contains("too long")
+        || m.contains("exceeds")
+        || m.contains("invalid")
+        || m.contains("missing")
+        || m.contains("unsupported")
+        || m.contains("cancelled")
+}
+
+/// Exact Home Assistant / fast-lane model matcher: matches `"ha"`, `"*-ha"`, or `"*/ha"`
+/// without false-triggering on ordinary names like `"chat"`, `"haiku"`, or `"alpha"`.
+fn is_ha_model(model: &str) -> bool {
+    let m = model.trim().to_ascii_lowercase();
+    m == "ha" || m.ends_with("-ha") || m.ends_with("/ha")
+}
+
+async fn health(State(state): State<Arc<AppState>>) -> Response {
+    let sched_state = state.scheduler.scheduler_state.load(Ordering::Relaxed);
+    let last_act = state.scheduler.last_activity_unix.load(Ordering::Relaxed);
+    let now = unix_ts();
+    let stale_busy = sched_state == SCHED_STATE_BUSY && now.saturating_sub(last_act) > 120;
+    let unhealthy = sched_state == SCHED_STATE_DEAD || stale_busy;
+
     let snap = state.scheduler.health.read().unwrap().clone();
     let mut val = serde_json::to_value(snap).unwrap_or_else(|_| serde_json::json!({"status": "ok"}));
     if let Some(obj) = val.as_object_mut() {
@@ -282,8 +323,16 @@ async fn health(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
             "active_vision_streams".to_string(),
             serde_json::json!(state.streams.active_count()),
         );
+        obj.insert("scheduler_heartbeat_age_secs".to_string(), serde_json::json!(now.saturating_sub(last_act)));
+        if unhealthy {
+            obj.insert(
+                "status".to_string(),
+                serde_json::json!(if sched_state == SCHED_STATE_DEAD { "dead" } else { "stalled" }),
+            );
+            return (StatusCode::SERVICE_UNAVAILABLE, Json(val)).into_response();
+        }
     }
-    Json(val)
+    (StatusCode::OK, Json(val)).into_response()
 }
 
 async fn prometheus_metrics(State(state): State<Arc<AppState>>) -> impl IntoResponse {
@@ -441,7 +490,7 @@ fn choose_slot(
             return v.trim().to_string();
         }
     }
-    if has_strata_prefix || model.contains("ha") {
+    if has_strata_prefix || is_ha_model(model) {
         return "ha".to_string();
     }
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
@@ -556,7 +605,7 @@ fn resolve_priority(headers: &HeaderMap, slot_id: &str, model: &str, has_strata:
             _ => {}
         }
     }
-    if slot_id == "ha" || has_strata || model.contains("ha") {
+    if slot_id == "ha" || has_strata || is_ha_model(model) {
         1
     } else {
         0
@@ -580,6 +629,15 @@ async fn chat_completions(
     headers: HeaderMap,
     Json(req): Json<ChatCompletionRequest>,
 ) -> Response {
+    if let Some(n) = req.n {
+        if n == 0 || n > 1 {
+            return openai_error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                format!("unsupported n={n}: only n=1 is supported"),
+            );
+        }
+    }
     let slot_id = choose_slot(&headers, &req.model, req.strata_prefix.is_some(), &req.messages);
     let priority = resolve_priority(&headers, &slot_id, &req.model, req.strata_prefix.is_some());
     let effort = resolve_reasoning_effort(&req, &slot_id);
@@ -639,13 +697,20 @@ async fn chat_completions(
     } else {
         (raw_max as usize).min(state.max_ctx)
     };
+    let seq = REQ_SEQ.fetch_add(1, Ordering::Relaxed);
+    let created = unix_ts();
+    let req_id = format!("chatcmpl-glimmer-{created}-{seq}");
+    let model_name = req.model.clone();
+
     let params = SampleParams {
         temperature: req.temperature.unwrap_or(0.6),
         top_p: req.top_p.unwrap_or(0.9),
         min_p: req.min_p.unwrap_or(0.0).clamp(0.0, 1.0),
         top_k: req.top_k.unwrap_or(20),
         max_tokens,
-        seed: req.seed.unwrap_or_else(unix_ts),
+        seed: req
+            .seed
+            .unwrap_or_else(|| created.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ seq),
         presence_penalty: req.presence_penalty.unwrap_or(0.0),
         frequency_penalty: req.frequency_penalty.unwrap_or(0.0),
         repetition_penalty: req.repetition_penalty.unwrap_or(1.0),
@@ -664,10 +729,6 @@ async fn chat_completions(
         }
         if parsed.is_empty() { None } else { Some(parsed) }
     });
-    let seq = REQ_SEQ.fetch_add(1, Ordering::Relaxed);
-    let created = unix_ts();
-    let req_id = format!("chatcmpl-glimmer-{created}-{seq}");
-    let model_name = req.model.clone();
 
     let (event_tx, mut event_rx) = mpsc::unbounded_channel::<JobEvent>();
     let cancel = Arc::new(AtomicBool::new(false));
@@ -678,6 +739,7 @@ async fn chat_completions(
         tools,
         effort,
         rf_instruction,
+        forced_tool_name,
         forced_tool_prefix,
         require_tool_call,
         params,
@@ -688,12 +750,13 @@ async fn chat_completions(
         started_in_user,
         pre_encoded_chunks: Vec::new(),
         preprocessed_media: Vec::new(),
+        pre_tokenized: None,
         cancel: Arc::clone(&cancel),
         event_tx,
     };
 
-    // v2.13.0 (Perf #5): Offload HTTP fetches, PDF rasterization, Office unzip, and STT onto bounded
-    // blocking workers BEFORE submitting to the GPU scheduler so active SSE text ITL never stalls!
+    // v2.13.0–v2.14.0 (Perf #5 + Opt 5.4): Offload HTTP fetches, PDF rasterization, video ffmpeg
+    // extraction, Office unzip, STT, and large prompt tokenization onto bounded blocking workers!
     {
         let mut ingest_guard = CancelOnDrop::new(Arc::clone(&cancel));
         let pre_res = preprocess_job_media(&mut job, &state.ingest_cfg, &state.ingest_sem).await;
@@ -703,20 +766,20 @@ async fn chat_completions(
                 m.requests_total += 1;
                 m.requests_errors_total += 1;
             }
-            return (
+            return openai_error_response(
                 StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({"error": e.to_string()})),
-            )
-                .into_response();
+                "invalid_request_error",
+                e.to_string(),
+            );
         }
     }
 
     if state.scheduler.cmd_tx.send(SchedulerCmd::Submit(job)).is_err() {
-        return (
+        return openai_error_response(
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"error": "scheduler shutting down"})),
-        )
-            .into_response();
+            "server_error",
+            "scheduler shutting down",
+        );
     }
 
     if !req.stream {
@@ -788,29 +851,31 @@ async fn chat_completions(
                     .into_response();
                 }
                 JobEvent::Error(err) => {
-                    return (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        Json(serde_json::json!({"error": err})),
-                    )
-                        .into_response();
+                    let (st, ty) = if is_client_error_message(&err) {
+                        (StatusCode::BAD_REQUEST, "invalid_request_error")
+                    } else {
+                        (StatusCode::INTERNAL_SERVER_ERROR, "server_error")
+                    };
+                    return openai_error_response(st, ty, err);
                 }
             }
         }
-        return (
+        return openai_error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": "scheduler closed channel unexpectedly"})),
-        )
-            .into_response();
+            "server_error",
+            "scheduler closed channel unexpectedly",
+        );
     }
 
     // Streaming SSE path (concurrent, cancellation-safe!)
     let (sse_tx, sse_rx) = mpsc::channel::<Result<Event, Infallible>>(128);
     tokio::spawn(async move {
         let _cancel_guard = CancelOnDrop::new(cancel);
+        let mut sent_role = false;
         while let Some(ev) = event_rx.recv().await {
             match ev {
                 JobEvent::Delta { delta, logprobs } => {
-                    let delta_json = match delta {
+                    let mut delta_json = match delta {
                         StreamDelta::Reasoning(s) => serde_json::json!({ "reasoning_content": s }),
                         StreamDelta::Content(s) => serde_json::json!({ "content": s }),
                         StreamDelta::ToolCall { index, id, name, arguments } => {
@@ -835,6 +900,12 @@ async fn chat_completions(
                             serde_json::json!({ "tool_calls": [tc] })
                         }
                     };
+                    if !sent_role {
+                        if let Some(obj) = delta_json.as_object_mut() {
+                            obj.insert("role".to_string(), serde_json::json!("assistant"));
+                        }
+                        sent_role = true;
+                    }
                     let mut choice = serde_json::json!({
                         "index": 0,
                         "delta": delta_json,
@@ -1070,13 +1141,24 @@ async fn main() -> Result<()> {
         .ok()
         .filter(|s| !s.trim().is_empty());
 
+    let (video_patch_hw, video_max_frame_tokens, video_max_frames_cap) = engine
+        .vision
+        .as_ref()
+        .map(|v| v.video_grid_params())
+        .unwrap_or((56, 112, args.video_max_frames));
     let ingest_cfg = IngestConfig {
         pdf_max_pages: args.pdf_max_pages,
         pdf_dpi: args.pdf_dpi,
+        video_max_frames: args.video_max_frames.min(video_max_frames_cap),
+        video_fps: args.video_fps,
+        video_scene_threshold: args.video_scene_threshold,
+        video_patch_hw,
+        video_max_frame_tokens,
         stt_url: stt_url.clone(),
         stt_api_key: stt_api_key.clone(),
         stt_model: stt_model.clone(),
         stt_language: stt_language.clone(),
+        tokenizer: Arc::clone(&engine.tokenizer),
     };
     let ingest_sem = Arc::new(Semaphore::new(4));
 
@@ -1161,5 +1243,17 @@ mod tests {
         assert!(!resolve_exact_prefill(false, false, Some("false")));
         assert!(resolve_exact_prefill(false, false, Some("1")));
         assert!(resolve_exact_prefill(true, true, Some("0")));
+    }
+
+    #[test]
+    fn is_ha_model_only_matches_exact_ha_or_suffix() {
+        assert!(is_ha_model("ha"));
+        assert!(is_ha_model("local/ha"));
+        assert!(is_ha_model("muse-glimmer-ha"));
+        assert!(is_ha_model("local/ambrose-ha"));
+        assert!(!is_ha_model("chat"));
+        assert!(!is_ha_model("haiku"));
+        assert!(!is_ha_model("alpha-model"));
+        assert!(!is_ha_model("muse-glimmer-1.5"));
     }
 }

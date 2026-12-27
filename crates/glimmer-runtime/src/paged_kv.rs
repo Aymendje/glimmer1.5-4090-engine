@@ -132,15 +132,23 @@ impl OffloadedBuf {
         Ok(())
     }
 
-    /// Materialize back into a pinned DDR4 buffer (deleting the temporary NVMe file if spilled).
+    /// Materialize back into a pinned DDR4 buffer (always deleting the temporary NVMe file, even on error).
     pub fn into_pinned(mut self) -> Result<PinnedHostBuf> {
         match self.0.take() {
             Some(OffloadedInner::Pinned(b)) => Ok(b),
             Some(OffloadedInner::Nvme { path, len }) => {
+                struct RemoveOnDrop(PathBuf);
+                impl Drop for RemoveOnDrop {
+                    fn drop(&mut self) {
+                        if !self.0.as_os_str().is_empty() {
+                            let _ = std::fs::remove_file(&self.0);
+                        }
+                    }
+                }
+                let _cleanup = RemoveOnDrop(path.clone());
                 let mut buf = PinnedHostBuf::alloc(len)?;
                 let mut f = std::fs::File::open(&path)?;
                 f.read_exact(buf.as_mut_slice())?;
-                let _ = std::fs::remove_file(&path);
                 Ok(buf)
             }
             None => bail!("OffloadedBuf already consumed"),
@@ -223,7 +231,7 @@ impl PagedKvPool {
             radix: HashMap::new(),
             free_swa_slots,
             swa_snapshots: HashMap::new(),
-            max_swa_snapshots: 32, // up to ~3.1 GiB F16 or ~1.6 GiB Q8 in 128 GiB DDR4 RAM
+            max_swa_snapshots: 48, // up to ~4.6 GiB F16 in 128 GiB DDR4 RAM (holds sys-boundary + prompt-end + reply-end!)
         }
     }
 
@@ -275,6 +283,48 @@ impl PagedKvPool {
 
     pub fn cached_radix_pages(&self) -> usize {
         self.radix.len()
+    }
+
+    /// True if an exact-length SWA snapshot with matching `(end_hash, prefix_len, abl_on)` already exists.
+    pub fn has_exact_swa_snapshot(
+        &self,
+        tokens: &[u32],
+        media_spans: &[MediaSpanIdentity],
+        abl_on: bool,
+    ) -> bool {
+        let n_full = tokens.len() / PAGE_SIZE;
+        if n_full == 0 {
+            return false;
+        }
+        let prefix_len = n_full * PAGE_SIZE;
+        let clamped: Vec<MediaSpanIdentity> = media_spans
+            .iter()
+            .copied()
+            .filter(|m| m.start_pos < prefix_len)
+            .collect();
+        let hashes = compute_page_hashes_ex(&tokens[..prefix_len], &clamped, abl_on);
+        let Some(&end_h) = hashes.last() else { return false };
+        self.swa_snapshots
+            .get(&(end_h, prefix_len))
+            .is_some_and(|s| s.abl_on == abl_on)
+    }
+
+    /// Evict any SWA ring snapshot whose underlying Global Radix pages have been evicted from `self.radix`,
+    /// returning their pinned DDR4 buffers so the caller can recycle them back into `swa_pinned_pool`.
+    pub fn prune_orphaned_swa_snapshots(&mut self) -> Vec<PinnedHostBuf> {
+        let dead_keys: Vec<(u64, usize)> = self
+            .swa_snapshots
+            .iter()
+            .filter(|(_, snap)| !snap.page_hashes.iter().all(|h| self.radix.contains_key(h)))
+            .map(|(k, _)| *k)
+            .collect();
+        let mut freed = Vec::with_capacity(dead_keys.len());
+        for k in dead_keys {
+            if let Some(old) = self.swa_snapshots.remove(&k) {
+                freed.push(old.swa_pinned);
+            }
+        }
+        freed
     }
 
     /// Clear `live_gpu_slot` on any snapshot referencing `slot` (MUST be called before writing new tokens to `slot`!).
