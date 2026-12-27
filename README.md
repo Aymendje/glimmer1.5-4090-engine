@@ -4,7 +4,7 @@ A dedicated, from-scratch **Rust + `sm_89` CUDA** inference engine built specifi
 
 No multi-GPU, multi-architecture, or generic backend abstraction layers — every CUDA kernel, hybrid KV layout, speculative drafter op, and PCIe DMA path is tuned specifically for AD102 (`sm_89`) and Muse Glimmer 1.5's exact architecture (`52L = 39 SWA + 13 Global NoPE`, `d=6656`, `ff=19968`, `GQA 32:2`, `D=128`, native **1,048,576-token** context, plus 5-layer DFlash 2 drafter and 50-layer ViT vision/video encoder).
 
-For a complete deep-dive into every kernel, VRAM/DDR4 memory layout, DDTree verification algorithm, paged SWA reuse invariant, and rejected experiments, see **[ARCHITECTURE.md](ARCHITECTURE.md)**.
+For a complete technical blueprint of every kernel, memory layout, speculative decoding algorithm, KV cache invariant, and security control, see **[ARCHITECTURE.md](ARCHITECTURE.md)**. For the full chronological benchmark ledger, rejected experiments, research paper survey, and audit resolution matrix, see **[OPTIMIZATION_AND_LITERATURE.md](OPTIMIZATION_AND_LITERATURE.md)**.
 
 ---
 
@@ -59,13 +59,16 @@ Measured on an RTX 4090 (`24 GiB` GDDR6X, PCIe 4.0 x16) + DDR4 host running **Mu
 glimmer1.5-4090-engine/
 ├── Cargo.toml
 ├── Dockerfile                          # Multi-stage CUDA 13.5 runtime image
-├── docker-compose.yml                  # Standalone RTX 4090 deployment
+├── docker-compose.yml                  # Standalone RTX 4090 deployment (`stop_grace_period: 30s`)
+├── README.md                           # Quickstart, capabilities, and configuration
+├── ARCHITECTURE.md                     # Kernels, VRAM/DDR4 layout, KV invariants, and security model
+├── OPTIMIZATION_AND_LITERATURE.md      # Chronological A/B ledger, rejected ideas, literature survey & audit tracker
 ├── scripts/
 │   └── glimmer_stream_client.py        # Zero-dependency screen/RTSP push streaming CLI
 └── crates/
     ├── glimmer-core/                   # Pure Rust (tokenizer, UTF-8 stream parser, EXL3/GGUF mmap, JSON/ATEM FSMs)
     ├── glimmer-cuda/                   # Hand-tuned sm_89 CUDA kernels + Rust FFI
-    ├── glimmer-runtime/                # Engine orchestration, DFlash 2 + DDTree, paged KV, 50L ViT, ABL2
+    ├── glimmer-runtime/                # Engine orchestration, DFlash 2 + DDTree + suffix grafting, paged KV, 50L ViT, ABL2
     ├── glimmer-server/                 # Axum OpenAI HTTP/SSE server + continuous batch scheduler + WS/HTTP vision streams
     ├── glimmer-cli/                    # CLI chat, parity suite, and long-context benchmark runner
     └── glimmer-bench/                  # RTX 4090 roofline and kernel parity microbenchmarks
@@ -127,16 +130,28 @@ python3 scripts/glimmer_stream_client.py \
 | `GLIMMER_MODEL_NAME` / `--model-name` | `muse-glimmer-1.5` | Advertised model ID in `/v1/models` and `/health` |
 | `GLIMMER_SWA_Q8` / `--swa-q8` | `0` (FP16) | Keep `0` for full FP16 SWA quality; `1` enables Q8_0 SWA rings |
 | `GLIMMER_EXACT_PREFILL` / `--exact-prefill` | `1` (FP16) | Exact FP16 FFN prefill (set `0` for INT8 prefill) |
+| `GLIMMER_PAUSED_DDR4_MAX_MB` / `--paused-ddr4-max-mb` | `49152` | Pinned DDR4 budget (MiB) for paused jobs before NVMe Tier-2 spill |
 | `GLIMMER_DFLASH_TREE` | `1` | Enable DDTree branching speculative decoding |
 | `GLIMMER_DFLASH_TREE_BRANCH` | `4` | DDTree branch factor (`1..=16`) |
+| `GLIMMER_TREE_GREEDY_SCALE` / `GLIMMER_TREE_SAMPLE_MULT` | `0.50` / `1.0` | DDTree logit calibration for greedy / sampled drafting |
 | `GLIMMER_SUFFIX_DRAFT` | `1` | Enable SWA-aware Suffix-Retrieval Grafting (`>= 6` tok outside SWA, `>= 12` inside) |
-| `GLIMMER_ADAPTIVE_SPEC` | `1` | Auto-throttle speculation when acceptance drops |
+| `GLIMMER_DRAFT_VOCAB` / `--draft-vocab` | `0` (full) | Optional permuted draft vocab shortlist (`0` = full `202,048` vocab) |
+| `GLIMMER_ADAPTIVE_SPEC` | `1` | Auto-throttle speculation when rolling yield drops below `1.10 tok/step` |
+| `GLIMMER_LOG_TOP16_COVERAGE` | `0` | Diagnostic logging of rejected-target top-16 drafter coverage |
 | `GLIMMER_EXL3_BM32` | `1` | Enable specialized `BM=32` short-prefill EXL3 GEMM |
-| `GLIMMER_VISION_CACHE_MB` | `2048` | Host RAM LRU cache for encoded images/PDF pages/video frames |
-| `GLIMMER_API_KEY` / `--api-key` | *(unset)* | Optional Bearer auth key protecting `/v1/*` (and stream fallback) |
+| `GLIMMER_VISION_CACHE_MB` / `--vision-cache-mb` | `2048` | Host RAM LRU cache for encoded images/PDF pages/video frames |
+| `GLIMMER_API_KEY` / `--api-key` | *(unset)* | Optional constant-time Bearer auth key protecting `/v1/*` (and stream fallback) |
 | `GLIMMER_ALLOW_PRIVATE_MEDIA_URLS` | `0` | Opt-in to allow fetching private/LAN/loopback HTTP(S) media URLs |
+| `GLIMMER_STREAM_MAX_SESSIONS` | `16` | Maximum concurrent active `/v1/stream/vision` sessions (`1..=64`) |
 | `GLIMMER_STREAM_API_KEY` | *(unset)* | Optional dedicated Bearer auth token for `/v1/stream/vision` endpoints |
 | `GLIMMER_STT_URL` / `GLIMMER_STT_API_KEY` | *(unset)* | Optional OpenAI-compatible Whisper/STT endpoint for audio tracks |
+
+### Security & Operational Defaults (`v2.15.0`)
+- **SSRF Protection**: Remote `http(s)://` media URLs are resolved, checked against private/loopback/link-local/metadata/CGNAT/ULA/IPv4-mapped-IPv6 ranges, DNS-pinned via `--resolve`, and manually re-validated across up to 5 redirects unless `GLIMMER_ALLOW_PRIVATE_MEDIA_URLS=1`.
+- **Archive & Upload Bounds**: Office `.docx`/`.xlsx`/`.pptx` extraction validates entry paths against zip-slip traversal, caps decompression at `16 MiB`/entry and `32 MiB`/archive, and uses a pure character-level tag stripper (zero DTD/XXE/XInclude surface). Request bodies cap at `128 MiB` and vision stream frames at `16 MiB`.
+- **Auth & Default Headers**: Setting `GLIMMER_API_KEY` enforces constant-time Bearer auth across `/v1/chat/completions`, `/v1/models`, and `/v1/stream/vision/*`. All HTTP responses include `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `Permissions-Policy`, and `Cache-Control: no-store`.
+- **Liveness & Graceful Shutdown**: `/health` returns `503` if the scheduler thread panics or stalls busy for `>120 s`; SIGTERM waits up to `20 s` for warm KV snapshot persistence inside Compose's `stop_grace_period: 30s`.
+- **Verification**: `46/46` workspace unit tests (`glimmer-core` 23, `glimmer-runtime` 14, `glimmer-server` 9) run automatically inside the Docker builder stage with `0` compiler warnings.
 
 ---
 
