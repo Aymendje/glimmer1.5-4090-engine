@@ -1,0 +1,34 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/glimmer-core",
+    "crates/glimmer-cuda",
+    "crates/glimmer-bench",
+    "crates/glimmer-runtime",
+    "crates/glimmer-cli",
+    "crates/glimmer-server",
+]
+
+[workspace.package]
+version = "2.11.1"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+anyhow = "1.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+clap = { version = "4.5", features = ["derive"] }
+memmap2 = "0.9"
+fancy-regex = "0.14"
+tokio = { version = "1.44", features = ["rt-multi-thread", "macros", "sync", "signal", "time"] }
+axum = { version = "0.8", features = ["ws"] }
+futures-util = "0.3"
+tokio-stream = "0.1"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
+base64 = "0.22"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

@@ -1,0 +1,2075 @@
+use crate::weights::ModelWeights;
+use anyhow::{bail, ensure, Context, Result};
+use glimmer_core::gguf::{dequantize_slice, f16_bits_to_f32, GgmlType, GgufFile, GgufValue};
+use glimmer_cuda::runtime::{
+    rt_add_f32, rt_batch_top16, rt_dflash_attn_noncausal_batched, rt_dflash_attn_noncausal_slot,
+    rt_dflash_compact_taps, rt_dflash_conv, rt_dflash_conv_batched, rt_dflash_copy_tap,
+    rt_dflash_qk_norm_rope_neox, rt_dflash_qk_norm_rope_neox_batched,
+    rt_dflash_ring_append_batched, rt_dflash_ring_append_slot, rt_f16_linear, rt_q2k_linear_xoff,
+    rt_q3k_linear_xoff, rt_q4k_linear_xoff, rt_q6k_gemm_m16_sub, rt_repack_kquant, rt_rmsnorm,
+    rt_swiglu, CublasHandle, CudaEvent, CudaGraphExec, CudaStream, GpuBuf, PinnedHostBuf,
+};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+pub const MAX_DFLASH_SLOTS: usize = 4;
+
+/// One node in a DFlash 2 DDTree (<=16 nodes in topological order: `parent < node_idx` always!).
+#[derive(Debug, Clone)]
+pub struct DraftTreeNode {
+    pub token: u32,
+    pub parent: i32,
+    pub depth: u32,
+    pub anc_mask: u32,
+    pub children: Vec<usize>,
+    pub score: f32,
+}
+
+/// Complete 1..=16-node DFlash 2 DDTree ready for single-pass tree verification on the target model!
+#[derive(Debug, Clone)]
+pub struct DraftTree {
+    pub nodes: Vec<DraftTreeNode>,
+    pub depths: [i32; 16],
+    pub masks: [u32; 16],
+}
+
+/// One drafted position from DFlash 2's bilinear selector, carrying its exact top-16 proposal
+/// distribution `q_probs` for mathematically lossless speculative rejection sampling when `temp > 0`!
+#[derive(Debug, Clone, Copy)]
+pub struct DraftProposal {
+    pub token: u32,
+    pub cand_ids: [u32; 16],
+    pub q_probs: [f32; 16],
+}
+
+impl DraftProposal {
+    #[inline]
+    pub fn q_prob(&self, tok: u32) -> f32 {
+        for j in 0..16 {
+            if self.cand_ids[j] == tok {
+                return self.q_probs[j];
+            }
+        }
+        0.0
+    }
+}
+
+fn dflash_xorshift64(state: &mut u64) -> f64 {
+    let mut x = *state;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    *state = x;
+    (x >> 11) as f64 / ((1u64 << 53) as f64)
+}
+
+pub enum DrafterLinear {
+    Q2K { data: GpuBuf, k: usize, n: usize },
+    Q3K { data: GpuBuf, k: usize, n: usize },
+    Q4K { data: GpuBuf, k: usize, n: usize },
+    Fp16 { data: GpuBuf, k: usize, n: usize },
+}
+
+impl DrafterLinear {
+    fn vram_bytes(&self) -> usize {
+        match self {
+            Self::Q2K { data, .. }
+            | Self::Q3K { data, .. }
+            | Self::Q4K { data, .. }
+            | Self::Fp16 { data, .. } => data.len_bytes(),
+        }
+    }
+
+    #[inline]
+    fn is_kquant(&self) -> bool {
+        matches!(self, Self::Q2K { .. } | Self::Q3K { .. } | Self::Q4K { .. })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_xoff(
+        &self,
+        stream: &CudaStream,
+        cublas: &CublasHandle,
+        x: &GpuBuf,
+        y: &GpuBuf,
+        ws_w16: &GpuBuf,
+        ws_x16: &GpuBuf,
+        ws_x16_off: usize,
+        m: i32,
+    ) -> Result<()> {
+        match self {
+            Self::Q2K { data, k, n } => {
+                rt_q2k_linear_xoff(stream, cublas, x, data, y, ws_w16, ws_x16, ws_x16_off, m, *k as i32, *n as i32)
+            }
+            Self::Q3K { data, k, n } => {
+                rt_q3k_linear_xoff(stream, cublas, x, data, y, ws_w16, ws_x16, ws_x16_off, m, *k as i32, *n as i32)
+            }
+            Self::Q4K { data, k, n } => {
+                rt_q4k_linear_xoff(stream, cublas, x, data, y, ws_w16, ws_x16, ws_x16_off, m, *k as i32, *n as i32)
+            }
+            Self::Fp16 { data, k, n } => {
+                rt_f16_linear(stream, cublas, x, data, y, ws_x16, m, *k as i32, *n as i32)
+            }
+        }
+    }
+
+    fn run(
+        &self,
+        stream: &CudaStream,
+        cublas: &CublasHandle,
+        x: &GpuBuf,
+        y: &GpuBuf,
+        ws_w16: &GpuBuf,
+        ws_x16: &GpuBuf,
+        m: i32,
+    ) -> Result<()> {
+        self.run_xoff(stream, cublas, x, y, ws_w16, ws_x16, 0, m)
+    }
+}
+
+pub struct DrafterLayer {
+    pub attn_norm: GpuBuf,
+    pub aconv_base: GpuBuf,
+    pub aconv_proj: DrafterLinear,
+    pub wq: DrafterLinear,
+    pub wk: DrafterLinear,
+    pub wv: DrafterLinear,
+    pub wo: DrafterLinear,
+    pub q_norm: GpuBuf,
+    pub k_norm: GpuBuf,
+
+    pub ffn_norm: GpuBuf,
+    pub fconv_base: GpuBuf,
+    pub fconv_proj: DrafterLinear,
+    pub ffn_gate: DrafterLinear,
+    pub ffn_up: DrafterLinear,
+    pub ffn_down: DrafterLinear,
+
+    // F16 SWA KV ring buffer: [8 KV heads, ring_size, 128] (~20 MiB per layer -> 100 MiB total!)
+    pub k_ring: GpuBuf,
+    pub v_ring: GpuBuf,
+}
+
+pub struct DFlash2Drafter {
+    /// Kept mmap'd in host RAM so the 197 MiB BF16 selector_predecessor/successor tables stay off VRAM!
+    gguf: GgufFile,
+    pub n_layers: usize,
+    pub d_model: usize,
+    pub d_ff: usize,
+    pub n_q_heads: usize,
+    pub n_kv_heads: usize,
+    pub head_dim: usize,
+    pub block_size: usize,
+    pub conv_groups: usize,
+    pub rank: usize,
+    pub top_k: usize,
+    pub swa_window: usize,
+    pub ring_size: usize,
+    pub max_slots: usize,
+    pub rope_base: f32,
+    pub eps: f32,
+    pub mask_token_id: u32,
+    pub target_layers: Vec<usize>,
+
+    pub fc: DrafterLinear,
+    pub enc_norm: GpuBuf,
+    pub out_norm: GpuBuf,
+    pub sel_h: DrafterLinear,
+    pub layers: Vec<DrafterLayer>,
+
+    // Pre-allocated drafter scratch buffers
+    pub ws_taps: GpuBuf,     // [ubatch, 5 * d_model] f32 (~65 MiB)
+    ws_x16: GpuBuf,          // [ubatch, 5 * d_model] fp16 (~32.5 MiB)
+    ws_enc: GpuBuf,          // [ubatch, d_model] f32
+    ws_inj_k: GpuBuf,        // [ubatch, 1024] f32
+    ws_inj_v: GpuBuf,        // [ubatch, 1024] f32
+
+    // Block draft scratch (B = 16)
+    ws_cur: GpuBuf,          // [16, d_model] f32
+    ws_norm: GpuBuf,         // [16, d_model] f32
+    ws_conv: GpuBuf,         // [16, d_model] f32
+    ws_dyn: GpuBuf,          // [16, 1664] f32
+    ws_q: GpuBuf,            // [16, 4096] f32
+    ws_k: GpuBuf,            // [16, 1024] f32
+    ws_v: GpuBuf,            // [16, 1024] f32
+    ws_attn_o: GpuBuf,       // [16, 4096] f32
+    ws_branch: GpuBuf,       // [16, d_model] f32
+    ws_ffn_g: GpuBuf,        // [16, d_ff] f32
+    ws_ffn_u: GpuBuf,        // [16, d_ff] f32
+    ws_offer_hid: GpuBuf,    // [15, d_model] f32
+    ws_gate: GpuBuf,         // [15, 256] f32
+    ws_top_ids: GpuBuf,      // [15, 16] u32
+    ws_top_vals: GpuBuf,     // [15, 16] f32
+    ws_top_tmp: GpuBuf,      // 2-stage Split-V top-16 scratch (64 KB)
+    d_base_pos: GpuBuf,      // 1 x i32 (for draft CUDA Graph dynamic position!)
+    d_inj_pos: GpuBuf,       // 1 x i32 (for inject_taps CUDA Graph dynamic position!)
+    d_batch_row_pos: GpuBuf,      // 16 x i32 per-row RoPE/append positions for single-pass B=2..4!
+    d_batch_row_df_slots: GpuBuf, // 16 x i32 per-row drafter ring slot for single-pass B=2..4 inject!
+    d_batch_seq_df_slots: GpuBuf, // 4 x i32 per-seq drafter ring slot for single-pass B=2..4 draft!
+    d_batch_seq_base_pos: GpuBuf, // 4 x i32 per-seq base_pos for single-pass B=2..4 draft!
+    ws_taps_stage: GpuBuf,   // [16, 5 * d_model] f32 staging for per-sequence slice inject in B=2..4!
+    draft_graphs: HashMap<(usize, usize), CudaGraphExec>,         // (df_slot, offer)
+    inject_graphs: HashMap<(usize, usize), CudaGraphExec>,        // (df_slot, seq_len)
+    inject_slice_graphs: HashMap<(usize, usize), CudaGraphExec>,  // (df_slot, seq_len) from ws_taps_stage
+    draft_batched_graphs: HashMap<(usize, usize), CudaGraphExec>, // (n_seqs, seq_len) single-pass B=2..4 draft!
+    inject_batched_graph: Option<CudaGraphExec>,                  // single-pass M=16 B=2..4 tap inject!
+    aux_streams: [CudaStream; 2],
+    ev_fork: CudaEvent,
+    ev_j1: CudaEvent,
+    ev_j2: CudaEvent,
+
+    host_emb: Vec<f32>,
+    cached_mask_emb: Vec<f32>,
+    sel_pred_span: (GgmlType, usize, usize, usize),
+    sel_succ_span: (GgmlType, usize, usize, usize),
+    host_prev: Vec<f32>,
+    host_next: Vec<f32>,
+    host_gate: Vec<f32>,
+    host_ids: Vec<u32>,
+    host_vals: Vec<f32>,
+
+    pub total_vram_bytes: usize,
+}
+
+fn find_dflash_gguf(model_dir: &Path) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(model_dir).ok()?;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_file() {
+            let name = entry.file_name().to_string_lossy().to_lowercase();
+            if name.ends_with(".gguf") && name.contains("dflash") {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+fn load_drafter_linear(
+    gguf: &GgufFile,
+    name: &str,
+    expected_k: usize,
+    expected_n: usize,
+    stream: &CudaStream,
+) -> Result<DrafterLinear> {
+    let (info, raw) = gguf.tensor_bytes(name)?;
+    ensure!(
+        info.dims.len() == 2 && info.dims[0] as usize == expected_k && info.dims[1] as usize == expected_n,
+        "DFlash {name} shape mismatch: got {:?}, expected [{expected_k}, {expected_n}]",
+        info.dims
+    );
+    let repack = |qtype: i32| -> Result<GpuBuf> {
+        ensure!(expected_n % 8 == 0 && expected_k % 256 == 0, "DFlash {name} K-quant dims not aligned");
+        let raw_gpu = GpuBuf::from_bytes(raw, stream)?;
+        let dst = GpuBuf::alloc(raw.len())?;
+        rt_repack_kquant(stream, &raw_gpu, &dst, expected_n as i32, (expected_k / 256) as i32, qtype)?;
+        stream.sync()?;
+        drop(raw_gpu);
+        Ok(dst)
+    };
+    Ok(match info.dtype {
+        GgmlType::Q2K => DrafterLinear::Q2K {
+            data: repack(2)?,
+            k: expected_k,
+            n: expected_n,
+        },
+        GgmlType::Q3K => DrafterLinear::Q3K {
+            data: repack(3)?,
+            k: expected_k,
+            n: expected_n,
+        },
+        GgmlType::Q4K => DrafterLinear::Q4K {
+            data: repack(4)?,
+            k: expected_k,
+            n: expected_n,
+        },
+        _ => {
+            let f16_bits = gguf.read_f16_bits_vec(name)?;
+            DrafterLinear::Fp16 {
+                data: GpuBuf::from_u16(&f16_bits, stream)?,
+                k: expected_k,
+                n: expected_n,
+            }
+        }
+    })
+}
+
+fn load_f32_gpu(gguf: &GgufFile, name: &str, stream: &CudaStream) -> Result<GpuBuf> {
+    let v = gguf.read_f32_vec(name)?;
+    GpuBuf::from_f32(&v, stream)
+}
+
+impl DFlash2Drafter {
+    pub fn try_load(model_dir: &Path, ubatch: usize, stream: &CudaStream) -> Result<Option<Self>> {
+        let Some(path) = find_dflash_gguf(model_dir) else {
+            return Ok(None);
+        };
+        let t0 = Instant::now();
+        let gguf = GgufFile::open(&path)?;
+
+        let get_u32 = |k: &str, fb: usize| -> usize {
+            match gguf.kv.get(k) {
+                Some(GgufValue::U32(v)) => *v as usize,
+                Some(GgufValue::I32(v)) => *v as usize,
+                _ => fb,
+            }
+        };
+        let get_f32 = |k: &str, fb: f32| -> f32 {
+            match gguf.kv.get(k) {
+                Some(GgufValue::F32(v)) => *v,
+                Some(GgufValue::F64(v)) => *v as f32,
+                _ => fb,
+            }
+        };
+
+        let n_layers = get_u32("dflash.block_count", 5);
+        let d_model = get_u32("dflash.embedding_length", 6656);
+        let d_ff = get_u32("dflash.feed_forward_length", 19968);
+        let n_q_heads = get_u32("dflash.attention.head_count", 32);
+        let n_kv_heads = get_u32("dflash.attention.head_count_kv", 8);
+        let head_dim = get_u32("dflash.attention.key_length", 128);
+        let block_size = get_u32("dflash.block_size", 16);
+        let conv_group_size = get_u32("dflash.conv_group_size", 16);
+        let conv_groups = d_model / conv_group_size;
+        let rank = get_u32("dflash.selector_rank", 256);
+        let top_k = get_u32("dflash.selector_top_k", 16);
+        let swa_window = get_u32("dflash.attention.sliding_window", 2048);
+        let inj_cap = ubatch.min(512);
+        let ring_size = swa_window + inj_cap; // Always 2560 (inject_taps_slot sub-chunks >512 cleanly!)
+        let rope_base = get_f32("dflash.rope.freq_base", 500_000.0);
+        let eps = get_f32("dflash.attention.layer_norm_rms_epsilon", 1e-5);
+        let mask_token_id = get_u32("tokenizer.ggml.mask_token_id", 201818) as u32;
+
+        let target_layers: Vec<usize> = match gguf.kv.get("dflash.target_layers") {
+            Some(GgufValue::I32Array(v)) => v.iter().map(|&x| x as usize).collect(),
+            _ => vec![2, 14, 26, 38, 50],
+        };
+        let n_taps = target_layers.len();
+        ensure!(n_kv_heads == 8 && head_dim == 128 && block_size == 16 && top_k == 16);
+
+        let mut vram = 0usize;
+        let fc = load_drafter_linear(&gguf, "fc.weight", n_taps * d_model, d_model, stream)?;
+        let enc_norm = load_f32_gpu(&gguf, "enc.output_norm.weight", stream)?;
+        let out_norm = load_f32_gpu(&gguf, "output_norm.weight", stream)?;
+        let sel_h = load_drafter_linear(&gguf, "selector_hidden.weight", d_model, rank, stream)?;
+        vram += fc.vram_bytes() + enc_norm.len_bytes() + out_norm.len_bytes() + sel_h.vram_bytes();
+
+        let q_dim = n_q_heads * head_dim;
+        let kv_dim = n_kv_heads * head_dim;
+        let max_slots = MAX_DFLASH_SLOTS;
+        let ring_half_bytes = n_kv_heads * ring_size * head_dim * 2;
+        let ring_pool_half_bytes = ring_half_bytes * max_slots;
+
+        let mut layers = Vec::with_capacity(n_layers);
+        for il in 0..n_layers {
+            let attn_norm = load_f32_gpu(&gguf, &format!("blk.{il}.attn_norm.weight"), stream)?;
+            let aconv_base = load_f32_gpu(&gguf, &format!("blk.{il}.attn_conv_base"), stream)?;
+            let aconv_proj = load_drafter_linear(&gguf, &format!("blk.{il}.attn_conv_proj.weight"), d_model, 4 * conv_groups, stream)?;
+            let wq = load_drafter_linear(&gguf, &format!("blk.{il}.attn_q.weight"), d_model, q_dim, stream)?;
+            let wk = load_drafter_linear(&gguf, &format!("blk.{il}.attn_k.weight"), d_model, kv_dim, stream)?;
+            let wv = load_drafter_linear(&gguf, &format!("blk.{il}.attn_v.weight"), d_model, kv_dim, stream)?;
+            let wo = load_drafter_linear(&gguf, &format!("blk.{il}.attn_output.weight"), q_dim, d_model, stream)?;
+            let q_norm = load_f32_gpu(&gguf, &format!("blk.{il}.attn_q_norm.weight"), stream)?;
+            let k_norm = load_f32_gpu(&gguf, &format!("blk.{il}.attn_k_norm.weight"), stream)?;
+
+            let ffn_norm = load_f32_gpu(&gguf, &format!("blk.{il}.ffn_norm.weight"), stream)?;
+            let fconv_base = load_f32_gpu(&gguf, &format!("blk.{il}.ffn_conv_base"), stream)?;
+            let fconv_proj = load_drafter_linear(&gguf, &format!("blk.{il}.ffn_conv_proj.weight"), d_model, 4 * conv_groups, stream)?;
+            let ffn_gate = load_drafter_linear(&gguf, &format!("blk.{il}.ffn_gate.weight"), d_model, d_ff, stream)?;
+            let ffn_up = load_drafter_linear(&gguf, &format!("blk.{il}.ffn_up.weight"), d_model, d_ff, stream)?;
+            let ffn_down = load_drafter_linear(&gguf, &format!("blk.{il}.ffn_down.weight"), d_ff, d_model, stream)?;
+
+            let k_ring = GpuBuf::alloc(ring_pool_half_bytes)?;
+            let v_ring = GpuBuf::alloc(ring_pool_half_bytes)?;
+
+            vram += attn_norm.len_bytes()
+                + aconv_base.len_bytes()
+                + aconv_proj.vram_bytes()
+                + wq.vram_bytes()
+                + wk.vram_bytes()
+                + wv.vram_bytes()
+                + wo.vram_bytes()
+                + q_norm.len_bytes()
+                + k_norm.len_bytes()
+                + ffn_norm.len_bytes()
+                + fconv_base.len_bytes()
+                + fconv_proj.vram_bytes()
+                + ffn_gate.vram_bytes()
+                + ffn_up.vram_bytes()
+                + ffn_down.vram_bytes()
+                + k_ring.len_bytes()
+                + v_ring.len_bytes();
+
+            layers.push(DrafterLayer {
+                attn_norm,
+                aconv_base,
+                aconv_proj,
+                wq,
+                wk,
+                wv,
+                wo,
+                q_norm,
+                k_norm,
+                ffn_norm,
+                fconv_base,
+                fconv_proj,
+                ffn_gate,
+                ffn_up,
+                ffn_down,
+                k_ring,
+                v_ring,
+            });
+        }
+
+        // Pre-allocate scratch buffers (inject scratch capped at 512 tokens -> saves ~50 MiB at ubatch=1024!)
+        let ws_taps = GpuBuf::alloc(ubatch * n_taps * d_model * 4)?;
+        let ws_x16 = GpuBuf::alloc(inj_cap * n_taps * d_model * 2)?;
+        let ws_enc = GpuBuf::alloc(inj_cap * d_model * 4)?;
+        let ws_inj_k = GpuBuf::alloc(inj_cap * kv_dim * 4)?;
+        let ws_inj_v = GpuBuf::alloc(inj_cap * kv_dim * 4)?;
+
+        let ws_cur = GpuBuf::alloc(block_size * d_model * 4)?;
+        let ws_norm = GpuBuf::alloc(block_size * d_model * 4)?;
+        let ws_conv = GpuBuf::alloc(block_size * d_model * 4)?;
+        let ws_dyn = GpuBuf::alloc(block_size * 4 * conv_groups * 4)?;
+        let ws_q = GpuBuf::alloc(block_size * q_dim * 4)?;
+        let ws_k = GpuBuf::alloc(block_size * kv_dim * 4)?;
+        let ws_v = GpuBuf::alloc(block_size * kv_dim * 4)?;
+        let ws_attn_o = GpuBuf::alloc(block_size * q_dim * 4)?;
+        let ws_branch = GpuBuf::alloc(block_size * d_model * 4)?;
+        let ws_ffn_g = GpuBuf::alloc(block_size * d_ff * 4)?;
+        let ws_ffn_u = GpuBuf::alloc(block_size * d_ff * 4)?;
+        let ws_offer_hid = GpuBuf::alloc((block_size - 1) * d_model * 4)?;
+        let ws_gate = GpuBuf::alloc((block_size - 1) * rank * 4)?;
+        let ws_top_ids = GpuBuf::alloc((block_size - 1) * top_k * 4)?;
+        let ws_top_vals = GpuBuf::alloc((block_size - 1) * top_k * 4)?;
+        let ws_top_tmp = GpuBuf::alloc((block_size - 1) * 16 * top_k * 8)?;
+        let d_base_pos = GpuBuf::alloc(4)?;
+        let d_inj_pos = GpuBuf::alloc(4)?;
+        let d_batch_row_pos = GpuBuf::alloc(16 * 4)?;
+        let d_batch_row_df_slots = GpuBuf::alloc(16 * 4)?;
+        let d_batch_seq_df_slots = GpuBuf::alloc(MAX_DFLASH_SLOTS * 4)?;
+        let d_batch_seq_base_pos = GpuBuf::alloc(MAX_DFLASH_SLOTS * 4)?;
+        let ws_taps_stage = GpuBuf::alloc(block_size * n_taps * d_model * 4)?;
+
+        vram += ws_taps.len_bytes() + ws_x16.len_bytes() + ws_enc.len_bytes() + ws_taps_stage.len_bytes();
+        stream.sync()?;
+
+        let (sp_dt, sp_off, sp_rb, sp_rows, sp_cols) = gguf.tensor_data_span("selector_predecessor.weight")?;
+        let (ss_dt, ss_off, ss_rb, ss_rows, ss_cols) = gguf.tensor_data_span("selector_successor.weight")?;
+        ensure!(sp_cols == rank && ss_cols == rank, "selector table rank mismatch");
+
+        eprintln!(
+            "[glimmer-runtime] Loaded DFlash 2 drafter ({n_layers}L, block={block_size}, slots={max_slots}, taps={target_layers:?}, mask={mask_token_id}) in {:.2}s | VRAM={:.2} GiB (selector 197 MiB in host RAM)",
+            t0.elapsed().as_secs_f64(),
+            vram as f64 / (1024.0 * 1024.0 * 1024.0)
+        );
+
+        Ok(Some(Self {
+            gguf,
+            n_layers,
+            d_model,
+            d_ff,
+            n_q_heads,
+            n_kv_heads,
+            head_dim,
+            block_size,
+            conv_groups,
+            rank,
+            top_k,
+            swa_window,
+            ring_size,
+            max_slots,
+            rope_base,
+            eps,
+            mask_token_id,
+            target_layers,
+            fc,
+            enc_norm,
+            out_norm,
+            sel_h,
+            layers,
+            ws_taps,
+            ws_x16,
+            ws_enc,
+            ws_inj_k,
+            ws_inj_v,
+            ws_cur,
+            ws_norm,
+            ws_conv,
+            ws_dyn,
+            ws_q,
+            ws_k,
+            ws_v,
+            ws_attn_o,
+            ws_branch,
+            ws_ffn_g,
+            ws_ffn_u,
+            ws_offer_hid,
+            ws_gate,
+            ws_top_ids,
+            ws_top_vals,
+            ws_top_tmp,
+            d_base_pos,
+            d_inj_pos,
+            d_batch_row_pos,
+            d_batch_row_df_slots,
+            d_batch_seq_df_slots,
+            d_batch_seq_base_pos,
+            ws_taps_stage,
+            draft_graphs: HashMap::new(),
+            inject_graphs: HashMap::new(),
+            inject_slice_graphs: HashMap::new(),
+            draft_batched_graphs: HashMap::new(),
+            inject_batched_graph: None,
+            aux_streams: [CudaStream::new()?, CudaStream::new()?],
+            ev_fork: CudaEvent::new()?,
+            ev_j1: CudaEvent::new()?,
+            ev_j2: CudaEvent::new()?,
+            host_emb: vec![0.0f32; block_size * d_model],
+            cached_mask_emb: Vec::new(),
+            sel_pred_span: (sp_dt, sp_off, sp_rb, sp_rows),
+            sel_succ_span: (ss_dt, ss_off, ss_rb, ss_rows),
+            host_prev: vec![0.0f32; rank],
+            host_next: vec![0.0f32; rank],
+            host_gate: vec![0.0f32; (block_size - 1) * rank],
+            host_ids: vec![0u32; (block_size - 1) * top_k],
+            host_vals: vec![0.0f32; (block_size - 1) * top_k],
+            total_vram_bytes: vram,
+        }))
+    }
+
+    /// Direct zero-HashMap mmap lookup of `selector_predecessor[prev] * g_row` into `host_prev`.
+    #[inline]
+    fn load_gated_pred(&mut self, prev: u32, g_row: &[f32]) -> Result<()> {
+        let (dt, base, rb, rows) = self.sel_pred_span;
+        let idx = prev as usize;
+        ensure!(idx < rows, "selector_predecessor idx {idx} >= {rows}");
+        let raw = &self.gguf.mmap_bytes()[base + idx * rb..base + (idx + 1) * rb];
+        match dt {
+            GgmlType::Bf16 => {
+                for (r, chunk) in raw.chunks_exact(2).enumerate() {
+                    let bits = u16::from_le_bytes([chunk[0], chunk[1]]);
+                    self.host_prev[r] = f32::from_bits((bits as u32) << 16) * g_row[r];
+                }
+            }
+            GgmlType::F16 => {
+                for (r, chunk) in raw.chunks_exact(2).enumerate() {
+                    let bits = u16::from_le_bytes([chunk[0], chunk[1]]);
+                    self.host_prev[r] = f16_bits_to_f32(bits) * g_row[r];
+                }
+            }
+            GgmlType::F32 => {
+                for (r, chunk) in raw.chunks_exact(4).enumerate() {
+                    self.host_prev[r] = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) * g_row[r];
+                }
+            }
+            _ => {
+                dequantize_slice(dt, raw, &mut self.host_prev)?;
+                for r in 0..self.rank {
+                    self.host_prev[r] *= g_row[r];
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Direct zero-HashMap zero-write dot product `dot(host_prev, selector_successor[cand])`.
+    #[inline]
+    fn dot_succ(&mut self, cand: u32) -> Result<f32> {
+        let (dt, base, rb, rows) = self.sel_succ_span;
+        let idx = cand as usize;
+        ensure!(idx < rows, "selector_successor idx {idx} >= {rows}");
+        let raw = &self.gguf.mmap_bytes()[base + idx * rb..base + (idx + 1) * rb];
+        let mut dot = 0.0f32;
+        match dt {
+            GgmlType::Bf16 => {
+                for (r, chunk) in raw.chunks_exact(2).enumerate() {
+                    let bits = u16::from_le_bytes([chunk[0], chunk[1]]);
+                    dot += self.host_prev[r] * f32::from_bits((bits as u32) << 16);
+                }
+            }
+            GgmlType::F16 => {
+                for (r, chunk) in raw.chunks_exact(2).enumerate() {
+                    let bits = u16::from_le_bytes([chunk[0], chunk[1]]);
+                    dot += self.host_prev[r] * f16_bits_to_f32(bits);
+                }
+            }
+            GgmlType::F32 => {
+                for (r, chunk) in raw.chunks_exact(4).enumerate() {
+                    dot += self.host_prev[r] * f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                }
+            }
+            _ => {
+                dequantize_slice(dt, raw, &mut self.host_next)?;
+                for r in 0..self.rank {
+                    dot += self.host_prev[r] * self.host_next[r];
+                }
+            }
+        }
+        Ok(dot)
+    }
+
+    #[inline]
+    fn ensure_mask_emb(&mut self, weights: &ModelWeights) -> Result<()> {
+        if self.cached_mask_emb.len() != self.d_model {
+            self.cached_mask_emb.resize(self.d_model, 0.0);
+            weights.embed_token_cpu(self.mask_token_id, &mut self.cached_mask_emb)?;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub fn tap_index(&self, target_layer: usize) -> Option<usize> {
+        self.target_layers.iter().position(|&l| l == target_layer)
+    }
+
+    pub fn compact_taps(&self, stream: &CudaStream, d_path: &GpuBuf, n_commit: usize) -> Result<()> {
+        if n_commit <= 1 {
+            return Ok(());
+        }
+        let tap_dim = (self.target_layers.len() * self.d_model) as i32;
+        rt_dflash_compact_taps(stream, &self.ws_taps, d_path, n_commit as i32, tap_dim)
+    }
+
+    pub fn record_tap(&self, stream: &CudaStream, x_res: &GpuBuf, m: usize, tap_idx: usize) -> Result<()> {
+        rt_dflash_copy_tap(
+            stream,
+            x_res,
+            &self.ws_taps,
+            m as i32,
+            self.d_model as i32,
+            self.target_layers.len() as i32,
+            tap_idx as i32,
+        )
+    }
+
+    #[inline]
+    fn ring_slot_half_bytes(&self) -> usize {
+        self.n_kv_heads * self.ring_size * self.head_dim * 2
+    }
+
+    fn record_inject_taps(
+        &self,
+        df_slot: usize,
+        taps_src: &GpuBuf,
+        stream: &CudaStream,
+        cublas: &CublasHandle,
+        start_pos: usize,
+        use_dpos: bool,
+        seq_len: usize,
+        ws_w16: &GpuBuf,
+    ) -> Result<()> {
+        let m = seq_len as i32;
+        let dp = if use_dpos { Some(&self.d_inj_pos) } else { None };
+        let slot_off = df_slot * self.ring_slot_half_bytes();
+        self.fc.run(stream, cublas, taps_src, &self.ws_enc, ws_w16, &self.ws_x16, m)?;
+        rt_rmsnorm(
+            stream,
+            &self.ws_enc,
+            Some(&self.enc_norm),
+            &self.ws_enc,
+            m,
+            self.d_model as i32,
+            self.eps,
+        )?;
+        for layer in &self.layers {
+            if seq_len <= 16 && layer.wv.is_kquant() {
+                self.ev_fork.record(stream)?;
+                self.aux_streams[0].wait_event(&self.ev_fork)?;
+                layer.wk.run_xoff(stream, cublas, &self.ws_enc, &self.ws_inj_k, ws_w16, &self.ws_x16, 0, m)?;
+                layer.wv.run_xoff(&self.aux_streams[0], cublas, &self.ws_enc, &self.ws_inj_v, ws_w16, &self.ws_x16, 256 * 1024, m)?;
+                self.ev_j1.record(&self.aux_streams[0])?;
+                stream.wait_event(&self.ev_j1)?;
+            } else {
+                layer.wk.run(stream, cublas, &self.ws_enc, &self.ws_inj_k, ws_w16, &self.ws_x16, m)?;
+                layer.wv.run(stream, cublas, &self.ws_enc, &self.ws_inj_v, ws_w16, &self.ws_x16, m)?;
+            }
+            rt_dflash_qk_norm_rope_neox(
+                stream,
+                None,
+                &self.ws_inj_k,
+                None,
+                &layer.k_norm,
+                0,
+                self.n_kv_heads as i32,
+                start_pos as i32,
+                dp,
+                m,
+                self.rope_base,
+                self.eps,
+            )?;
+            rt_dflash_ring_append_slot(
+                stream,
+                &self.ws_inj_k,
+                &self.ws_inj_v,
+                &layer.k_ring,
+                &layer.v_ring,
+                slot_off,
+                start_pos as i32,
+                dp,
+                m,
+                self.ring_size as i32,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Backwards-compatible slot-0 tap injection.
+    pub fn inject_taps(
+        &mut self,
+        stream: &CudaStream,
+        cublas: &CublasHandle,
+        start_pos: usize,
+        seq_len: usize,
+        ws_w16: &GpuBuf,
+        use_cuda_graphs: bool,
+    ) -> Result<()> {
+        self.inject_taps_slot(0, stream, cublas, start_pos, seq_len, ws_w16, use_cuda_graphs)
+    }
+
+    /// Fuse tapped residual streams `[seq_len, 33280]` and inject into drafter slot `df_slot` (0..4)!
+    pub fn inject_taps_slot(
+        &mut self,
+        df_slot: usize,
+        stream: &CudaStream,
+        cublas: &CublasHandle,
+        start_pos: usize,
+        seq_len: usize,
+        ws_w16: &GpuBuf,
+        use_cuda_graphs: bool,
+    ) -> Result<()> {
+        if seq_len == 0 {
+            return Ok(());
+        }
+        ensure!(df_slot < self.max_slots, "df_slot {df_slot} >= {}", self.max_slots);
+        if use_cuda_graphs && seq_len <= self.block_size {
+            let pos_i32 = start_pos as i32;
+            self.d_inj_pos.copy_from_host(&pos_i32.to_le_bytes(), stream)?;
+            let key = (df_slot, seq_len);
+            if !self.inject_graphs.contains_key(&key) {
+                stream.sync()?;
+                let exec = CudaGraphExec::capture(stream, || {
+                    self.record_inject_taps(df_slot, &self.ws_taps, stream, cublas, 0, true, seq_len, ws_w16)
+                })?;
+                self.inject_graphs.insert(key, exec);
+            }
+            return self.inject_graphs.get(&key).unwrap().launch(stream);
+        }
+        if seq_len > 512 {
+            let row_bytes = self.target_layers.len() * self.d_model * 4;
+            let mut off = 0usize;
+            while off < seq_len {
+                let sub = (seq_len - off).min(512);
+                if off > 0 {
+                    unsafe {
+                        glimmer_cuda::runtime::rt_memcpy_d2d_offset(
+                            &self.ws_taps,
+                            0,
+                            &self.ws_taps,
+                            off * row_bytes,
+                            sub * row_bytes,
+                            stream,
+                        )?;
+                    }
+                }
+                self.record_inject_taps(df_slot, &self.ws_taps, stream, cublas, start_pos + off, false, sub, ws_w16)?;
+                off += sub;
+            }
+            return Ok(());
+        }
+        self.record_inject_taps(df_slot, &self.ws_taps, stream, cublas, start_pos, false, seq_len, ws_w16)
+    }
+
+    /// Inject a slice `[tap_row_offset .. tap_row_offset + seq_len]` from `ws_taps` into drafter slot `df_slot`
+    /// (used for `B = 2..4` Batched Speculative Decoding where all `B` sequences share one verify pass!).
+    #[allow(clippy::too_many_arguments)]
+    pub fn inject_taps_slice_slot(
+        &mut self,
+        df_slot: usize,
+        tap_row_offset: usize,
+        stream: &CudaStream,
+        cublas: &CublasHandle,
+        start_pos: usize,
+        seq_len: usize,
+        ws_w16: &GpuBuf,
+        use_cuda_graphs: bool,
+    ) -> Result<()> {
+        if seq_len == 0 {
+            return Ok(());
+        }
+        ensure!(df_slot < self.max_slots && seq_len <= self.block_size);
+        let row_bytes = self.target_layers.len() * self.d_model * 4;
+        self.ws_taps_stage.copy_from_device_offset(
+            &self.ws_taps,
+            tap_row_offset * row_bytes,
+            seq_len * row_bytes,
+            stream,
+        )?;
+        if use_cuda_graphs {
+            let pos_i32 = start_pos as i32;
+            self.d_inj_pos.copy_from_host(&pos_i32.to_le_bytes(), stream)?;
+            let key = (df_slot, seq_len);
+            if !self.inject_slice_graphs.contains_key(&key) {
+                stream.sync()?;
+                let exec = CudaGraphExec::capture(stream, || {
+                    self.record_inject_taps(df_slot, &self.ws_taps_stage, stream, cublas, 0, true, seq_len, ws_w16)
+                })?;
+                self.inject_slice_graphs.insert(key, exec);
+            }
+            return self.inject_slice_graphs.get(&key).unwrap().launch(stream);
+        }
+        self.record_inject_taps(df_slot, &self.ws_taps_stage, stream, cublas, start_pos, false, seq_len, ws_w16)
+    }
+
+    /// Record the full 5-layer drafter + lm_head + top-16 + selector gate pass onto `stream` for `df_slot`.
+    #[allow(clippy::too_many_arguments)]
+    fn record_draft_gpu(
+        &self,
+        df_slot: usize,
+        stream: &CudaStream,
+        cublas: &CublasHandle,
+        weights: &ModelWeights,
+        base_pos: usize,
+        use_dpos: bool,
+        offer: usize,
+        ws_w16: &GpuBuf,
+        ws_logits_m16: &GpuBuf,
+        part_o: &GpuBuf,
+        part_m: &GpuBuf,
+        part_l: &GpuBuf,
+    ) -> Result<()> {
+        let b = self.block_size;
+        let b_i32 = b as i32;
+        let d_model = self.d_model;
+        let d_i32 = d_model as i32;
+        let g_i32 = self.conv_groups as i32;
+        let d_pos_opt = if use_dpos { Some(&self.d_base_pos) } else { None };
+        let slot_off = df_slot * self.ring_slot_half_bytes();
+
+        for layer in &self.layers {
+            rt_rmsnorm(stream, &self.ws_cur, Some(&layer.attn_norm), &self.ws_norm, b_i32, d_i32, self.eps)?;
+            layer.aconv_proj.run(stream, cublas, &self.ws_norm, &self.ws_dyn, ws_w16, &self.ws_x16, b_i32)?;
+            rt_dflash_conv(stream, &self.ws_norm, &self.ws_dyn, &layer.aconv_base, &self.ws_conv, b_i32, d_i32, g_i32, 0)?;
+
+            // Multi-stream CUDA Graph fork-join: wq || wk || wv (3 streams, disjoint 256 KiB slices of ws_x16!)
+            let fk = layer.wk.is_kquant();
+            let fv = layer.wv.is_kquant();
+            if fk || fv {
+                self.ev_fork.record(stream)?;
+                if fk {
+                    self.aux_streams[0].wait_event(&self.ev_fork)?;
+                    layer.wk.run_xoff(&self.aux_streams[0], cublas, &self.ws_conv, &self.ws_k, ws_w16, &self.ws_x16, 256 * 1024, b_i32)?;
+                }
+                if fv {
+                    self.aux_streams[1].wait_event(&self.ev_fork)?;
+                    layer.wv.run_xoff(&self.aux_streams[1], cublas, &self.ws_conv, &self.ws_v, ws_w16, &self.ws_x16, 512 * 1024, b_i32)?;
+                }
+            }
+            layer.wq.run_xoff(stream, cublas, &self.ws_conv, &self.ws_q, ws_w16, &self.ws_x16, 0, b_i32)?;
+            if !fk {
+                layer.wk.run(stream, cublas, &self.ws_conv, &self.ws_k, ws_w16, &self.ws_x16, b_i32)?;
+            }
+            if !fv {
+                layer.wv.run(stream, cublas, &self.ws_conv, &self.ws_v, ws_w16, &self.ws_x16, b_i32)?;
+            }
+            if fk {
+                self.ev_j1.record(&self.aux_streams[0])?;
+                stream.wait_event(&self.ev_j1)?;
+            }
+            if fv {
+                self.ev_j2.record(&self.aux_streams[1])?;
+                stream.wait_event(&self.ev_j2)?;
+            }
+
+            rt_dflash_qk_norm_rope_neox(
+                stream,
+                Some(&self.ws_q),
+                &self.ws_k,
+                Some(&layer.q_norm),
+                &layer.k_norm,
+                self.n_q_heads as i32,
+                self.n_kv_heads as i32,
+                base_pos as i32,
+                d_pos_opt,
+                b_i32,
+                self.rope_base,
+                self.eps,
+            )?;
+
+            rt_dflash_attn_noncausal_slot(
+                stream,
+                &self.ws_q,
+                &self.ws_k,
+                &self.ws_v,
+                &layer.k_ring,
+                &layer.v_ring,
+                slot_off,
+                part_o,
+                part_m,
+                part_l,
+                &self.ws_attn_o,
+                base_pos as i32,
+                d_pos_opt,
+                b_i32,
+                self.ring_size as i32,
+                self.swa_window as i32,
+            )?;
+
+            layer.wo.run(stream, cublas, &self.ws_attn_o, &self.ws_branch, ws_w16, &self.ws_x16, b_i32)?;
+            rt_dflash_conv(stream, &self.ws_branch, &self.ws_dyn, &layer.aconv_base, &self.ws_conv, b_i32, d_i32, g_i32, 1)?;
+            rt_add_f32(stream, &self.ws_conv, &self.ws_cur, &self.ws_cur, b * d_model)?;
+
+            // FFN (2-stream fork-join: ffn_gate || ffn_up!)
+            rt_rmsnorm(stream, &self.ws_cur, Some(&layer.ffn_norm), &self.ws_norm, b_i32, d_i32, self.eps)?;
+            layer.fconv_proj.run(stream, cublas, &self.ws_norm, &self.ws_dyn, ws_w16, &self.ws_x16, b_i32)?;
+            rt_dflash_conv(stream, &self.ws_norm, &self.ws_dyn, &layer.fconv_base, &self.ws_conv, b_i32, d_i32, g_i32, 0)?;
+
+            if layer.ffn_up.is_kquant() {
+                self.ev_fork.record(stream)?;
+                self.aux_streams[0].wait_event(&self.ev_fork)?;
+                layer.ffn_gate.run_xoff(stream, cublas, &self.ws_conv, &self.ws_ffn_g, ws_w16, &self.ws_x16, 0, b_i32)?;
+                layer.ffn_up.run_xoff(&self.aux_streams[0], cublas, &self.ws_conv, &self.ws_ffn_u, ws_w16, &self.ws_x16, 256 * 1024, b_i32)?;
+                self.ev_j1.record(&self.aux_streams[0])?;
+                stream.wait_event(&self.ev_j1)?;
+            } else {
+                layer.ffn_gate.run(stream, cublas, &self.ws_conv, &self.ws_ffn_g, ws_w16, &self.ws_x16, b_i32)?;
+                layer.ffn_up.run(stream, cublas, &self.ws_conv, &self.ws_ffn_u, ws_w16, &self.ws_x16, b_i32)?;
+            }
+            rt_swiglu(stream, &self.ws_ffn_g, &self.ws_ffn_u, &self.ws_ffn_g, b * self.d_ff)?;
+            layer.ffn_down.run(stream, cublas, &self.ws_ffn_g, &self.ws_branch, ws_w16, &self.ws_x16, b_i32)?;
+            rt_dflash_conv(stream, &self.ws_branch, &self.ws_dyn, &layer.fconv_base, &self.ws_conv, b_i32, d_i32, g_i32, 1)?;
+            rt_add_f32(stream, &self.ws_conv, &self.ws_cur, &self.ws_cur, b * d_model)?;
+        }
+
+        rt_rmsnorm(stream, &self.ws_cur, Some(&self.out_norm), &self.ws_cur, b_i32, d_i32, self.eps)?;
+        let row_bytes = d_model * 4;
+        self.ws_offer_hid.copy_from_device_offset(&self.ws_cur, row_bytes, offer * row_bytes, stream)?;
+
+        // 2-stream overlap: sel_h on aux_streams[0] completely hidden behind Q6_K lm_head + top16!
+        let fork_sel = self.sel_h.is_kquant();
+        if fork_sel {
+            self.ev_fork.record(stream)?;
+            self.aux_streams[0].wait_event(&self.ev_fork)?;
+            self.sel_h.run_xoff(&self.aux_streams[0], cublas, &self.ws_offer_hid, &self.ws_gate, ws_w16, &self.ws_x16, 256 * 1024, offer as i32)?;
+        }
+
+        let draft_vocab = weights.draft_vocab_size() as i32;
+        let full_vocab = weights.hparams.vocab_size as i32;
+        match &weights.output_head {
+            crate::weights::LinearWeight::Q6K { data, k, .. } => {
+                rt_q6k_gemm_m16_sub(
+                    stream,
+                    &self.ws_offer_hid,
+                    data,
+                    ws_logits_m16,
+                    &self.ws_x16,
+                    offer as i32,
+                    *k as i32,
+                    draft_vocab,
+                    full_vocab,
+                )?;
+            }
+            _ => bail!("DFlash 2 expects Q6_K output.weight"),
+        }
+        rt_batch_top16(
+            stream,
+            ws_logits_m16,
+            offer as i32,
+            draft_vocab,
+            &self.ws_top_ids,
+            &self.ws_top_vals,
+            &self.ws_top_tmp,
+        )?;
+        if fork_sel {
+            self.ev_j1.record(&self.aux_streams[0])?;
+            stream.wait_event(&self.ev_j1)?;
+        } else {
+            self.sel_h.run(stream, cublas, &self.ws_offer_hid, &self.ws_gate, ws_w16, &self.ws_x16, offer as i32)?;
+        }
+        Ok(())
+    }
+
+    /// Backwards-compatible slot-0 draft_block.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draft_block(
+        &mut self,
+        stream: &CudaStream,
+        cublas: &CublasHandle,
+        weights: &ModelWeights,
+        last_tok: u32,
+        base_pos: usize,
+        max_offer: usize,
+        ws_w16: &GpuBuf,
+        ws_logits_m16: &GpuBuf,
+        part_o: &GpuBuf,
+        part_m: &GpuBuf,
+        part_l: &GpuBuf,
+        min_p: f32,
+        use_cuda_graphs: bool,
+        temperature: f32,
+        top_p: f32,
+        rng_state: &mut u64,
+    ) -> Result<Vec<DraftProposal>> {
+        self.draft_block_slot(
+            0, stream, cublas, weights, last_tok, base_pos, max_offer, ws_w16, ws_logits_m16,
+            part_o, part_m, part_l, min_p, use_cuda_graphs, temperature, top_p, rng_state,
+        )
+    }
+
+    /// Run one full DFlash 2 block on drafter slot `df_slot` (0..4) with CUDA Graph support for
+    /// `offer ∈ {3, 4, 7, 15}` (enabling fast `B = 1..4` Batched Speculative Decoding!).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draft_block_slot(
+        &mut self,
+        df_slot: usize,
+        stream: &CudaStream,
+        cublas: &CublasHandle,
+        weights: &ModelWeights,
+        last_tok: u32,
+        base_pos: usize,
+        max_offer: usize,
+        ws_w16: &GpuBuf,
+        ws_logits_m16: &GpuBuf,
+        part_o: &GpuBuf,
+        part_m: &GpuBuf,
+        part_l: &GpuBuf,
+        min_p: f32,
+        use_cuda_graphs: bool,
+        temperature: f32,
+        top_p: f32,
+        rng_state: &mut u64,
+    ) -> Result<Vec<DraftProposal>> {
+        let offer = max_offer.min(self.block_size - 1);
+        if offer == 0 {
+            return Ok(Vec::new());
+        }
+        ensure!(df_slot < self.max_slots, "df_slot {df_slot} >= {}", self.max_slots);
+        let b = self.block_size;
+        let d_model = self.d_model;
+
+        // 1. Embed [last_tok, MASK x 15] using cached MASK embedding (zero per-step Q6_K mask dequant!)
+        self.ensure_mask_emb(weights)?;
+        weights.embed_token_cpu(last_tok, &mut self.host_emb[..d_model])?;
+        for row in 1..b {
+            self.host_emb[row * d_model..(row + 1) * d_model].copy_from_slice(&self.cached_mask_emb);
+        }
+        self.ws_cur.copy_from_f32(&self.host_emb, stream)?;
+
+        // 2. Run 5-layer drafter + lm_head + top-16 + selector gate (CUDA Graph for common B=1..4 offers!)
+        if use_cuda_graphs && matches!(offer, 3 | 4 | 7 | 15) {
+            let pos_i32 = base_pos as i32;
+            self.d_base_pos.copy_from_host(&pos_i32.to_le_bytes(), stream)?;
+            let key = (df_slot, offer);
+            if !self.draft_graphs.contains_key(&key) {
+                stream.sync()?;
+                let exec = CudaGraphExec::capture(stream, || {
+                    self.record_draft_gpu(
+                        df_slot, stream, cublas, weights, 0, true, offer, ws_w16, ws_logits_m16,
+                        part_o, part_m, part_l,
+                    )
+                })?;
+                self.draft_graphs.insert(key, exec);
+            }
+            self.draft_graphs.get(&key).unwrap().launch(stream)?;
+        } else {
+            self.record_draft_gpu(
+                df_slot, stream, cublas, weights, base_pos, false, offer, ws_w16, ws_logits_m16,
+                part_o, part_m, part_l,
+            )?;
+        }
+
+        // Copy tiny selector inputs (top-16 IDs/vals + gate [offer, 256] = ~17 KB total!) to CPU
+        let ids_bytes = unsafe {
+            std::slice::from_raw_parts_mut(self.host_ids.as_mut_ptr() as *mut u8, offer * self.top_k * 4)
+        };
+        self.ws_top_ids.copy_to_host(ids_bytes, stream)?;
+        self.ws_top_vals.copy_to_f32(&mut self.host_vals[..offer * self.top_k], stream)?;
+        self.ws_gate.copy_to_f32(&mut self.host_gate[..offer * self.rank], stream)?;
+        stream.sync()?;
+        if weights.is_output_permuted() {
+            for id in &mut self.host_ids[..offer * self.top_k] {
+                *id = weights.perm_to_vocab(*id);
+            }
+        }
+
+        // 4. Exact DFlash 2 bilinear selector on CPU (<0.05 ms reading BF16 host-RAM tables!)
+        let mut out = Vec::with_capacity(offer);
+        let mut prev = last_tok;
+        let mut all_prob = 1.0f32;
+        let mut scores = [0.0f32; 16];
+        let inv_t = if temperature > 0.0 { 1.0 / temperature.max(1e-5) } else { 1.0 };
+
+        for i in 0..offer {
+            let mut g_row = [0.0f32; 256];
+            g_row[..self.rank].copy_from_slice(&self.host_gate[i * self.rank..(i + 1) * self.rank]);
+            self.load_gated_pred(prev, &g_row[..self.rank])
+                .context("selector_predecessor lookup failed")?;
+
+            let mut best = 0usize;
+            let mut cand_ids = [0u32; 16];
+            for j in 0..self.top_k {
+                let cand = self.host_ids[i * self.top_k + j];
+                cand_ids[j] = cand;
+                let dot = self.dot_succ(cand).context("selector_successor lookup failed")?;
+                scores[j] = self.host_vals[i * self.top_k + j] + dot;
+                if scores[j] > scores[best] {
+                    best = j;
+                }
+            }
+
+            let mut q_probs = [0.0f32; 16];
+            let chosen_idx = if temperature <= 0.0 {
+                if min_p > 0.0 {
+                    let mut sum_exp = 0.0f32;
+                    for j in 0..self.top_k {
+                        sum_exp += (scores[j] - scores[best]).exp();
+                    }
+                    all_prob /= sum_exp;
+                    if all_prob < min_p {
+                        break;
+                    }
+                }
+                q_probs[best] = 1.0;
+                best
+            } else {
+                let max_s = scores[best];
+                let mut sum_exp = 0.0f32;
+                for j in 0..self.top_k {
+                    let e = ((scores[j] - max_s) * inv_t).exp();
+                    q_probs[j] = e;
+                    sum_exp += e;
+                }
+                let inv_sum = 1.0 / sum_exp.max(1e-30);
+                for j in 0..self.top_k {
+                    q_probs[j] *= inv_sum;
+                }
+                // Match target top_p nucleus filtering on q_probs (tighter q ~= p_target, still 100% lossless!)
+                if top_p > 0.0 && top_p < 1.0 {
+                    let mut order: [usize; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+                    order[..self.top_k].sort_unstable_by(|&a, &b| q_probs[b].total_cmp(&q_probs[a]));
+                    let mut cum = 0.0f32;
+                    let mut keep = self.top_k;
+                    for (rank_i, &idx) in order[..self.top_k].iter().enumerate() {
+                        cum += q_probs[idx];
+                        if cum >= top_p {
+                            keep = rank_i + 1;
+                            break;
+                        }
+                    }
+                    for &idx in &order[keep..self.top_k] {
+                        q_probs[idx] = 0.0;
+                    }
+                    let renorm: f32 = q_probs[..self.top_k].iter().sum();
+                    if renorm > 0.0 {
+                        let inv_r = 1.0 / renorm;
+                        for j in 0..self.top_k {
+                            q_probs[j] *= inv_r;
+                        }
+                    }
+                }
+                let mut r = dflash_xorshift64(rng_state) as f32;
+                let mut pick = 0usize;
+                for j in 0..self.top_k {
+                    r -= q_probs[j];
+                    if r <= 0.0 {
+                        pick = j;
+                        break;
+                    }
+                }
+                if min_p > 0.0 {
+                    all_prob *= q_probs[pick];
+                    if all_prob < min_p {
+                        break;
+                    }
+                }
+                pick
+            };
+
+            let chosen = cand_ids[chosen_idx];
+            out.push(DraftProposal {
+                token: chosen,
+                cand_ids,
+                q_probs,
+            });
+            prev = chosen;
+        }
+        Ok(out)
+    }
+
+    /// Build a topologically-ordered DFlash 2 DDTree (`<= max_nodes`, `<= 16`) from already-fetched
+    /// `host_ids / host_vals / host_gate` starting at `offer_offset`, using the exact bilinear
+    /// predecessor/successor selector conditioned on each node's parent token!
+    #[allow(clippy::too_many_arguments)]
+    fn build_draft_tree(
+        &mut self,
+        root_tok: u32,
+        offer_offset: usize,
+        max_depth: usize,
+        max_nodes: usize,
+        max_branch: usize,
+        min_p: f32,
+        temperature: f32,
+        logit_scale: f32,
+    ) -> Result<DraftTree> {
+        let cap_nodes = max_nodes.clamp(1, 16);
+        let branch_cap = max_branch.clamp(1, self.top_k);
+        let mut nodes = Vec::with_capacity(cap_nodes);
+        nodes.push(DraftTreeNode {
+            token: root_tok,
+            parent: -1,
+            depth: 0,
+            anc_mask: 1u32,
+            children: Vec::new(),
+            score: 1.0,
+        });
+
+        // Drafter runs raw output_head without target's logit_scale (~0.196116), so scale raw
+        // drafter score gaps properly to match target sharpness for both greedy & sampled decoding!
+        static TREE_GREEDY_SCALE: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+        static TREE_SAMPLE_MULT: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+        let greedy_scale = *TREE_GREEDY_SCALE.get_or_init(|| {
+            std::env::var("GLIMMER_TREE_GREEDY_SCALE")
+                .ok()
+                .and_then(|v| v.parse::<f32>().ok())
+                .filter(|&v| v > 0.0 && v.is_finite())
+                .unwrap_or(0.50)
+        });
+        let sample_mult = *TREE_SAMPLE_MULT.get_or_init(|| {
+            std::env::var("GLIMMER_TREE_SAMPLE_MULT")
+                .ok()
+                .and_then(|v| v.parse::<f32>().ok())
+                .filter(|&v| v > 0.0 && v.is_finite())
+                .unwrap_or(1.0)
+        });
+        let ls = if logit_scale > 0.0 { logit_scale } else { 1.0 };
+        let tree_inv_t = if temperature > 0.0 {
+            (ls * sample_mult) / temperature.max(0.15)
+        } else {
+            greedy_scale
+        };
+
+        if cap_nodes > 1 && max_depth > 0 {
+            // (cum_prob, parent_idx, cand_token)
+            let mut frontier: Vec<(f32, usize, u32)> = Vec::with_capacity(64);
+            let mut g_row = [0.0f32; 256];
+            let mut scores = [0.0f32; 16];
+            let mut probs = [0.0f32; 16];
+            let mut cand_ids = [0u32; 16];
+
+            let mut expand = |this: &mut Self,
+                              parent_idx: usize,
+                              parent_tok: u32,
+                              parent_score: f32,
+                              depth: usize,
+                              frontier: &mut Vec<(f32, usize, u32)>|
+             -> Result<()> {
+                let slot = offer_offset + depth;
+                g_row[..this.rank].copy_from_slice(&this.host_gate[slot * this.rank..(slot + 1) * this.rank]);
+                this.load_gated_pred(parent_tok, &g_row[..this.rank])
+                    .context("DDTree selector_predecessor lookup failed")?;
+
+                let mut max_s = f32::NEG_INFINITY;
+                for j in 0..this.top_k {
+                    let cand = this.host_ids[slot * this.top_k + j];
+                    cand_ids[j] = cand;
+                    let dot = this.dot_succ(cand).context("DDTree selector_successor lookup failed")?;
+                    let s = this.host_vals[slot * this.top_k + j] + dot;
+                    scores[j] = s;
+                    if s > max_s {
+                        max_s = s;
+                    }
+                }
+                let mut sum_exp = 0.0f32;
+                for j in 0..this.top_k {
+                    let e = ((scores[j] - max_s) * tree_inv_t).exp();
+                    probs[j] = e;
+                    sum_exp += e;
+                }
+                let inv_sum = 1.0 / sum_exp.max(1e-30);
+                for j in 0..this.top_k {
+                    probs[j] *= inv_sum;
+                }
+                let mut order: [usize; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+                order[..this.top_k].sort_unstable_by(|&a, &b| probs[b].total_cmp(&probs[a]));
+                let take = branch_cap.min(this.top_k);
+                for &idx in &order[..take] {
+                    frontier.push((parent_score * probs[idx], parent_idx, cand_ids[idx]));
+                }
+                Ok(())
+            };
+
+            expand(self, 0, root_tok, 1.0, 0, &mut frontier)?;
+
+            while nodes.len() < cap_nodes && !frontier.is_empty() {
+                // Find highest cumulative-probability valid candidate in frontier
+                let mut best_fi: Option<usize> = None;
+                let mut best_p = -1.0f32;
+                let mut fi = 0usize;
+                while fi < frontier.len() {
+                    let (cp, p_idx, tok) = frontier[fi];
+                    let dup = nodes[p_idx].children.iter().any(|&c| nodes[c].token == tok);
+                    if dup || nodes[p_idx].children.len() >= branch_cap {
+                        frontier.swap_remove(fi);
+                        continue;
+                    }
+                    if cp > best_p {
+                        best_p = cp;
+                        best_fi = Some(fi);
+                    }
+                    fi += 1;
+                }
+                let Some(bi) = best_fi else { break };
+                let (cum_p, p_idx, tok) = frontier.swap_remove(bi);
+                if min_p > 0.0 && cum_p < min_p && nodes.len() >= 2 {
+                    break;
+                }
+                let new_idx = nodes.len();
+                let new_depth = nodes[p_idx].depth + 1;
+                let new_mask = nodes[p_idx].anc_mask | (1u32 << new_idx);
+                nodes[p_idx].children.push(new_idx);
+                nodes.push(DraftTreeNode {
+                    token: tok,
+                    parent: p_idx as i32,
+                    depth: new_depth,
+                    anc_mask: new_mask,
+                    children: Vec::new(),
+                    score: cum_p,
+                });
+                if nodes.len() < cap_nodes && (new_depth as usize) < max_depth {
+                    expand(self, new_idx, tok, cum_p, new_depth as usize, &mut frontier)?;
+                }
+            }
+        }
+
+        let mut depths = [0i32; 16];
+        let mut masks = [1u32; 16];
+        for (i, n) in nodes.iter().enumerate() {
+            depths[i] = n.depth as i32;
+            masks[i] = n.anc_mask;
+        }
+        Ok(DraftTree { nodes, depths, masks })
+    }
+
+    /// Run one full DFlash 2 block on drafter slot `df_slot` and construct a <=16-node DDTree!
+    #[allow(clippy::too_many_arguments)]
+    pub fn draft_tree_slot(
+        &mut self,
+        df_slot: usize,
+        stream: &CudaStream,
+        cublas: &CublasHandle,
+        weights: &ModelWeights,
+        last_tok: u32,
+        base_pos: usize,
+        max_offer: usize,
+        max_branch: usize,
+        ws_w16: &GpuBuf,
+        ws_logits_m16: &GpuBuf,
+        part_o: &GpuBuf,
+        part_m: &GpuBuf,
+        part_l: &GpuBuf,
+        min_p: f32,
+        use_cuda_graphs: bool,
+        temperature: f32,
+    ) -> Result<DraftTree> {
+        let offer = max_offer.min(self.block_size - 1);
+        if offer == 0 {
+            return self.build_draft_tree(last_tok, 0, 0, 1, 1, 0.0, temperature, weights.hparams.logit_scale);
+        }
+        ensure!(df_slot < self.max_slots, "df_slot {df_slot} >= {}", self.max_slots);
+        let b = self.block_size;
+        let d_model = self.d_model;
+
+        self.ensure_mask_emb(weights)?;
+        weights.embed_token_cpu(last_tok, &mut self.host_emb[..d_model])?;
+        for row in 1..b {
+            self.host_emb[row * d_model..(row + 1) * d_model].copy_from_slice(&self.cached_mask_emb);
+        }
+        self.ws_cur.copy_from_f32(&self.host_emb, stream)?;
+
+        if use_cuda_graphs && matches!(offer, 3 | 4 | 7 | 15) {
+            let pos_i32 = base_pos as i32;
+            self.d_base_pos.copy_from_host(&pos_i32.to_le_bytes(), stream)?;
+            let key = (df_slot, offer);
+            if !self.draft_graphs.contains_key(&key) {
+                stream.sync()?;
+                let exec = CudaGraphExec::capture(stream, || {
+                    self.record_draft_gpu(
+                        df_slot, stream, cublas, weights, 0, true, offer, ws_w16, ws_logits_m16,
+                        part_o, part_m, part_l,
+                    )
+                })?;
+                self.draft_graphs.insert(key, exec);
+            }
+            self.draft_graphs.get(&key).unwrap().launch(stream)?;
+        } else {
+            self.record_draft_gpu(
+                df_slot, stream, cublas, weights, base_pos, false, offer, ws_w16, ws_logits_m16,
+                part_o, part_m, part_l,
+            )?;
+        }
+
+        let ids_bytes = unsafe {
+            std::slice::from_raw_parts_mut(self.host_ids.as_mut_ptr() as *mut u8, offer * self.top_k * 4)
+        };
+        self.ws_top_ids.copy_to_host(ids_bytes, stream)?;
+        self.ws_top_vals.copy_to_f32(&mut self.host_vals[..offer * self.top_k], stream)?;
+        self.ws_gate.copy_to_f32(&mut self.host_gate[..offer * self.rank], stream)?;
+        stream.sync()?;
+        if weights.is_output_permuted() {
+            for id in &mut self.host_ids[..offer * self.top_k] {
+                *id = weights.perm_to_vocab(*id);
+            }
+        }
+
+        self.build_draft_tree(
+            last_tok,
+            0,
+            offer,
+            (offer + 1).min(16),
+            max_branch,
+            min_p,
+            temperature,
+            weights.hparams.logit_scale,
+        )
+    }
+
+    /// True Single-Pass Batched DFlash 2 Drafting for `B = 2..=4` concurrent sequences (`v2.4.0`)!
+    /// Runs the 5-layer drafter ONCE (`total_rows <= 16`) and the 1.06 GiB Q6_K `lm_head` ONCE
+    /// (`total_offers <= 14`) inside a single captured CUDA Graph — eliminating B-1 redundant weight reads!
+    #[allow(clippy::too_many_arguments)]
+    pub fn draft_block_batched(
+        &mut self,
+        df_slots: &[usize],
+        stream: &CudaStream,
+        cublas: &CublasHandle,
+        weights: &ModelWeights,
+        last_toks: &[u32],
+        base_positions: &[usize],
+        max_offers: &[usize],
+        ws_w16: &GpuBuf,
+        ws_logits_m16: &GpuBuf,
+        part_o: &GpuBuf,
+        part_m: &GpuBuf,
+        part_l: &GpuBuf,
+        min_p: f32,
+        use_cuda_graphs: bool,
+        temperatures: &[f32],
+        top_ps: &[f32],
+        rng_states: &mut [u64],
+    ) -> Result<Vec<Vec<DraftProposal>>> {
+        let n_seqs = df_slots.len();
+        ensure!(n_seqs >= 2 && n_seqs <= self.max_slots, "draft_block_batched expects 2..=4 seqs, got {n_seqs}");
+        let seq_len = match n_seqs {
+            2 => 8usize, // 2 x 8 = 16 rows, 7 offers/seq (14 total)
+            3 => 5usize, // 3 x 5 = 15 rows, 4 offers/seq (12 total)
+            _ => 4usize, // 4 x 4 = 16 rows, 3 offers/seq (12 total)
+        };
+        let offer_per_seq = seq_len - 1;
+        let total_rows = n_seqs * seq_len;
+        let total_offers = n_seqs * offer_per_seq;
+        let d_model = self.d_model;
+
+        // 1. Embed [last_tok[s], MASK x offer_per_seq] for all B sequences using cached MASK row!
+        self.ensure_mask_emb(weights)?;
+        let mut row_pos = [-1i32; 16];
+        let mut seq_df = [-1i32; MAX_DFLASH_SLOTS];
+        let mut seq_base = [-1i32; MAX_DFLASH_SLOTS];
+
+        for s in 0..n_seqs {
+            ensure!(df_slots[s] < self.max_slots, "df_slot out of bounds");
+            seq_df[s] = df_slots[s] as i32;
+            seq_base[s] = base_positions[s] as i32;
+            let r0 = s * seq_len;
+            weights.embed_token_cpu(last_toks[s], &mut self.host_emb[r0 * d_model..(r0 + 1) * d_model])?;
+            row_pos[r0] = base_positions[s] as i32;
+            for j in 1..seq_len {
+                let r = r0 + j;
+                self.host_emb[r * d_model..(r + 1) * d_model].copy_from_slice(&self.cached_mask_emb);
+                row_pos[r] = (base_positions[s] + j) as i32;
+            }
+        }
+        self.ws_cur.copy_from_f32(&self.host_emb[..total_rows * d_model], stream)?;
+        let rp_bytes = unsafe { std::slice::from_raw_parts(row_pos.as_ptr() as *const u8, total_rows * 4) };
+        let sdf_bytes = unsafe { std::slice::from_raw_parts(seq_df.as_ptr() as *const u8, MAX_DFLASH_SLOTS * 4) };
+        let sb_bytes = unsafe { std::slice::from_raw_parts(seq_base.as_ptr() as *const u8, MAX_DFLASH_SLOTS * 4) };
+        self.d_batch_row_pos.copy_from_host(rp_bytes, stream)?;
+        self.d_batch_seq_df_slots.copy_from_host(sdf_bytes, stream)?;
+        self.d_batch_seq_base_pos.copy_from_host(sb_bytes, stream)?;
+
+        // 2. Single-pass 5-layer batched drafter + single Q6_K lm_head + single top-16 + single sel_h (CUDA Graph!)
+        let record_batched_draft = || -> Result<()> {
+            let m_i32 = total_rows as i32;
+            let d_i32 = d_model as i32;
+            let g_i32 = self.conv_groups as i32;
+            let stride_halfs = self.n_kv_heads * self.ring_size * self.head_dim;
+
+            for layer in &self.layers {
+                rt_rmsnorm(stream, &self.ws_cur, Some(&layer.attn_norm), &self.ws_norm, m_i32, d_i32, self.eps)?;
+                layer.aconv_proj.run(stream, cublas, &self.ws_norm, &self.ws_dyn, ws_w16, &self.ws_x16, m_i32)?;
+                rt_dflash_conv_batched(stream, &self.ws_norm, &self.ws_dyn, &layer.aconv_base, &self.ws_conv, m_i32, seq_len as i32, d_i32, g_i32, 0)?;
+
+                let fk = layer.wk.is_kquant();
+                let fv = layer.wv.is_kquant();
+                if fk || fv {
+                    self.ev_fork.record(stream)?;
+                    if fk {
+                        self.aux_streams[0].wait_event(&self.ev_fork)?;
+                        layer.wk.run_xoff(&self.aux_streams[0], cublas, &self.ws_conv, &self.ws_k, ws_w16, &self.ws_x16, 256 * 1024, m_i32)?;
+                    }
+                    if fv {
+                        self.aux_streams[1].wait_event(&self.ev_fork)?;
+                        layer.wv.run_xoff(&self.aux_streams[1], cublas, &self.ws_conv, &self.ws_v, ws_w16, &self.ws_x16, 512 * 1024, m_i32)?;
+                    }
+                }
+                layer.wq.run_xoff(stream, cublas, &self.ws_conv, &self.ws_q, ws_w16, &self.ws_x16, 0, m_i32)?;
+                if !fk {
+                    layer.wk.run(stream, cublas, &self.ws_conv, &self.ws_k, ws_w16, &self.ws_x16, m_i32)?;
+                }
+                if !fv {
+                    layer.wv.run(stream, cublas, &self.ws_conv, &self.ws_v, ws_w16, &self.ws_x16, m_i32)?;
+                }
+                if fk {
+                    self.ev_j1.record(&self.aux_streams[0])?;
+                    stream.wait_event(&self.ev_j1)?;
+                }
+                if fv {
+                    self.ev_j2.record(&self.aux_streams[1])?;
+                    stream.wait_event(&self.ev_j2)?;
+                }
+
+                rt_dflash_qk_norm_rope_neox_batched(
+                    stream, Some(&self.ws_q), &self.ws_k, Some(&layer.q_norm), &layer.k_norm,
+                    self.n_q_heads as i32, self.n_kv_heads as i32, &self.d_batch_row_pos, m_i32, self.rope_base, self.eps,
+                )?;
+                rt_dflash_attn_noncausal_batched(
+                    stream, &self.ws_q, &self.ws_k, &self.ws_v,
+                    &layer.k_ring, &layer.v_ring, stride_halfs, part_o, part_m, part_l, &self.ws_attn_o,
+                    &self.d_batch_seq_df_slots, &self.d_batch_seq_base_pos,
+                    n_seqs as i32, seq_len as i32, self.ring_size as i32, self.swa_window as i32,
+                )?;
+
+                layer.wo.run(stream, cublas, &self.ws_attn_o, &self.ws_branch, ws_w16, &self.ws_x16, m_i32)?;
+                rt_dflash_conv_batched(stream, &self.ws_branch, &self.ws_dyn, &layer.aconv_base, &self.ws_conv, m_i32, seq_len as i32, d_i32, g_i32, 1)?;
+                rt_add_f32(stream, &self.ws_conv, &self.ws_cur, &self.ws_cur, total_rows * d_model)?;
+
+                rt_rmsnorm(stream, &self.ws_cur, Some(&layer.ffn_norm), &self.ws_norm, m_i32, d_i32, self.eps)?;
+                layer.fconv_proj.run(stream, cublas, &self.ws_norm, &self.ws_dyn, ws_w16, &self.ws_x16, m_i32)?;
+                rt_dflash_conv_batched(stream, &self.ws_norm, &self.ws_dyn, &layer.fconv_base, &self.ws_conv, m_i32, seq_len as i32, d_i32, g_i32, 0)?;
+
+                if layer.ffn_up.is_kquant() {
+                    self.ev_fork.record(stream)?;
+                    self.aux_streams[0].wait_event(&self.ev_fork)?;
+                    layer.ffn_gate.run_xoff(stream, cublas, &self.ws_conv, &self.ws_ffn_g, ws_w16, &self.ws_x16, 0, m_i32)?;
+                    layer.ffn_up.run_xoff(&self.aux_streams[0], cublas, &self.ws_conv, &self.ws_ffn_u, ws_w16, &self.ws_x16, 256 * 1024, m_i32)?;
+                    self.ev_j1.record(&self.aux_streams[0])?;
+                    stream.wait_event(&self.ev_j1)?;
+                } else {
+                    layer.ffn_gate.run(stream, cublas, &self.ws_conv, &self.ws_ffn_g, ws_w16, &self.ws_x16, m_i32)?;
+                    layer.ffn_up.run(stream, cublas, &self.ws_conv, &self.ws_ffn_u, ws_w16, &self.ws_x16, m_i32)?;
+                }
+                rt_swiglu(stream, &self.ws_ffn_g, &self.ws_ffn_u, &self.ws_ffn_g, total_rows * self.d_ff)?;
+                layer.ffn_down.run(stream, cublas, &self.ws_ffn_g, &self.ws_branch, ws_w16, &self.ws_x16, m_i32)?;
+                rt_dflash_conv_batched(stream, &self.ws_branch, &self.ws_dyn, &layer.fconv_base, &self.ws_conv, m_i32, seq_len as i32, d_i32, g_i32, 1)?;
+                rt_add_f32(stream, &self.ws_conv, &self.ws_cur, &self.ws_cur, total_rows * d_model)?;
+            }
+
+            rt_rmsnorm(stream, &self.ws_cur, Some(&self.out_norm), &self.ws_cur, m_i32, d_i32, self.eps)?;
+            let row_bytes = d_model * 4;
+            for s in 0..n_seqs {
+                let src_off = (s * seq_len + 1) * row_bytes;
+                let dst_off = (s * offer_per_seq) * row_bytes;
+                let nbytes = offer_per_seq * row_bytes;
+                unsafe {
+                    glimmer_cuda::runtime::rt_memcpy_d2d_offset(
+                        &self.ws_offer_hid, dst_off, &self.ws_cur, src_off, nbytes, stream,
+                    )?;
+                }
+            }
+
+            let fork_sel = self.sel_h.is_kquant();
+            if fork_sel {
+                self.ev_fork.record(stream)?;
+                self.aux_streams[0].wait_event(&self.ev_fork)?;
+                self.sel_h.run_xoff(&self.aux_streams[0], cublas, &self.ws_offer_hid, &self.ws_gate, ws_w16, &self.ws_x16, 256 * 1024, total_offers as i32)?;
+            }
+
+            let draft_vocab = weights.draft_vocab_size() as i32;
+            let full_vocab = weights.hparams.vocab_size as i32;
+            match &weights.output_head {
+                crate::weights::LinearWeight::Q6K { data, k, .. } => {
+                    rt_q6k_gemm_m16_sub(
+                        stream,
+                        &self.ws_offer_hid,
+                        data,
+                        ws_logits_m16,
+                        &self.ws_x16,
+                        total_offers as i32,
+                        *k as i32,
+                        draft_vocab,
+                        full_vocab,
+                    )?;
+                }
+                _ => bail!("DFlash 2 expects Q6_K output.weight"),
+            }
+            rt_batch_top16(
+                stream, ws_logits_m16, total_offers as i32, draft_vocab,
+                &self.ws_top_ids, &self.ws_top_vals, &self.ws_top_tmp,
+            )?;
+            if fork_sel {
+                self.ev_j1.record(&self.aux_streams[0])?;
+                stream.wait_event(&self.ev_j1)?;
+            } else {
+                self.sel_h.run(stream, cublas, &self.ws_offer_hid, &self.ws_gate, ws_w16, &self.ws_x16, total_offers as i32)?;
+            }
+            Ok(())
+        };
+
+        if use_cuda_graphs {
+            let key = (n_seqs, seq_len);
+            if !self.draft_batched_graphs.contains_key(&key) {
+                stream.sync()?;
+                let exec = CudaGraphExec::capture(stream, record_batched_draft)?;
+                self.draft_batched_graphs.insert(key, exec);
+            }
+            self.draft_batched_graphs.get(&key).unwrap().launch(stream)?;
+        } else {
+            record_batched_draft()?;
+        }
+
+        // 3. Single D2H copy (~17 KB) + single sync for ALL B sequences!
+        let ids_bytes = unsafe {
+            std::slice::from_raw_parts_mut(self.host_ids.as_mut_ptr() as *mut u8, total_offers * self.top_k * 4)
+        };
+        self.ws_top_ids.copy_to_host(ids_bytes, stream)?;
+        self.ws_top_vals.copy_to_f32(&mut self.host_vals[..total_offers * self.top_k], stream)?;
+        self.ws_gate.copy_to_f32(&mut self.host_gate[..total_offers * self.rank], stream)?;
+        stream.sync()?;
+        if weights.is_output_permuted() {
+            for id in &mut self.host_ids[..total_offers * self.top_k] {
+                *id = weights.perm_to_vocab(*id);
+            }
+        }
+
+        // 4. Exact CPU bilinear selector independently for each sequence `s in 0..n_seqs`
+        let mut all_out = Vec::with_capacity(n_seqs);
+        for s in 0..n_seqs {
+            let want = max_offers[s].min(offer_per_seq);
+            let mut out = Vec::with_capacity(want);
+            let mut prev = last_toks[s];
+            let mut all_prob = 1.0f32;
+            let mut scores = [0.0f32; 16];
+            let temperature = temperatures[s];
+            let top_p = top_ps[s];
+            let inv_t = if temperature > 0.0 { 1.0 / temperature.max(1e-5) } else { 1.0 };
+
+            for local_i in 0..want {
+                let i = s * offer_per_seq + local_i;
+                let mut g_row = [0.0f32; 256];
+                g_row[..self.rank].copy_from_slice(&self.host_gate[i * self.rank..(i + 1) * self.rank]);
+                self.load_gated_pred(prev, &g_row[..self.rank])
+                    .context("selector_predecessor lookup failed")?;
+                let mut best = 0usize;
+                let mut cand_ids = [0u32; 16];
+                for j in 0..self.top_k {
+                    let cand = self.host_ids[i * self.top_k + j];
+                    cand_ids[j] = cand;
+                    let dot = self.dot_succ(cand).context("selector_successor lookup failed")?;
+                    scores[j] = self.host_vals[i * self.top_k + j] + dot;
+                    if scores[j] > scores[best] {
+                        best = j;
+                    }
+                }
+                let mut q_probs = [0.0f32; 16];
+                let chosen_idx = if temperature <= 0.0 {
+                    if min_p > 0.0 {
+                        let mut sum_exp = 0.0f32;
+                        for j in 0..self.top_k {
+                            sum_exp += (scores[j] - scores[best]).exp();
+                        }
+                        all_prob /= sum_exp;
+                        if all_prob < min_p {
+                            break;
+                        }
+                    }
+                    q_probs[best] = 1.0;
+                    best
+                } else {
+                    let max_s = scores[best];
+                    let mut sum_exp = 0.0f32;
+                    for j in 0..self.top_k {
+                        let e = ((scores[j] - max_s) * inv_t).exp();
+                        q_probs[j] = e;
+                        sum_exp += e;
+                    }
+                    let inv_sum = 1.0 / sum_exp.max(1e-30);
+                    for j in 0..self.top_k {
+                        q_probs[j] *= inv_sum;
+                    }
+                    if top_p > 0.0 && top_p < 1.0 {
+                        let mut order: [usize; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+                        order[..self.top_k].sort_unstable_by(|&a, &b| q_probs[b].total_cmp(&q_probs[a]));
+                        let mut cum = 0.0f32;
+                        let mut keep = self.top_k;
+                        for (rank_i, &idx) in order[..self.top_k].iter().enumerate() {
+                            cum += q_probs[idx];
+                            if cum >= top_p {
+                                keep = rank_i + 1;
+                                break;
+                            }
+                        }
+                        for &idx in &order[keep..self.top_k] {
+                            q_probs[idx] = 0.0;
+                        }
+                        let renorm: f32 = q_probs[..self.top_k].iter().sum();
+                        if renorm > 0.0 {
+                            let inv_r = 1.0 / renorm;
+                            for j in 0..self.top_k {
+                                q_probs[j] *= inv_r;
+                            }
+                        }
+                    }
+                    let mut r = dflash_xorshift64(&mut rng_states[s]) as f32;
+                    let mut pick = 0usize;
+                    for j in 0..self.top_k {
+                        r -= q_probs[j];
+                        if r <= 0.0 {
+                            pick = j;
+                            break;
+                        }
+                    }
+                    if min_p > 0.0 {
+                        all_prob *= q_probs[pick];
+                        if all_prob < min_p {
+                            break;
+                        }
+                    }
+                    pick
+                };
+                let chosen = cand_ids[chosen_idx];
+                out.push(DraftProposal {
+                    token: chosen,
+                    cand_ids,
+                    q_probs,
+                });
+                prev = chosen;
+            }
+            all_out.push(out);
+        }
+        Ok(all_out)
+    }
+
+    /// True Single-Pass Batched DFlash 2 Mini-DDTree Drafting for `B = 2..=4` concurrent sequences!
+    /// Builds 8-node (B=2), 5-node (B=3), or 4-node (B=4) DDTrees from ONE single batched drafter pass!
+    #[allow(clippy::too_many_arguments)]
+    pub fn draft_trees_batched(
+        &mut self,
+        df_slots: &[usize],
+        stream: &CudaStream,
+        cublas: &CublasHandle,
+        weights: &ModelWeights,
+        last_toks: &[u32],
+        base_positions: &[usize],
+        max_offers: &[usize],
+        max_branch: usize,
+        ws_w16: &GpuBuf,
+        ws_logits_m16: &GpuBuf,
+        part_o: &GpuBuf,
+        part_m: &GpuBuf,
+        part_l: &GpuBuf,
+        min_p: f32,
+        use_cuda_graphs: bool,
+        temperatures: &[f32],
+    ) -> Result<Vec<DraftTree>> {
+        let n_seqs = df_slots.len();
+        ensure!(n_seqs >= 2 && n_seqs <= self.max_slots, "draft_trees_batched expects 2..=4 seqs, got {n_seqs}");
+        let seq_len = match n_seqs {
+            2 => 8usize,
+            3 => 5usize,
+            _ => 4usize,
+        };
+        let offer_per_seq = seq_len - 1;
+        let total_rows = n_seqs * seq_len;
+        let total_offers = n_seqs * offer_per_seq;
+        let d_model = self.d_model;
+
+        self.ensure_mask_emb(weights)?;
+        let mut row_pos = [-1i32; 16];
+        let mut seq_df = [-1i32; MAX_DFLASH_SLOTS];
+        let mut seq_base = [-1i32; MAX_DFLASH_SLOTS];
+        for s in 0..n_seqs {
+            ensure!(df_slots[s] < self.max_slots, "df_slot out of bounds");
+            seq_df[s] = df_slots[s] as i32;
+            seq_base[s] = base_positions[s] as i32;
+            let r0 = s * seq_len;
+            weights.embed_token_cpu(last_toks[s], &mut self.host_emb[r0 * d_model..(r0 + 1) * d_model])?;
+            row_pos[r0] = base_positions[s] as i32;
+            for j in 1..seq_len {
+                let r = r0 + j;
+                self.host_emb[r * d_model..(r + 1) * d_model].copy_from_slice(&self.cached_mask_emb);
+                row_pos[r] = (base_positions[s] + j) as i32;
+            }
+        }
+        self.ws_cur.copy_from_f32(&self.host_emb[..total_rows * d_model], stream)?;
+        let rp_bytes = unsafe { std::slice::from_raw_parts(row_pos.as_ptr() as *const u8, total_rows * 4) };
+        let sdf_bytes = unsafe { std::slice::from_raw_parts(seq_df.as_ptr() as *const u8, MAX_DFLASH_SLOTS * 4) };
+        let sb_bytes = unsafe { std::slice::from_raw_parts(seq_base.as_ptr() as *const u8, MAX_DFLASH_SLOTS * 4) };
+        self.d_batch_row_pos.copy_from_host(rp_bytes, stream)?;
+        self.d_batch_seq_df_slots.copy_from_host(sdf_bytes, stream)?;
+        self.d_batch_seq_base_pos.copy_from_host(sb_bytes, stream)?;
+
+        let record_batched_draft = || -> Result<()> {
+            let m_i32 = total_rows as i32;
+            let d_i32 = d_model as i32;
+            let g_i32 = self.conv_groups as i32;
+            let stride_halfs = self.n_kv_heads * self.ring_size * self.head_dim;
+
+            for layer in &self.layers {
+                rt_rmsnorm(stream, &self.ws_cur, Some(&layer.attn_norm), &self.ws_norm, m_i32, d_i32, self.eps)?;
+                layer.aconv_proj.run(stream, cublas, &self.ws_norm, &self.ws_dyn, ws_w16, &self.ws_x16, m_i32)?;
+                rt_dflash_conv_batched(stream, &self.ws_norm, &self.ws_dyn, &layer.aconv_base, &self.ws_conv, m_i32, seq_len as i32, d_i32, g_i32, 0)?;
+
+                let fk = layer.wk.is_kquant();
+                let fv = layer.wv.is_kquant();
+                if fk || fv {
+                    self.ev_fork.record(stream)?;
+                    if fk {
+                        self.aux_streams[0].wait_event(&self.ev_fork)?;
+                        layer.wk.run_xoff(&self.aux_streams[0], cublas, &self.ws_conv, &self.ws_k, ws_w16, &self.ws_x16, 256 * 1024, m_i32)?;
+                    }
+                    if fv {
+                        self.aux_streams[1].wait_event(&self.ev_fork)?;
+                        layer.wv.run_xoff(&self.aux_streams[1], cublas, &self.ws_conv, &self.ws_v, ws_w16, &self.ws_x16, 512 * 1024, m_i32)?;
+                    }
+                }
+                layer.wq.run_xoff(stream, cublas, &self.ws_conv, &self.ws_q, ws_w16, &self.ws_x16, 0, m_i32)?;
+                if !fk { layer.wk.run(stream, cublas, &self.ws_conv, &self.ws_k, ws_w16, &self.ws_x16, m_i32)?; }
+                if !fv { layer.wv.run(stream, cublas, &self.ws_conv, &self.ws_v, ws_w16, &self.ws_x16, m_i32)?; }
+                if fk { self.ev_j1.record(&self.aux_streams[0])?; stream.wait_event(&self.ev_j1)?; }
+                if fv { self.ev_j2.record(&self.aux_streams[1])?; stream.wait_event(&self.ev_j2)?; }
+
+                rt_dflash_qk_norm_rope_neox_batched(
+                    stream, Some(&self.ws_q), &self.ws_k, Some(&layer.q_norm), &layer.k_norm,
+                    self.n_q_heads as i32, self.n_kv_heads as i32, &self.d_batch_row_pos, m_i32, self.rope_base, self.eps,
+                )?;
+                rt_dflash_attn_noncausal_batched(
+                    stream, &self.ws_q, &self.ws_k, &self.ws_v,
+                    &layer.k_ring, &layer.v_ring, stride_halfs, part_o, part_m, part_l, &self.ws_attn_o,
+                    &self.d_batch_seq_df_slots, &self.d_batch_seq_base_pos,
+                    n_seqs as i32, seq_len as i32, self.ring_size as i32, self.swa_window as i32,
+                )?;
+
+                layer.wo.run(stream, cublas, &self.ws_attn_o, &self.ws_branch, ws_w16, &self.ws_x16, m_i32)?;
+                rt_dflash_conv_batched(stream, &self.ws_branch, &self.ws_dyn, &layer.aconv_base, &self.ws_conv, m_i32, seq_len as i32, d_i32, g_i32, 1)?;
+                rt_add_f32(stream, &self.ws_conv, &self.ws_cur, &self.ws_cur, total_rows * d_model)?;
+
+                rt_rmsnorm(stream, &self.ws_cur, Some(&layer.ffn_norm), &self.ws_norm, m_i32, d_i32, self.eps)?;
+                layer.fconv_proj.run(stream, cublas, &self.ws_norm, &self.ws_dyn, ws_w16, &self.ws_x16, m_i32)?;
+                rt_dflash_conv_batched(stream, &self.ws_norm, &self.ws_dyn, &layer.fconv_base, &self.ws_conv, m_i32, seq_len as i32, d_i32, g_i32, 0)?;
+
+                if layer.ffn_up.is_kquant() {
+                    self.ev_fork.record(stream)?;
+                    self.aux_streams[0].wait_event(&self.ev_fork)?;
+                    layer.ffn_gate.run_xoff(stream, cublas, &self.ws_conv, &self.ws_ffn_g, ws_w16, &self.ws_x16, 0, m_i32)?;
+                    layer.ffn_up.run_xoff(&self.aux_streams[0], cublas, &self.ws_conv, &self.ws_ffn_u, ws_w16, &self.ws_x16, 256 * 1024, m_i32)?;
+                    self.ev_j1.record(&self.aux_streams[0])?;
+                    stream.wait_event(&self.ev_j1)?;
+                } else {
+                    layer.ffn_gate.run(stream, cublas, &self.ws_conv, &self.ws_ffn_g, ws_w16, &self.ws_x16, m_i32)?;
+                    layer.ffn_up.run(stream, cublas, &self.ws_conv, &self.ws_ffn_u, ws_w16, &self.ws_x16, m_i32)?;
+                }
+                rt_swiglu(stream, &self.ws_ffn_g, &self.ws_ffn_u, &self.ws_ffn_g, total_rows * self.d_ff)?;
+                layer.ffn_down.run(stream, cublas, &self.ws_ffn_g, &self.ws_branch, ws_w16, &self.ws_x16, m_i32)?;
+                rt_dflash_conv_batched(stream, &self.ws_branch, &self.ws_dyn, &layer.fconv_base, &self.ws_conv, m_i32, seq_len as i32, d_i32, g_i32, 1)?;
+                rt_add_f32(stream, &self.ws_conv, &self.ws_cur, &self.ws_cur, total_rows * d_model)?;
+            }
+
+            rt_rmsnorm(stream, &self.ws_cur, Some(&self.out_norm), &self.ws_cur, m_i32, d_i32, self.eps)?;
+            let row_bytes = d_model * 4;
+            for s in 0..n_seqs {
+                let src_off = (s * seq_len + 1) * row_bytes;
+                let dst_off = (s * offer_per_seq) * row_bytes;
+                let nbytes = offer_per_seq * row_bytes;
+                unsafe {
+                    glimmer_cuda::runtime::rt_memcpy_d2d_offset(
+                        &self.ws_offer_hid, dst_off, &self.ws_cur, src_off, nbytes, stream,
+                    )?;
+                }
+            }
+
+            let fork_sel = self.sel_h.is_kquant();
+            if fork_sel {
+                self.ev_fork.record(stream)?;
+                self.aux_streams[0].wait_event(&self.ev_fork)?;
+                self.sel_h.run_xoff(&self.aux_streams[0], cublas, &self.ws_offer_hid, &self.ws_gate, ws_w16, &self.ws_x16, 256 * 1024, total_offers as i32)?;
+            }
+
+            let draft_vocab = weights.draft_vocab_size() as i32;
+            let full_vocab = weights.hparams.vocab_size as i32;
+            match &weights.output_head {
+                crate::weights::LinearWeight::Q6K { data, k, .. } => {
+                    rt_q6k_gemm_m16_sub(
+                        stream, &self.ws_offer_hid, data, ws_logits_m16, &self.ws_x16,
+                        total_offers as i32, *k as i32, draft_vocab, full_vocab,
+                    )?;
+                }
+                _ => bail!("DFlash 2 expects Q6_K output.weight"),
+            }
+            rt_batch_top16(
+                stream, ws_logits_m16, total_offers as i32, draft_vocab,
+                &self.ws_top_ids, &self.ws_top_vals, &self.ws_top_tmp,
+            )?;
+            if fork_sel {
+                self.ev_j1.record(&self.aux_streams[0])?;
+                stream.wait_event(&self.ev_j1)?;
+            } else {
+                self.sel_h.run(stream, cublas, &self.ws_offer_hid, &self.ws_gate, ws_w16, &self.ws_x16, total_offers as i32)?;
+            }
+            Ok(())
+        };
+
+        if use_cuda_graphs {
+            let key = (n_seqs, seq_len);
+            if !self.draft_batched_graphs.contains_key(&key) {
+                stream.sync()?;
+                let exec = CudaGraphExec::capture(stream, record_batched_draft)?;
+                self.draft_batched_graphs.insert(key, exec);
+            }
+            self.draft_batched_graphs.get(&key).unwrap().launch(stream)?;
+        } else {
+            record_batched_draft()?;
+        }
+
+        let ids_bytes = unsafe {
+            std::slice::from_raw_parts_mut(self.host_ids.as_mut_ptr() as *mut u8, total_offers * self.top_k * 4)
+        };
+        self.ws_top_ids.copy_to_host(ids_bytes, stream)?;
+        self.ws_top_vals.copy_to_f32(&mut self.host_vals[..total_offers * self.top_k], stream)?;
+        self.ws_gate.copy_to_f32(&mut self.host_gate[..total_offers * self.rank], stream)?;
+        stream.sync()?;
+        if weights.is_output_permuted() {
+            for id in &mut self.host_ids[..total_offers * self.top_k] {
+                *id = weights.perm_to_vocab(*id);
+            }
+        }
+
+        let mut trees = Vec::with_capacity(n_seqs);
+        for s in 0..n_seqs {
+            let want = max_offers[s].min(offer_per_seq);
+            let tree = self.build_draft_tree(
+                last_toks[s],
+                s * offer_per_seq,
+                want,
+                (want + 1).min(seq_len),
+                max_branch,
+                min_p,
+                temperatures[s],
+                weights.hparams.logit_scale,
+            )?;
+            trees.push(tree);
+        }
+        Ok(trees)
+    }
+
+    /// True Single-Pass Batched Tap Injection for `B = 2..=4` (`v2.4.0`)!
+    /// Reads `ws_taps[0..16]` directly (ZERO staging copy!) and runs `fc` + 5x `wk/wv` + batched ring append
+    /// ONCE inside ONE captured `M=16` CUDA Graph (`row_df_slots[r] < 0` rows are skipped!).
+    pub fn inject_taps_batched(
+        &mut self,
+        row_df_slots: &[i32; 16],
+        row_positions: &[i32; 16],
+        stream: &CudaStream,
+        cublas: &CublasHandle,
+        ws_w16: &GpuBuf,
+        use_cuda_graphs: bool,
+    ) -> Result<()> {
+        let df_bytes = unsafe { std::slice::from_raw_parts(row_df_slots.as_ptr() as *const u8, 16 * 4) };
+        let pos_bytes = unsafe { std::slice::from_raw_parts(row_positions.as_ptr() as *const u8, 16 * 4) };
+        self.d_batch_row_df_slots.copy_from_host(df_bytes, stream)?;
+        self.d_batch_row_pos.copy_from_host(pos_bytes, stream)?;
+
+        let record_batched_inject = || -> Result<()> {
+            let m = 16i32;
+            let stride_halfs = self.n_kv_heads * self.ring_size * self.head_dim;
+            self.fc.run(stream, cublas, &self.ws_taps, &self.ws_enc, ws_w16, &self.ws_x16, m)?;
+            rt_rmsnorm(stream, &self.ws_enc, Some(&self.enc_norm), &self.ws_enc, m, self.d_model as i32, self.eps)?;
+            for layer in &self.layers {
+                if layer.wv.is_kquant() {
+                    self.ev_fork.record(stream)?;
+                    self.aux_streams[0].wait_event(&self.ev_fork)?;
+                    layer.wk.run_xoff(stream, cublas, &self.ws_enc, &self.ws_inj_k, ws_w16, &self.ws_x16, 0, m)?;
+                    layer.wv.run_xoff(&self.aux_streams[0], cublas, &self.ws_enc, &self.ws_inj_v, ws_w16, &self.ws_x16, 256 * 1024, m)?;
+                    self.ev_j1.record(&self.aux_streams[0])?;
+                    stream.wait_event(&self.ev_j1)?;
+                } else {
+                    layer.wk.run(stream, cublas, &self.ws_enc, &self.ws_inj_k, ws_w16, &self.ws_x16, m)?;
+                    layer.wv.run(stream, cublas, &self.ws_enc, &self.ws_inj_v, ws_w16, &self.ws_x16, m)?;
+                }
+                rt_dflash_qk_norm_rope_neox_batched(
+                    stream, None, &self.ws_inj_k, None, &layer.k_norm,
+                    0, self.n_kv_heads as i32, &self.d_batch_row_pos, m, self.rope_base, self.eps,
+                )?;
+                rt_dflash_ring_append_batched(
+                    stream, &self.ws_inj_k, &self.ws_inj_v, &layer.k_ring, &layer.v_ring,
+                    stride_halfs, &self.d_batch_row_df_slots, &self.d_batch_row_pos, m, self.ring_size as i32,
+                )?;
+            }
+            Ok(())
+        };
+
+        if use_cuda_graphs {
+            if self.inject_batched_graph.is_none() {
+                stream.sync()?;
+                let exec = CudaGraphExec::capture(stream, record_batched_inject)?;
+                self.inject_batched_graph = Some(exec);
+            }
+            return self.inject_batched_graph.as_ref().unwrap().launch(stream);
+        }
+        record_batched_inject()
+    }
+
+    pub fn ring_total_bytes(&self) -> usize {
+        self.n_layers * 2 * (self.n_kv_heads * self.ring_size * self.head_dim * 2)
+    }
+
+    pub fn park_rings(&self, stream: &CudaStream) -> Result<PinnedHostBuf> {
+        self.park_rings_slot(0, stream)
+    }
+
+    pub fn park_rings_slot(&self, df_slot: usize, stream: &CudaStream) -> Result<PinnedHostBuf> {
+        let half = self.ring_slot_half_bytes();
+        let slot_off = df_slot * half;
+        let mut buf = PinnedHostBuf::alloc(self.n_layers * 2 * half)?;
+        let dst = buf.as_mut_slice();
+        let mut off = 0usize;
+        for layer in &self.layers {
+            layer.k_ring.copy_to_host_from_offset(slot_off, &mut dst[off..off + half], stream)?;
+            off += half;
+            layer.v_ring.copy_to_host_from_offset(slot_off, &mut dst[off..off + half], stream)?;
+            off += half;
+        }
+        Ok(buf)
+    }
+
+    pub fn restore_rings(&self, buf: &PinnedHostBuf, stream: &CudaStream) -> Result<()> {
+        self.restore_rings_slot(0, buf, stream)
+    }
+
+    pub fn restore_rings_slot(&self, df_slot: usize, buf: &PinnedHostBuf, stream: &CudaStream) -> Result<()> {
+        let half = self.ring_slot_half_bytes();
+        let slot_off = df_slot * half;
+        let mut off = 0usize;
+        for layer in &self.layers {
+            unsafe {
+                let sk = std::slice::from_raw_parts((buf.as_ptr() as *const u8).add(off), half);
+                layer.k_ring.copy_from_host_at(slot_off, sk, stream)?;
+                off += half;
+                let sv = std::slice::from_raw_parts((buf.as_ptr() as *const u8).add(off), half);
+                layer.v_ring.copy_from_host_at(slot_off, sv, stream)?;
+                off += half;
+            }
+        }
+        Ok(())
+    }
+}

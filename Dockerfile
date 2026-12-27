@@ -1,0 +1,44 @@
+FROM nvidia/cuda:13.5.0-devel-ubuntu24.04 AS builder
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    CUDA_HOME=/usr/local/cuda \
+    PATH="/root/.cargo/bin:/usr/local/cuda/bin:${PATH}"
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        build-essential \
+        ca-certificates \
+        curl \
+        pkg-config \
+    && rm -rf /var/lib/apt/lists/* \
+    && curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+       | sh -s -- -y --default-toolchain stable --profile minimal
+
+WORKDIR /src
+COPY Cargo.toml README.md ./
+COPY crates ./crates
+
+# Run pure-Rust unit tests (glimmer-core) and compile all sm_89 CUDA + Rust release binaries.
+RUN cargo test --workspace --exclude glimmer-cuda --exclude glimmer-bench --exclude glimmer-runtime --exclude glimmer-cli --exclude glimmer-server \
+    && cargo build --release --bin glimmer-bench --bin glimmer-cli --bin glimmer-server
+
+FROM nvidia/cuda:13.5.0-runtime-ubuntu24.04
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    NVIDIA_VISIBLE_DEVICES=all \
+    NVIDIA_DRIVER_CAPABILITIES=compute,utility
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        curl \
+        ffmpeg \
+        poppler-utils \
+        unzip \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=builder /src/target/release/glimmer-server /usr/local/bin/glimmer-server
+COPY --from=builder /src/target/release/glimmer-cli /usr/local/bin/glimmer-cli
+COPY --from=builder /src/target/release/glimmer-bench /usr/local/bin/glimmer-bench
+
+EXPOSE 8080
+ENTRYPOINT ["/usr/local/bin/glimmer-server"]
+CMD ["--model-dir", "/models", "--host", "0.0.0.0", "--port", "8080", "--max-ctx", "1048576", "--ubatch", "512"]

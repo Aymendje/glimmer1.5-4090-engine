@@ -1,0 +1,83 @@
+name: glimmer1.5-4090-engine
+
+services:
+  glimmer:
+    image: glimmer1.5-4090-engine:2.11.1
+    build:
+      context: .
+      dockerfile: Dockerfile
+    init: true
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
+    ports:
+      - "${GLIMMER_PORT:-8080}:8080"
+    environment:
+      - NVIDIA_VISIBLE_DEVICES=all
+      - GLIMMER_MODEL_NAME=${GLIMMER_MODEL_NAME:-muse-glimmer-1.5}
+      - GLIMMER_SWA_Q8=${GLIMMER_SWA_Q8:-0}
+      - GLIMMER_EXACT_PREFILL=${GLIMMER_EXACT_PREFILL:-1}
+      - GLIMMER_PAUSED_DDR4_MAX_MB=${GLIMMER_PAUSED_DDR4_MAX_MB:-49152}
+      - GLIMMER_DFLASH_TREE=${GLIMMER_DFLASH_TREE:-1}
+      - GLIMMER_DFLASH_TREE_BRANCH=${GLIMMER_DFLASH_TREE_BRANCH:-4}
+      - GLIMMER_TREE_GREEDY_SCALE=${GLIMMER_TREE_GREEDY_SCALE:-0.50}
+      - GLIMMER_TREE_SAMPLE_MULT=${GLIMMER_TREE_SAMPLE_MULT:-1.0}
+      - GLIMMER_DRAFT_VOCAB=${GLIMMER_DRAFT_VOCAB:-0}
+      - GLIMMER_ADAPTIVE_SPEC=${GLIMMER_ADAPTIVE_SPEC:-1}
+      - GLIMMER_EXL3_BM32=${GLIMMER_EXL3_BM32:-1}
+      - GLIMMER_VISION_CACHE_MB=${GLIMMER_VISION_CACHE_MB:-2048}
+      - GLIMMER_STREAM_MAX_SESSIONS=${GLIMMER_STREAM_MAX_SESSIONS:-16}
+      - GLIMMER_STREAM_API_KEY=${GLIMMER_STREAM_API_KEY:-}
+      - GLIMMER_STT_URL=${GLIMMER_STT_URL:-}
+      - GLIMMER_STT_MODEL=${GLIMMER_STT_MODEL:-whisper-1}
+      - GLIMMER_STT_LANGUAGE=${GLIMMER_STT_LANGUAGE:-en}
+      - GLIMMER_STT_API_KEY=${GLIMMER_STT_API_KEY:-}
+    command:
+      - --model-dir
+      - /models
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8080"
+      - --max-ctx
+      - "${GLIMMER_MAX_CTX:-1048576}"
+      - --ubatch
+      - "${GLIMMER_UBATCH:-1024}"
+      - --max-batch
+      - "${GLIMMER_MAX_BATCH:-16}"
+      - --dflash-min-p
+      - "${GLIMMER_DFLASH_MIN_P:-0.0}"
+      - --video-max-frames
+      - "${GLIMMER_VIDEO_MAX_FRAMES:-180}"
+      - --video-fps
+      - "${GLIMMER_VIDEO_FPS:-1.0}"
+      - --video-scene-threshold
+      - "${GLIMMER_VIDEO_SCENE_THRESHOLD:-0.25}"
+      - --image-max-tokens
+      - "${GLIMMER_IMAGE_MAX_TOKENS:-4096}"
+      - --slot-idle-ttl-secs
+      - "${GLIMMER_SLOT_IDLE_TTL_SECS:-7200}"
+      - --pdf-max-pages
+      - "${GLIMMER_PDF_MAX_PAGES:-128}"
+      - --pdf-dpi
+      - "${GLIMMER_PDF_DPI:-185}"
+      - --slot-snapshot-dir
+      - /slots
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    volumes:
+      - "${GLIMMER_MODEL_DIR:-./models}:/models:ro"
+      - "${GLIMMER_SLOTS_DIR:-./slots}:/slots"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    restart: unless-stopped

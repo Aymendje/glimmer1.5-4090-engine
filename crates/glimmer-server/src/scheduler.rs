@@ -1,0 +1,2235 @@
+use anyhow::{bail, Context, Result};
+use base64::Engine as _;
+use glimmer_core::json_fsm::SchemaNode;
+use glimmer_core::tokenizer::{
+    render_glimmer_chat_prompt, strip_json_markdown_fence, ChatMessage, GlimmerStreamParser,
+    ParsedGlimmerReply, StreamDelta, EOS_ID, EOT_ID,
+};
+use glimmer_runtime::{
+    extract_and_transcribe_video_audio, extract_office_document_text, transcribe_audio_bytes,
+    EncodedMediaChunk, GenerationStats, GlimmerEngine, JsonChannelGuard, OffloadedBuf, PagedKvPool,
+    PdfPageContent, SampleParams, SamplingGuards, TokenLogprob, ToolCallChannelGuard,
+    MAX_DFLASH_SLOTS, PAGE_SIZE,
+};
+use serde::Serialize;
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
+use tokio::sync::{mpsc, oneshot};
+
+#[derive(Debug, Clone, Serialize)]
+pub struct HealthSnapshot {
+    pub status: &'static str,
+    pub loaded: bool,
+    pub engine: &'static str,
+    pub model: String,
+    pub max_ctx: usize,
+    pub max_batch: usize,
+    pub swa_q8: bool,
+    pub exact_prefill: bool,
+    pub dflash_enabled: bool,
+    pub dflash_slots: usize,
+    pub dflash_tree: bool,
+    pub dflash_tree_branch: usize,
+    pub draft_vocab: usize,
+    pub adaptive_spec: bool,
+    pub vision_enabled: bool,
+    pub vision_cache_entries: usize,
+    pub stt_enabled: bool,
+    pub abl_enabled: bool,
+    pub slot_idle_ttl_secs: u64,
+    pub active_slot: String,
+    pub active_tokens: usize,
+    pub parked_slots: Vec<String>,
+    pub unified_paged_mode: bool,
+    pub active_batch_size: usize,
+    pub queued_requests: usize,
+    pub paused_jobs: usize,
+    pub radix_cached_pages: usize,
+    pub d2d_swa_forks: u64,
+    pub h2d_swa_restores: u64,
+    pub total_pauses: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct MetricsSnapshot {
+    pub requests_total: u64,
+    pub requests_errors_total: u64,
+    pub prompt_tokens_total: u64,
+    pub cached_tokens_total: u64,
+    pub generated_tokens_total: u64,
+    pub dflash_steps_total: u64,
+    pub dflash_drafted_total: u64,
+    pub dflash_accepted_total: u64,
+    pub prefill_seconds_total: f64,
+    pub decode_seconds_total: f64,
+    pub start_time: Instant,
+}
+
+impl Default for MetricsSnapshot {
+    fn default() -> Self {
+        Self {
+            requests_total: 0,
+            requests_errors_total: 0,
+            prompt_tokens_total: 0,
+            cached_tokens_total: 0,
+            generated_tokens_total: 0,
+            dflash_steps_total: 0,
+            dflash_drafted_total: 0,
+            dflash_accepted_total: 0,
+            prefill_seconds_total: 0.0,
+            decode_seconds_total: 0.0,
+            start_time: Instant::now(),
+        }
+    }
+}
+
+pub enum JobEvent {
+    Delta {
+        delta: StreamDelta,
+        logprob: Option<TokenLogprob>,
+    },
+    Finished {
+        parsed: ParsedGlimmerReply,
+        stats: GenerationStats,
+        hit_stop: bool,
+        streamed_tool_calls: bool,
+        logprobs: Option<Vec<TokenLogprob>>,
+    },
+    Error(String),
+}
+
+pub struct JobRequest {
+    #[allow(dead_code)]
+    pub slot_id: String,
+    pub priority: u8,
+    pub messages: Vec<ChatMessage>,
+    pub tools: Option<Vec<serde_json::Value>>,
+    pub effort: String,
+    pub rf_instruction: Option<String>,
+    pub forced_tool_prefix: Option<String>,
+    pub require_tool_call: bool,
+    pub params: SampleParams,
+    pub logit_bias: Option<HashMap<u32, f32>>,
+    pub json_schema: Option<Arc<SchemaNode>>,
+    pub stop_sequences: Vec<String>,
+    pub is_json_mode: bool,
+    pub started_in_user: bool,
+    pub pre_encoded_chunks: Vec<EncodedMediaChunk>,
+    pub cancel: Arc<AtomicBool>,
+    pub event_tx: mpsc::UnboundedSender<JobEvent>,
+}
+
+pub enum SchedulerCmd {
+    Submit(JobRequest),
+    EncodeStreamFrame {
+        rgb: Vec<u8>,
+        prev_rgb: Option<Vec<u8>>,
+        width: u32,
+        height: u32,
+        content_hash: u64,
+        max_tokens: usize,
+        temporal_pair: bool,
+        time_s: f64,
+        reply: oneshot::Sender<Result<EncodedMediaChunk>>,
+    },
+    Shutdown(oneshot::Sender<()>),
+}
+
+pub struct SchedulerConfig {
+    pub model_name: String,
+    pub max_ctx: usize,
+    pub max_batch: usize,
+    pub video_max_frames: usize,
+    pub video_fps: f32,
+    pub video_scene_threshold: f32,
+    pub pdf_max_pages: usize,
+    pub pdf_dpi: u32,
+    pub stt_url: String,
+    pub stt_api_key: Option<String>,
+    pub stt_model: String,
+    pub stt_language: String,
+    pub slot_snapshot_dir: Option<PathBuf>,
+    pub paused_ddr4_budget_bytes: usize,
+    pub adaptive_spec: bool,
+}
+
+pub struct SchedulerHandle {
+    pub cmd_tx: mpsc::UnboundedSender<SchedulerCmd>,
+    pub health: Arc<RwLock<HealthSnapshot>>,
+    pub metrics: Arc<RwLock<MetricsSnapshot>>,
+}
+
+struct PreparedJob {
+    id: u64,
+    req: JobRequest,
+    prompt_tokens: Vec<u32>,
+    vision_map: HashMap<u32, Vec<f32>>,
+}
+
+struct ActiveJob {
+    id: u64,
+    req: JobRequest,
+    prompt_tokens: Vec<u32>,
+    /// Exact tokens currently resident in KV (`all_tokens.len() == seq_len` once prefilled!).
+    all_tokens: Vec<u32>,
+    vision_map: HashMap<u32, Vec<f32>>,
+    swa_slot: usize,
+    block_table: Vec<i32>,
+    /// Number of prompt tokens already prefilled (`== prompt_tokens.len()` once decoding)
+    prefill_pos: usize,
+    /// Current KV length (increases by 1 per batched decode step, or `accept + 1` per DFlash 2 step)
+    seq_len: usize,
+    /// Next sampled token to feed into the next decode/verify step
+    next_tok: u32,
+    generated_count: usize,
+    token_counts: HashMap<u32, u32>,
+    guards: Option<SamplingGuards>,
+    parser: GlimmerStreamParser,
+    rng_state: u64,
+    stats: GenerationStats,
+    prefill_burst_start: Option<Instant>,
+    decode_start: Option<Instant>,
+    abl_on: bool,
+    /// Assigned DFlash 2 drafter ring slot (`0..MAX_DFLASH_SLOTS`), if any!
+    dflash_slot: Option<usize>,
+    /// True if `dflash_slot` drafter ring is populated & synced for this job's KV prefix.
+    dflash_synced: bool,
+    /// Adaptive speculation rolling telemetry (`v2.10.0`)
+    spec_ema_tok_per_step: f32,
+    spec_steps_seen: usize,
+    spec_cooldown: usize,
+    /// Collected exact `to=user` content token log-probabilities (only populated if `params.want_logprobs`).
+    content_logprobs: Vec<TokenLogprob>,
+}
+
+struct PausedJob {
+    job: ActiveJob,
+    was_decoding: bool,
+    swa_offload: OffloadedBuf,
+    /// `None` if Global KV pages stayed pinned in the 1M VRAM pool (`0 ms` copy!);
+    /// `Some((buf, n_pages))` if Global KV pages were also offloaded to DDR4/NVMe!
+    global_offload: Option<(OffloadedBuf, usize)>,
+    paused_at: Instant,
+}
+
+fn fetch_media_bytes(url: &str) -> Result<Vec<u8>> {
+    if let Some(rest) = url.strip_prefix("data:") {
+        let (_meta, b64) = rest.split_once(',').context("invalid data: URI")?;
+        let cleaned: String = b64.chars().filter(|c| !c.is_whitespace()).collect();
+        return base64::engine::general_purpose::STANDARD
+            .decode(cleaned)
+            .context("invalid base64 media payload");
+    }
+    if url.starts_with("http://") || url.starts_with("https://") {
+        let out = Command::new("curl")
+            .args(["-fsSL", "--max-time", "30", "--max-filesize", "104857600", "--", url])
+            .output()
+            .context("failed to execute curl to fetch media URL")?;
+        if !out.status.success() {
+            bail!("failed to fetch media URL: {}", String::from_utf8_lossy(&out.stderr));
+        }
+        return Ok(out.stdout);
+    }
+    bail!("unsupported media URL scheme (expected data:...;base64,... or http(s)://...)")
+}
+
+fn extract_media_url(part: &serde_json::Value) -> Option<String> {
+    for key in ["image_url", "video_url", "audio_url", "pdf_url", "file", "document"] {
+        if let Some(v) = part.get(key) {
+            if let Some(s) = v.as_str() {
+                return Some(s.to_string());
+            }
+            for sub in ["url", "file_data", "data"] {
+                if let Some(s) = v.get(sub).and_then(|u| u.as_str()) {
+                    return Some(s.to_string());
+                }
+            }
+        }
+    }
+    for key in ["url", "file_data"] {
+        if let Some(s) = part.get(key).and_then(|u| u.as_str()) {
+            return Some(s.to_string());
+        }
+    }
+    None
+}
+
+fn extract_filename_hint(part: &serde_json::Value, url: &str) -> String {
+    if let Some(f) = part.get("file") {
+        if let Some(n) = f.get("filename").and_then(|v| v.as_str()) {
+            return n.to_string();
+        }
+    }
+    if let Some(n) = part.get("filename").and_then(|v| v.as_str()) {
+        return n.to_string();
+    }
+    if let Some(rest) = url.strip_prefix("data:") {
+        if let Some((mime, _)) = rest.split_once(',') {
+            return mime.to_string();
+        }
+    }
+    url.to_string()
+}
+
+fn is_office_or_text_doc(bytes: &[u8], hint: &str) -> bool {
+    let lower = hint.to_lowercase();
+    if bytes.starts_with(b"PK\x03\x04") {
+        return true;
+    }
+    for kw in [
+        ".docx", ".xlsx", ".pptx", ".csv", ".tsv", ".txt", ".md", ".json", ".xml", ".html",
+        "wordprocessingml", "spreadsheetml", "presentationml", "text/csv", "text/plain",
+        "text/markdown", "text/html", "application/json", "application/xml",
+    ] {
+        if lower.contains(kw) {
+            return true;
+        }
+    }
+    false
+}
+
+fn prepare_multimodal_prompt(
+    eng: &mut GlimmerEngine,
+    req: &JobRequest,
+    cfg: &SchedulerConfig,
+) -> Result<(Vec<u32>, HashMap<u32, Vec<f32>>)> {
+    let mut rewritten = Vec::with_capacity(req.messages.len() + 1);
+    let mut chunks: Vec<EncodedMediaChunk> = Vec::new();
+
+    for msg in &req.messages {
+        let mut m = msg.clone();
+        if let Some(serde_json::Value::Array(arr)) = &msg.content {
+            let mut new_parts = Vec::with_capacity(arr.len());
+            for part in arr {
+                let ptype = part.get("type").and_then(|x| x.as_str()).unwrap_or("");
+                match ptype {
+                    "pre_encoded_image" => {
+                        let idx = part
+                            .get("index")
+                            .and_then(|v| v.as_u64())
+                            .context("missing index in pre_encoded_image")? as usize;
+                        let chunk = req
+                            .pre_encoded_chunks
+                            .get(idx)
+                            .context("pre_encoded_image index out of bounds")?
+                            .clone();
+                        chunks.push(chunk);
+                        new_parts.push(serde_json::json!({"type": "image"}));
+                    }
+                    "pre_encoded_video" => {
+                        let idx = part
+                            .get("index")
+                            .and_then(|v| v.as_u64())
+                            .context("missing index in pre_encoded_video")? as usize;
+                        let chunk = req
+                            .pre_encoded_chunks
+                            .get(idx)
+                            .context("pre_encoded_video index out of bounds")?
+                            .clone();
+                        let ci = part.get("chunk").and_then(|v| v.as_u64()).unwrap_or(0);
+                        let n = part.get("chunks").and_then(|v| v.as_u64()).unwrap_or(1);
+                        let time_str = part
+                            .get("time")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.to_string())
+                            .unwrap_or_else(|| format!("{:.1}", chunk.time_s));
+                        chunks.push(chunk);
+                        new_parts.push(serde_json::json!({
+                            "type": "video",
+                            "chunk": ci,
+                            "chunks": n,
+                            "time": time_str
+                        }));
+                    }
+                    "image" | "input_image" | "image_url" | "file" | "input_file" | "pdf_url" | "document" => {
+                        let url = extract_media_url(part).context("missing media URL in image/file part")?;
+                        let hint = extract_filename_hint(part, &url);
+                        let bytes = fetch_media_bytes(&url)?;
+                        let is_pdf = url.starts_with("data:application/pdf")
+                            || ptype == "pdf_url"
+                            || hint.to_lowercase().ends_with(".pdf")
+                            || bytes.starts_with(b"%PDF-");
+                        if is_pdf {
+                            let pages = eng.encode_pdf_hybrid_bytes(&bytes, cfg.pdf_max_pages, cfg.pdf_dpi)?;
+                            for pg in pages {
+                                match pg {
+                                    PdfPageContent::DigitalText { page, text } => {
+                                        new_parts.push(serde_json::json!({
+                                            "type": "text",
+                                            "text": format!("\n[PDF Page {page} (digital text)]\n{text}\n")
+                                        }));
+                                    }
+                                    PdfPageContent::EncodedImage { page, chunk } => {
+                                        new_parts.push(serde_json::json!({
+                                            "type": "text",
+                                            "text": format!("\n[PDF Page {page}]\n")
+                                        }));
+                                        new_parts.push(serde_json::json!({"type": "image"}));
+                                        chunks.push(chunk);
+                                    }
+                                }
+                            }
+                        } else if (ptype == "file" || ptype == "input_file" || ptype == "document")
+                            && is_office_or_text_doc(&bytes, &hint)
+                        {
+                            let extracted = extract_office_document_text(&bytes, &hint)?;
+                            let label = if hint.len() <= 80 && !hint.starts_with("data:") {
+                                hint
+                            } else {
+                                "attachment".to_string()
+                            };
+                            new_parts.push(serde_json::json!({
+                                "type": "text",
+                                "text": format!("\n[Document: {label}]\n{extracted}\n")
+                            }));
+                        } else {
+                            chunks.push(eng.encode_image_bytes(&bytes)?);
+                            new_parts.push(serde_json::json!({"type": "image"}));
+                        }
+                    }
+                    "audio" | "input_audio" | "audio_url" => {
+                        let (bytes, ext_hint) = if let Some(ia) = part.get("input_audio") {
+                            let b64 = ia
+                                .get("data")
+                                .and_then(|v| v.as_str())
+                                .context("missing input_audio.data")?;
+                            let fmt = ia.get("format").and_then(|v| v.as_str()).unwrap_or("wav");
+                            let cleaned: String = b64.chars().filter(|c| !c.is_whitespace()).collect();
+                            let decoded = base64::engine::general_purpose::STANDARD
+                                .decode(cleaned)
+                                .context("invalid base64 input_audio.data")?;
+                            (decoded, fmt.to_string())
+                        } else {
+                            let url = extract_media_url(part).context("missing audio_url in audio part")?;
+                            let hint = extract_filename_hint(part, &url);
+                            let ext = if hint.contains("mp3") || hint.contains("mpeg") {
+                                "mp3"
+                            } else if hint.contains("ogg") || hint.contains("opus") {
+                                "ogg"
+                            } else if hint.contains("m4a") || hint.contains("mp4") {
+                                "m4a"
+                            } else if hint.contains("flac") {
+                                "flac"
+                            } else if hint.contains("webm") {
+                                "webm"
+                            } else {
+                                "wav"
+                            };
+                            (fetch_media_bytes(&url)?, ext.to_string())
+                        };
+                        let transcript = transcribe_audio_bytes(
+                            &bytes,
+                            &ext_hint,
+                            &cfg.stt_url,
+                            cfg.stt_api_key.as_deref(),
+                            &cfg.stt_model,
+                            &cfg.stt_language,
+                        )?;
+                        new_parts.push(serde_json::json!({
+                            "type": "text",
+                            "text": format!("\n[Audio Transcript]\n{transcript}\n")
+                        }));
+                    }
+                    "video" | "input_video" | "video_url" => {
+                        let url = extract_media_url(part).context("missing video_url.url in video part")?;
+                        let bytes = fetch_media_bytes(&url)?;
+                        // Overlap video audio-track STT on CPU/network IN PARALLEL with GPU 50L ViT frame encoding!
+                        let stt_handle = if !cfg.stt_url.is_empty() {
+                            let b_clone = bytes.clone();
+                            let s_url = cfg.stt_url.clone();
+                            let s_key = cfg.stt_api_key.clone();
+                            let s_mod = cfg.stt_model.clone();
+                            let s_lang = cfg.stt_language.clone();
+                            Some(std::thread::spawn(move || {
+                                extract_and_transcribe_video_audio(
+                                    &b_clone,
+                                    &s_url,
+                                    s_key.as_deref(),
+                                    &s_mod,
+                                    &s_lang,
+                                )
+                            }))
+                        } else {
+                            None
+                        };
+                        let vchunks = eng.encode_video_bytes(
+                            &bytes,
+                            cfg.video_max_frames,
+                            cfg.video_fps,
+                            cfg.video_scene_threshold,
+                        )?;
+                        let n = vchunks.len();
+                        for (ci, vc) in vchunks.into_iter().enumerate() {
+                            new_parts.push(serde_json::json!({
+                                "type": "video",
+                                "chunk": ci,
+                                "chunks": n,
+                                "time": format!("{:.1}", vc.time_s)
+                            }));
+                            chunks.push(vc);
+                        }
+                        if let Some(h) = stt_handle {
+                            match h.join() {
+                                Ok(Ok(Some(transcript))) => {
+                                    new_parts.push(serde_json::json!({
+                                        "type": "text",
+                                        "text": format!("\n[Video Audio Transcript]\n{transcript}\n")
+                                    }));
+                                }
+                                Ok(Ok(None)) => {}
+                                Ok(Err(e)) => {
+                                    eprintln!("[glimmer-audio] Video audio STT skipped (visual frames intact): {e}");
+                                }
+                                Err(_) => {}
+                            }
+                        }
+                    }
+                    _ => new_parts.push(part.clone()),
+                }
+            }
+            m.content = Some(serde_json::Value::Array(new_parts));
+        }
+        rewritten.push(m);
+    }
+
+    if let Some(ref instr) = req.rf_instruction {
+        if let Some(last_user) = rewritten.iter_mut().rev().find(|m| m.role == "user") {
+            match &mut last_user.content {
+                Some(serde_json::Value::String(s)) => {
+                    s.push_str("\n\n");
+                    s.push_str(instr);
+                }
+                Some(serde_json::Value::Array(arr)) => {
+                    arr.push(serde_json::json!({ "type": "text", "text": format!("\n\n{instr}") }));
+                }
+                other => {
+                    *other = Some(serde_json::Value::String(instr.to_string()));
+                }
+            }
+        } else {
+            rewritten.insert(
+                0,
+                ChatMessage {
+                    role: "system".to_string(),
+                    content: Some(serde_json::Value::String(instr.to_string())),
+                    reasoning_content: None,
+                    name: None,
+                    tool_call_id: None,
+                    tool_calls: None,
+                },
+            );
+        }
+    }
+
+    let mut prompt_str = render_glimmer_chat_prompt(&rewritten, req.tools.as_deref(), Some(&req.effort))?;
+    if let Some(ref forced) = req.forced_tool_prefix {
+        if let Some(base) = prompt_str.strip_suffix(" to=user<|message|>") {
+            prompt_str = format!("{base}{forced}");
+        } else {
+            prompt_str.push_str(forced);
+        }
+    } else if req.require_tool_call {
+        if let Some(base) = prompt_str.strip_suffix(" to=user<|message|>") {
+            prompt_str = base.to_string();
+        }
+    }
+    let raw_tokens = eng.tokenizer.encode(&prompt_str, false)?;
+    GlimmerEngine::expand_multimodal_tokens(&raw_tokens, &chunks)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn snapshot_health(
+    eng: &GlimmerEngine,
+    cfg: &SchedulerConfig,
+    active_batch_size: usize,
+    queued_requests: usize,
+    paused_jobs: usize,
+    radix_cached_pages: usize,
+    d2d_swa_forks: u64,
+    h2d_swa_restores: u64,
+    total_pauses: u64,
+) -> HealthSnapshot {
+    HealthSnapshot {
+        status: "ok",
+        loaded: true,
+        engine: "glimmer1.5-4090-engine-v2.11.1",
+        model: cfg.model_name.clone(),
+        max_ctx: cfg.max_ctx,
+        max_batch: cfg.max_batch,
+        swa_q8: eng.kv.swa_q8,
+        exact_prefill: !eng.opts.int8_ffn_prefill,
+        dflash_enabled: eng.dflash.is_some() && eng.opts.use_dflash,
+        dflash_slots: if eng.dflash.is_some() && eng.opts.use_dflash { MAX_DFLASH_SLOTS } else { 0 },
+        dflash_tree: eng.opts.dflash_tree && !eng.kv.swa_q8,
+        dflash_tree_branch: eng.opts.dflash_tree_branch,
+        draft_vocab: eng.weights.draft_vocab,
+        adaptive_spec: cfg.adaptive_spec,
+        vision_enabled: eng.vision.is_some(),
+        vision_cache_entries: eng.vision_cache_len(),
+        stt_enabled: !cfg.stt_url.is_empty(),
+        abl_enabled: eng.abl.is_some(),
+        slot_idle_ttl_secs: eng.opts.slot_idle_ttl_secs,
+        active_slot: eng.kv.active_slot_id.clone(),
+        active_tokens: eng.kv.seq_len(),
+        parked_slots: eng.kv.parked.keys().cloned().collect(),
+        unified_paged_mode: true,
+        active_batch_size,
+        queued_requests,
+        paused_jobs,
+        radix_cached_pages,
+        d2d_swa_forks,
+        h2d_swa_restores,
+        total_pauses,
+    }
+}
+
+fn lcp_len(a: &[u32], b: &[u32]) -> usize {
+    let lim = a.len().min(b.len());
+    let mut i = 0;
+    while i < lim && a[i] == b[i] {
+        i += 1;
+    }
+    i
+}
+
+/// Find the longest shared page-aligned prefix (`>= 256` tokens) among pending requests so we can
+/// prefill it ONCE into the Radix + SWA prefix cache before D2D-forking all concurrent requests!
+fn find_shared_prefix_candidate(pending: &VecDeque<PreparedJob>) -> Option<(usize, usize)> {
+    if pending.len() < 2 {
+        return None;
+    }
+    let sample = pending.len().min(16);
+    let mut best_idx = 0usize;
+    let mut best_len = 0usize;
+    for i in 0..sample {
+        for j in (i + 1)..sample {
+            let l = lcp_len(&pending[i].prompt_tokens, &pending[j].prompt_tokens);
+            let usable = l
+                .min(pending[i].prompt_tokens.len().saturating_sub(1))
+                .min(pending[j].prompt_tokens.len().saturating_sub(1));
+            let aligned = (usable / PAGE_SIZE) * PAGE_SIZE;
+            if aligned > best_len {
+                best_len = aligned;
+                best_idx = i;
+            }
+        }
+    }
+    if best_len >= 256 {
+        Some((best_idx, best_len))
+    } else {
+        None
+    }
+}
+
+/// Insert a prepared job respecting priority (high-priority jobs jump ahead of lower-priority ones, FIFO within tier).
+fn enqueue_by_priority(pending: &mut VecDeque<PreparedJob>, job: PreparedJob) {
+    let prio = job.req.priority;
+    if prio == 0 || pending.is_empty() {
+        pending.push_back(job);
+        return;
+    }
+    let pos = pending
+        .iter()
+        .position(|existing| existing.req.priority < prio)
+        .unwrap_or(pending.len());
+    pending.insert(pos, job);
+}
+
+fn build_sampling_guards(req: &JobRequest) -> Option<SamplingGuards> {
+    let json = if req.params.json_constrained {
+        if let Some(ref schema) = req.json_schema {
+            Some(JsonChannelGuard::from_schema(req.started_in_user, Arc::clone(schema)))
+        } else {
+            Some(JsonChannelGuard::new(
+                req.started_in_user,
+                req.params.json_require_object,
+            ))
+        }
+    } else {
+        None
+    };
+    let allow_self = req.effort != "off" && req.effort != "none";
+    let tool = req.tools.as_deref().and_then(|t| {
+        ToolCallChannelGuard::from_tools_opts(
+            t,
+            req.forced_tool_prefix.as_deref(),
+            req.require_tool_call,
+            allow_self,
+        )
+    });
+    if json.is_some() || tool.is_some() {
+        Some(SamplingGuards { json, tool })
+    } else {
+        None
+    }
+}
+
+/// Finalize a completed job, registering its full conversation prefix (`>= 128` tokens) into the warm
+/// Radix + SWA cache (with `live_gpu_slot = Some(job.swa_slot)` + optional `13.1 MiB` DFlash 2 ring for
+/// full-speed Turn 2+ DFlash!) before releasing!
+fn finalize_active_job(
+    mut job: ActiveJob,
+    engine: &GlimmerEngine,
+    pool: &mut PagedKvPool,
+    free_dflash_slots: &mut VecDeque<usize>,
+    metrics: &Arc<RwLock<MetricsSnapshot>>,
+) {
+    if let Some(t0) = job.decode_start {
+        job.stats.decode_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    }
+    job.stats.generated_tokens = job.generated_count;
+
+    if let Ok(mut m) = metrics.write() {
+        m.requests_total += 1;
+        m.prompt_tokens_total += job.stats.prompt_tokens as u64;
+        m.cached_tokens_total += job.stats.cached_tokens as u64;
+        m.generated_tokens_total += job.stats.generated_tokens as u64;
+        m.dflash_steps_total += job.stats.dflash_steps as u64;
+        m.dflash_drafted_total += job.stats.dflash_drafted as u64;
+        m.dflash_accepted_total += job.stats.dflash_accepted as u64;
+        m.prefill_seconds_total += job.stats.prefill_ms * 1e-3;
+        m.decode_seconds_total += job.stats.decode_ms * 1e-3;
+    }
+
+    // Register completed conversation's full pages into warm Radix+SWA cache for instant multi-turn reuse!
+    if !job.req.cancel.load(Ordering::Relaxed)
+        && job.prefill_pos == job.prompt_tokens.len()
+        && job.all_tokens.len() >= 128
+    {
+        if let Ok(swa_snap) = engine.kv.snapshot_swa_slot(job.swa_slot, &engine.stream) {
+            let df_snap = if let Some(ds) = job.dflash_slot.filter(|_| job.dflash_synced) {
+                engine
+                    .dflash
+                    .as_ref()
+                    .and_then(|df| df.park_rings_slot(ds, &engine.stream).ok())
+                    .inspect(|_| {
+                        let _ = engine.stream.sync();
+                    })
+            } else {
+                None
+            };
+            pool.register_prefix_full(
+                &job.all_tokens,
+                &job.block_table,
+                swa_snap,
+                Some(job.swa_slot),
+                df_snap,
+            );
+        }
+    }
+    if let Some(ds) = job.dflash_slot.take() {
+        free_dflash_slots.push_back(ds);
+    }
+
+    for delta in job.parser.flush_all() {
+        let _ = job.req.event_tx.send(JobEvent::Delta { delta, logprob: None });
+    }
+    let hit_stop = job.parser.hit_stop();
+    let streamed_tool_calls = job.parser.streamed_tool_calls();
+    let mut parsed = job.parser.finalize();
+    if job.req.is_json_mode && !parsed.content.is_empty() {
+        parsed.content = strip_json_markdown_fence(&parsed.content);
+    }
+    let logprobs = if job.req.params.want_logprobs {
+        Some(job.content_logprobs)
+    } else {
+        None
+    };
+    let _ = job.req.event_tx.send(JobEvent::Finished {
+        parsed,
+        stats: job.stats,
+        hit_stop,
+        streamed_tool_calls,
+        logprobs,
+    });
+    pool.release_pages(&job.block_table);
+    pool.free_swa_slot(job.swa_slot);
+}
+
+fn push_and_check_finish(
+    job: &mut ActiveJob,
+    tok: u32,
+    logprob: Option<TokenLogprob>,
+    tokenizer: &glimmer_core::tokenizer::GlimmerTokenizer,
+) -> bool {
+    job.generated_count += 1;
+    *job.token_counts.entry(tok).or_insert(0) += 1;
+    if let Some(ref mut gd) = job.guards {
+        gd.commit_token(tok, tokenizer);
+    }
+    let deltas = job.parser.push_token_id(tok, tokenizer);
+    let mut lp_opt = logprob;
+    for delta in deltas {
+        let delta_lp = if matches!(delta, StreamDelta::Content(_)) {
+            let lp = lp_opt.take();
+            if let Some(ref l) = lp {
+                job.content_logprobs.push(l.clone());
+            }
+            lp
+        } else {
+            None
+        };
+        if job
+            .req
+            .event_tx
+            .send(JobEvent::Delta {
+                delta,
+                logprob: delta_lp,
+            })
+            .is_err()
+        {
+            return true;
+        }
+    }
+    job.parser.hit_stop()
+        || tok == EOS_ID
+        || tok == EOT_ID
+        || job.generated_count >= job.req.params.max_tokens
+        || job.req.cancel.load(Ordering::Relaxed)
+}
+
+fn paused_ddr4_bytes(paused: &VecDeque<PausedJob>) -> usize {
+    paused
+        .iter()
+        .map(|p| {
+            let s = if p.swa_offload.is_pinned() { p.swa_offload.len_bytes() } else { 0 };
+            let g = p
+                .global_offload
+                .as_ref()
+                .map(|(b, _)| if b.is_pinned() { b.len_bytes() } else { 0 })
+                .unwrap_or(0);
+            s + g
+        })
+        .sum()
+}
+
+/// Spill oldest paused DDR4 buffers to NVMe (`<paused_dir>/job_<id>_*.bin`) if DDR4 budget is exceeded!
+fn enforce_paused_ddr4_budget(
+    paused: &mut VecDeque<PausedJob>,
+    budget: usize,
+    paused_dir: &PathBuf,
+) {
+    let mut cur_bytes = paused_ddr4_bytes(paused);
+    if cur_bytes <= budget {
+        return;
+    }
+    for pj in paused.iter_mut() {
+        if paused_ddr4_bytes_single(pj) == 0 {
+            continue;
+        }
+        let id = pj.job.id;
+        if pj.swa_offload.is_pinned() {
+            let sz = pj.swa_offload.len_bytes();
+            let path = paused_dir.join(format!("job_{id}_swa.bin"));
+            if let Err(e) = pj.swa_offload.spill_to_nvme(path) {
+                eprintln!("[glimmer-pause] NVMe SWA spill failed for job {id}: {e}");
+            } else {
+                cur_bytes = cur_bytes.saturating_sub(sz);
+                eprintln!("[glimmer-pause] Spilled paused job {id} SWA ({:.1} MiB) to NVMe Tier-2", sz as f64 / (1024.0 * 1024.0));
+            }
+        }
+        if let Some((ref mut gbuf, _)) = pj.global_offload {
+            if gbuf.is_pinned() {
+                let sz = gbuf.len_bytes();
+                let path = paused_dir.join(format!("job_{id}_global.bin"));
+                if let Err(e) = gbuf.spill_to_nvme(path) {
+                    eprintln!("[glimmer-pause] NVMe Global spill failed for job {id}: {e}");
+                } else {
+                    cur_bytes = cur_bytes.saturating_sub(sz);
+                    eprintln!("[glimmer-pause] Spilled paused job {id} Global KV ({:.1} MiB) to NVMe Tier-2", sz as f64 / (1024.0 * 1024.0));
+                }
+            }
+        }
+        if cur_bytes <= budget {
+            break;
+        }
+    }
+}
+
+fn paused_ddr4_bytes_single(pj: &PausedJob) -> usize {
+    let s = if pj.swa_offload.is_pinned() { pj.swa_offload.len_bytes() } else { 0 };
+    let g = pj
+        .global_offload
+        .as_ref()
+        .map(|(b, _)| if b.is_pinned() { b.len_bytes() } else { 0 })
+        .unwrap_or(0);
+    s + g
+}
+
+/// Offload VRAM Global KV pages of paused jobs to DDR4/NVMe on demand if the 1M VRAM pool needs space!
+fn free_vram_pages_from_paused(
+    paused: &mut VecDeque<PausedJob>,
+    needed_pages: usize,
+    engine: &GlimmerEngine,
+    pool: &mut PagedKvPool,
+    budget: usize,
+    paused_dir: &PathBuf,
+) {
+    if pool.can_alloc_pages(needed_pages) {
+        return;
+    }
+    for pj in paused.iter_mut() {
+        if pj.global_offload.is_some() || pj.job.block_table.is_empty() {
+            continue;
+        }
+        let n_pages = pj.job.block_table.len();
+        let t0 = Instant::now();
+        match engine.kv.park_global_pages(&pj.job.block_table, &engine.stream) {
+            Ok(g_buf) => {
+                let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                pool.release_pages(&pj.job.block_table);
+                pj.job.block_table.clear();
+                pj.global_offload = Some((OffloadedBuf::Pinned(g_buf), n_pages));
+                eprintln!(
+                    "[glimmer-pause] Offloaded paused job {} Global KV ({n_pages} pages / {} tok) to DDR4 in {:.2} ms",
+                    pj.job.id,
+                    n_pages * PAGE_SIZE,
+                    ms
+                );
+                if pool.can_alloc_pages(needed_pages) {
+                    break;
+                }
+            }
+            Err(e) => {
+                eprintln!("[glimmer-pause] Failed to offload Global pages for job {}: {e}", pj.job.id);
+            }
+        }
+    }
+    enforce_paused_ddr4_budget(paused, budget, paused_dir);
+}
+
+/// Spawn the Unified Paged GPU Scheduler thread (`v2.1.0`)!
+///
+/// Features:
+/// - **#1 Bucketed Batched Decode CUDA Graphs** (`B ∈ {2,4,8,12,16}`) + **Short-Prefill Drain**
+/// - **#2 Unified Paged DFlash 2** (Zero Mode Switching + Warm Radix across waves + Instant Mid-Stream Join)
+/// - **#3 Direct GPU-to-GPU D2D SWA Forking** (`0.11 ms` vs `3.9 ms` H2D)
+/// - **#4 Priority Lane with Pause-and-Offload** (DDR4 Tier-1 SWA + on-demand Global KV offload + NVMe Tier-2 spill + seamless resume!)
+/// - **#5 Q8_0 SWA Ring** (`--swa-q8`), **#6 Paged v2 TC >32K Batched Decode**, **#7 Full JSON Schema FSM**!
+pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> SchedulerHandle {
+    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<SchedulerCmd>();
+    let initial_health = snapshot_health(&engine, &cfg, 0, 0, 0, 0, 0, 0, 0);
+    let health = Arc::new(RwLock::new(initial_health));
+    let health_bg = Arc::clone(&health);
+    let metrics = Arc::new(RwLock::new(MetricsSnapshot::default()));
+    let metrics_bg = Arc::clone(&metrics);
+
+    std::thread::Builder::new()
+        .name("glimmer-gpu-scheduler".to_string())
+        .spawn(move || {
+            let mut pool = PagedKvPool::new(cfg.max_ctx, engine.kv.max_batch);
+            if let Some(ref snap_dir) = cfg.slot_snapshot_dir {
+                let _ = engine.kv.load_paged_radix_from_dir(&mut pool, snap_dir, &engine.stream);
+            }
+            let paused_dir = cfg
+                .slot_snapshot_dir
+                .as_ref()
+                .map(|d| d.join("paused"))
+                .unwrap_or_else(|| PathBuf::from("/tmp/glimmer-paused"));
+
+            let mut next_job_id: u64 = 1;
+            let mut pending: VecDeque<PreparedJob> = VecDeque::new();
+            let mut active_prefill: VecDeque<ActiveJob> = VecDeque::new();
+            let mut active_decode: Vec<ActiveJob> = Vec::new();
+            let mut paused: VecDeque<PausedJob> = VecDeque::new();
+            let mut free_dflash_slots: VecDeque<usize> = (0..MAX_DFLASH_SLOTS).collect();
+            let mut d2d_swa_forks: u64 = 0;
+            let mut h2d_swa_restores: u64 = 0;
+            let mut total_pauses: u64 = 0;
+            let mut shutdown_ack: Option<oneshot::Sender<()>> = None;
+
+            let update_health = |eng: &GlimmerEngine,
+                                 act: usize,
+                                 q: usize,
+                                 pz: usize,
+                                 rp: usize,
+                                 d2d: u64,
+                                 h2d: u64,
+                                 tp: u64| {
+                if let Ok(mut h) = health_bg.write() {
+                    *h = snapshot_health(eng, &cfg, act, q, pz, rp, d2d, h2d, tp);
+                }
+            };
+
+            let drain_cmds = |cmd_rx: &mut mpsc::UnboundedReceiver<SchedulerCmd>,
+                              eng: &mut GlimmerEngine,
+                              pending: &mut VecDeque<PreparedJob>,
+                              next_job_id: &mut u64,
+                              shutdown_ack: &mut Option<oneshot::Sender<()>>| {
+                while let Ok(cmd) = cmd_rx.try_recv() {
+                    match cmd {
+                        SchedulerCmd::Submit(req) => {
+                            if req.cancel.load(Ordering::Relaxed) {
+                                continue;
+                            }
+                            match prepare_multimodal_prompt(eng, &req, &cfg) {
+                                Ok((prompt_tokens, vision_map)) => {
+                                    let id = *next_job_id;
+                                    *next_job_id += 1;
+                                    enqueue_by_priority(
+                                        pending,
+                                        PreparedJob {
+                                            id,
+                                            req,
+                                            prompt_tokens,
+                                            vision_map,
+                                        },
+                                    );
+                                }
+                                Err(e) => {
+                                    if let Ok(mut m) = metrics_bg.write() {
+                                        m.requests_total += 1;
+                                        m.requests_errors_total += 1;
+                                    }
+                                    let _ = req.event_tx.send(JobEvent::Error(e.to_string()));
+                                }
+                            }
+                        }
+                        SchedulerCmd::EncodeStreamFrame {
+                            rgb,
+                            prev_rgb,
+                            width,
+                            height,
+                            content_hash,
+                            max_tokens,
+                            temporal_pair,
+                            time_s,
+                            reply,
+                        } => {
+                            let res = eng.encode_stream_rgb(
+                                &rgb,
+                                prev_rgb.as_deref(),
+                                width,
+                                height,
+                                content_hash,
+                                max_tokens,
+                                temporal_pair,
+                                time_s,
+                            );
+                            let _ = reply.send(res);
+                        }
+                        SchedulerCmd::Shutdown(tx) => {
+                            *shutdown_ack = Some(tx);
+                            break;
+                        }
+                    }
+                }
+            };
+
+            loop {
+                // Clean up any cancelled paused jobs immediately
+                let mut pi = 0;
+                while pi < paused.len() {
+                    if paused[pi].job.req.cancel.load(Ordering::Relaxed) {
+                        if let Some(pj) = paused.remove(pi) {
+                            pool.release_pages(&pj.job.block_table);
+                        }
+                    } else {
+                        pi += 1;
+                    }
+                }
+
+                // 1. Block when completely idle until a command arrives
+                if pending.is_empty()
+                    && active_prefill.is_empty()
+                    && active_decode.is_empty()
+                    && paused.is_empty()
+                {
+                    if shutdown_ack.is_some() {
+                        break;
+                    }
+                    engine.kv.evict_expired();
+                    update_health(
+                        &engine,
+                        0,
+                        0,
+                        0,
+                        pool.cached_radix_pages(),
+                        d2d_swa_forks,
+                        h2d_swa_restores,
+                        total_pauses,
+                    );
+
+                    match cmd_rx.blocking_recv() {
+                        Some(SchedulerCmd::Submit(req)) => {
+                            if !req.cancel.load(Ordering::Relaxed) {
+                                let prio = req.priority;
+                                match prepare_multimodal_prompt(&mut engine, &req, &cfg) {
+                                    Ok((prompt_tokens, vision_map)) => {
+                                        let id = next_job_id;
+                                        next_job_id += 1;
+                                        enqueue_by_priority(
+                                            &mut pending,
+                                            PreparedJob {
+                                                id,
+                                                req,
+                                                prompt_tokens,
+                                                vision_map,
+                                            },
+                                        );
+                                        // Brief 5 ms coalesce ONLY for normal-priority large prompts (>1024 tok)
+                                        // so parallel bursts land together without delaying HA!
+                                        if prio == 0
+                                            && pending.len() == 1
+                                            && pending[0].prompt_tokens.len() >= 1024
+                                            && engine.kv.max_batch > 1
+                                        {
+                                            std::thread::sleep(Duration::from_millis(5));
+                                        }
+                                    }
+                                    Err(e) => {
+                                        if let Ok(mut m) = metrics_bg.write() {
+                                            m.requests_total += 1;
+                                            m.requests_errors_total += 1;
+                                        }
+                                        let _ = req.event_tx.send(JobEvent::Error(e.to_string()));
+                                    }
+                                }
+                            }
+                            drain_cmds(&mut cmd_rx, &mut engine, &mut pending, &mut next_job_id, &mut shutdown_ack);
+                        }
+                        Some(SchedulerCmd::EncodeStreamFrame {
+                            rgb,
+                            prev_rgb,
+                            width,
+                            height,
+                            content_hash,
+                            max_tokens,
+                            temporal_pair,
+                            time_s,
+                            reply,
+                        }) => {
+                            let res = engine.encode_stream_rgb(
+                                &rgb,
+                                prev_rgb.as_deref(),
+                                width,
+                                height,
+                                content_hash,
+                                max_tokens,
+                                temporal_pair,
+                                time_s,
+                            );
+                            let _ = reply.send(res);
+                            drain_cmds(&mut cmd_rx, &mut engine, &mut pending, &mut next_job_id, &mut shutdown_ack);
+                        }
+                        Some(SchedulerCmd::Shutdown(tx)) => {
+                            shutdown_ack = Some(tx);
+                            break;
+                        }
+                        None => break,
+                    }
+                } else {
+                    drain_cmds(&mut cmd_rx, &mut engine, &mut pending, &mut next_job_id, &mut shutdown_ack);
+                }
+
+                if shutdown_ack.is_some()
+                    && active_prefill.is_empty()
+                    && active_decode.is_empty()
+                    && paused.is_empty()
+                {
+                    break;
+                }
+
+                // 2. #4 Priority Preemption via Pause-and-Offload (NOT discard!)
+                // If a high-priority request is waiting and all GPU SWA slots are full with lower-priority jobs,
+                // pause ONE victim job to DDR4 (2.1-3.9 ms!) so the high-priority job runs IMMEDIATELY!
+                while pending.front().is_some_and(|j| j.req.priority > 0)
+                    && pool.free_swa_slot_count() == 0
+                {
+                    let incoming_prio = pending.front().unwrap().req.priority;
+                    let incoming_pages = (pending.front().unwrap().prompt_tokens.len() + PAGE_SIZE - 1) / PAGE_SIZE;
+
+                    // Pick lowest-priority victim from active_decode (smallest seq_len first), else active_prefill
+                    let victim_dec_idx = active_decode
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, j)| j.req.priority < incoming_prio)
+                        .min_by_key(|(_, j)| (j.req.priority, j.seq_len))
+                        .map(|(idx, _)| idx);
+
+                    let victim_opt = if let Some(idx) = victim_dec_idx {
+                        Some((active_decode.remove(idx), true))
+                    } else {
+                        let pf_idx = active_prefill
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, j)| j.req.priority < incoming_prio)
+                            .min_by_key(|(_, j)| (j.req.priority, j.prefill_pos))
+                            .map(|(idx, _)| idx);
+                        pf_idx.and_then(|idx| active_prefill.remove(idx).map(|j| (j, false)))
+                    };
+
+                    let Some((mut victim, was_decoding)) = victim_opt else {
+                        break; // All active slots are already same or higher priority
+                    };
+
+                    let t_pause = Instant::now();
+                    match engine.kv.snapshot_swa_slot_pooled(victim.swa_slot, &engine.stream) {
+                        Ok(swa_pinned) => {
+                            let old_slot = victim.swa_slot;
+                            pool.invalidate_live_gpu_slot(old_slot);
+                            pool.free_swa_slot(old_slot);
+                            if let Some(ds) = victim.dflash_slot.take() {
+                                free_dflash_slots.push_back(ds);
+                            }
+                            victim.dflash_synced = false;
+
+                            // Keep victim's Global KV pages in VRAM unless incoming request needs the pages!
+                            let mut global_offload = None;
+                            if !pool.can_alloc_pages(incoming_pages) && !victim.block_table.is_empty() {
+                                let n_pages = victim.block_table.len();
+                                if let Ok(g_pinned) = engine.kv.park_global_pages(&victim.block_table, &engine.stream) {
+                                    pool.release_pages(&victim.block_table);
+                                    victim.block_table.clear();
+                                    global_offload = Some((OffloadedBuf::Pinned(g_pinned), n_pages));
+                                }
+                            }
+
+                            let pause_ms = t_pause.elapsed().as_secs_f64() * 1000.0;
+                            victim.stats.park_ms += pause_ms;
+                            total_pauses += 1;
+                            eprintln!(
+                                "[glimmer-pause] Paused job {} (slot={}, seq_len={}, prio={}) -> DDR4 in {:.2} ms (global_offloaded={}) for priority={} request!",
+                                victim.id,
+                                old_slot,
+                                victim.seq_len,
+                                victim.req.priority,
+                                pause_ms,
+                                global_offload.is_some(),
+                                incoming_prio
+                            );
+                            paused.push_back(PausedJob {
+                                job: victim,
+                                was_decoding,
+                                swa_offload: OffloadedBuf::Pinned(swa_pinned),
+                                global_offload,
+                                paused_at: Instant::now(),
+                            });
+                            enforce_paused_ddr4_budget(&mut paused, cfg.paused_ddr4_budget_bytes, &paused_dir);
+                        }
+                        Err(e) => {
+                            eprintln!("[glimmer-pause] Failed to snapshot victim job {}: {e}", victim.id);
+                            if was_decoding {
+                                active_decode.push(victim);
+                            } else {
+                                active_prefill.push_back(victim);
+                            }
+                            break;
+                        }
+                    }
+                }
+
+                // 3. Shared Prefix Pre-Warming (#2 & #3): prefill shared prefix ONCE into Radix+SWA
+                //    with live_gpu_slot so all queued requests fork via 0.11 ms GPU-to-GPU D2D!
+                if pool.free_swa_slot_count() > 0 && pending.len() >= 2 {
+                    if let Some((idx, prefix_len)) = find_shared_prefix_candidate(&pending) {
+                        let probe_slice = &pending[idx].prompt_tokens[..prefix_len + 1];
+                        let already_cached = pool
+                            .match_and_pin_prefix(
+                                probe_slice,
+                                engine.kv.swa_ring,
+                                engine.weights.hparams.swa_window,
+                            )
+                            .map(|(m, pages, _, _)| {
+                                pool.release_pages(&pages);
+                                m >= prefix_len
+                            })
+                            .unwrap_or(false);
+                        if !already_cached {
+                            let need_p = (prefix_len + PAGE_SIZE - 1) / PAGE_SIZE;
+                            free_vram_pages_from_paused(
+                                &mut paused,
+                                need_p,
+                                &engine,
+                                &mut pool,
+                                cfg.paused_ddr4_budget_bytes,
+                                &paused_dir,
+                            );
+                            if let Some(tmp_slot) = pool.alloc_swa_slot() {
+                                pool.invalidate_live_gpu_slot(tmp_slot);
+                                let t0 = Instant::now();
+                                let mut tmp_bt = Vec::new();
+                                if pool.ensure_pages(&mut tmp_bt, prefix_len).is_ok() {
+                                    let tokens = pending[idx].prompt_tokens[..prefix_len].to_vec();
+                                    let vmap = if pending[idx].vision_map.is_empty() {
+                                        None
+                                    } else {
+                                        Some(pending[idx].vision_map.clone())
+                                    };
+                                    let mut ok = true;
+                                    let mut off = 0usize;
+                                    while off < prefix_len {
+                                        let clen = (prefix_len - off).min(engine.opts.ubatch);
+                                        if let Err(e) = engine.prefill_chunk_paged(
+                                            tmp_slot,
+                                            &tmp_bt,
+                                            off,
+                                            &tokens[off..off + clen],
+                                            vmap.as_ref(),
+                                            false,
+                                            false,
+                                            0,
+                                            false,
+                                            false,
+                                        ) {
+                                            eprintln!("[glimmer-batch] shared prefix prefill error: {e}");
+                                            ok = false;
+                                            break;
+                                        }
+                                        off += clen;
+                                    }
+                                    if ok {
+                                        if let Ok(swa_snap) = engine.kv.snapshot_swa_slot(tmp_slot, &engine.stream) {
+                                            // Keep live_gpu_slot = Some(tmp_slot) & push tmp_slot to BACK of free queue
+                                            // so all other slots D2D-copy from tmp_slot in 0.11 ms!
+                                            pool.register_prefix_with_swa_and_slot(
+                                                &tokens,
+                                                &tmp_bt,
+                                                swa_snap,
+                                                Some(tmp_slot),
+                                            );
+                                            eprintln!(
+                                                "[glimmer-batch] Pre-warmed shared Radix+SWA prefix ({prefix_len} tok, live_slot={tmp_slot}, queued={}) in {:.1} ms",
+                                                pending.len(),
+                                                t0.elapsed().as_secs_f64() * 1000.0
+                                            );
+                                        }
+                                    }
+                                    pool.release_pages(&tmp_bt);
+                                }
+                                pool.free_swa_slot(tmp_slot);
+                            }
+                        }
+                    }
+                }
+
+                // 4. Admit High-Priority Pending -> Resume Paused Jobs -> Admit Normal Pending!
+                while pool.free_swa_slot_count() > 0 {
+                    // Decide whether to admit a high-priority pending job, resume a paused job, or admit normal pending!
+                    let top_pending_prio = pending.front().map(|j| j.req.priority);
+                    let top_paused_prio = paused.front().map(|p| p.job.req.priority);
+
+                    let should_resume_paused = match (top_pending_prio, top_paused_prio) {
+                        (Some(pp), Some(zp)) => zp >= pp, // Resume paused before new jobs of same/lower priority!
+                        (None, Some(_)) => true,
+                        _ => false,
+                    };
+
+                    if should_resume_paused {
+                        let Some(mut pj) = paused.pop_front() else { break };
+                        if pj.job.req.cancel.load(Ordering::Relaxed) {
+                            pool.release_pages(&pj.job.block_table);
+                            continue;
+                        }
+                        let Some(swa_slot) = pool.alloc_swa_slot() else {
+                            paused.push_front(pj);
+                            break;
+                        };
+                        let t_res = Instant::now();
+                        pool.invalidate_live_gpu_slot(swa_slot);
+
+                        // Restore Global KV pages if they were offloaded
+                        if let Some((g_off, n_pages)) = pj.global_offload.take() {
+                            free_vram_pages_from_paused(
+                                &mut paused,
+                                n_pages,
+                                &engine,
+                                &mut pool,
+                                cfg.paused_ddr4_budget_bytes,
+                                &paused_dir,
+                            );
+                            let mut new_bt = Vec::with_capacity(n_pages);
+                            let mut alloc_ok = true;
+                            for _ in 0..n_pages {
+                                match pool.alloc_page() {
+                                    Ok(pid) => new_bt.push(pid),
+                                    Err(e) => {
+                                        let _ = pj.job.req.event_tx.send(JobEvent::Error(e.to_string()));
+                                        alloc_ok = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            if !alloc_ok {
+                                pool.release_pages(&new_bt);
+                                pool.free_swa_slot(swa_slot);
+                                continue;
+                            }
+                            match g_off.into_pinned().and_then(|gb| engine.kv.restore_global_pages(&new_bt, &gb, &engine.stream)) {
+                                Ok(()) => {
+                                    pj.job.block_table = new_bt;
+                                }
+                                Err(e) => {
+                                    let _ = pj.job.req.event_tx.send(JobEvent::Error(e.to_string()));
+                                    pool.release_pages(&new_bt);
+                                    pool.free_swa_slot(swa_slot);
+                                    continue;
+                                }
+                            }
+                        }
+
+                        match pj.swa_offload.into_pinned().and_then(|sb| {
+                            engine.kv.restore_swa_slot(swa_slot, &sb, &engine.stream)?;
+                            engine.stream.sync()?;
+                            engine.kv.recycle_swa_pinned(sb);
+                            Ok(())
+                        }) {
+                            Ok(()) => {
+                                let res_ms = t_res.elapsed().as_secs_f64() * 1000.0;
+                                pj.job.swa_slot = swa_slot;
+                                pj.job.stats.restore_ms += res_ms;
+                                let paused_dur_ms = pj.paused_at.elapsed().as_secs_f64() * 1000.0;
+                                eprintln!(
+                                    "[glimmer-pause] Resumed job {} into slot={swa_slot} (seq_len={}) in {:.2} ms after {:.0} ms paused!",
+                                    pj.job.id, pj.job.seq_len, res_ms, paused_dur_ms
+                                );
+                                if pj.was_decoding {
+                                    active_decode.push(pj.job);
+                                } else {
+                                    active_prefill.push_front(pj.job);
+                                }
+                            }
+                            Err(e) => {
+                                let _ = pj.job.req.event_tx.send(JobEvent::Error(e.to_string()));
+                                pool.release_pages(&pj.job.block_table);
+                                pool.free_swa_slot(swa_slot);
+                            }
+                        }
+                        continue;
+                    }
+
+                    // Otherwise admit from `pending`
+                    let Some(job) = pending.pop_front() else { break };
+                    if job.req.cancel.load(Ordering::Relaxed) {
+                        continue;
+                    }
+                    let Some(swa_slot) = pool.alloc_swa_slot() else {
+                        pending.push_front(job);
+                        break;
+                    };
+
+                    let mut cached_len = 0usize;
+                    let mut block_table = Vec::new();
+                    let mut restore_ms = 0.0f64;
+                    let mut dflash_slot = if engine.opts.use_dflash && engine.dflash.is_some() {
+                        free_dflash_slots.pop_front()
+                    } else {
+                        None
+                    };
+                    let mut restored_dflash_ring = false;
+
+                    if let Some((p_len, pinned_pages, swa_key, live_slot)) = pool.match_and_pin_prefix(
+                        &job.prompt_tokens,
+                        engine.kv.swa_ring,
+                        engine.weights.hparams.swa_window,
+                    ) {
+                        let t_r = Instant::now();
+                        let restored = if let Some(src_slot) = live_slot {
+                            // #3 Direct GPU-to-GPU D2D SWA Forking (0.11 ms, or 0.00 ms if src == dst!)
+                            let ok = if src_slot == swa_slot {
+                                true
+                            } else {
+                                pool.invalidate_live_gpu_slot(swa_slot);
+                                engine.kv.copy_swa_slot_d2d(src_slot, swa_slot, &engine.stream).is_ok()
+                                    && engine.stream.sync().is_ok()
+                            };
+                            if ok {
+                                d2d_swa_forks += 1;
+                            }
+                            ok
+                        } else {
+                            pool.invalidate_live_gpu_slot(swa_slot);
+                            if let Some(snap) = pool.get_swa_snapshot(&swa_key) {
+                                let ok = engine.kv.restore_swa_slot(swa_slot, snap, &engine.stream).is_ok()
+                                    && engine.stream.sync().is_ok();
+                                if ok {
+                                    h2d_swa_restores += 1;
+                                    // Mark this freshly restored slot as live template so any sibling jobs
+                                    // admitted in THIS same tick fork via 0.11 ms D2D before we prefill!
+                                    pool.set_live_gpu_slot(&swa_key, swa_slot);
+                                }
+                                ok
+                            } else {
+                                false
+                            }
+                        };
+                        if restored {
+                            restore_ms = t_r.elapsed().as_secs_f64() * 1000.0;
+                            cached_len = p_len;
+                            block_table = pinned_pages;
+                            // Restore cached 13.1 MiB DFlash 2 ring into this job's `dflash_slot` (~0.5 ms)
+                            // so Turn 2+ immediately hits full DFlash 2 speed on token #1!
+                            if let (Some(ds), Some(df), Some(df_buf)) = (
+                                dflash_slot,
+                                engine.dflash.as_ref(),
+                                pool.get_dflash_snapshot(&swa_key),
+                            ) {
+                                if df.restore_rings_slot(ds, df_buf, &engine.stream).is_ok() {
+                                    let _ = engine.stream.sync();
+                                    restored_dflash_ring = true;
+                                }
+                            }
+                        } else {
+                            pool.release_pages(&pinned_pages);
+                        }
+                    } else {
+                        pool.invalidate_live_gpu_slot(swa_slot);
+                    }
+
+                    let need_new_pages = ((job.prompt_tokens.len() + PAGE_SIZE - 1) / PAGE_SIZE)
+                        .saturating_sub(block_table.len());
+                    free_vram_pages_from_paused(
+                        &mut paused,
+                        need_new_pages,
+                        &engine,
+                        &mut pool,
+                        cfg.paused_ddr4_budget_bytes,
+                        &paused_dir,
+                    );
+
+                    if let Err(e) = pool.ensure_pages(&mut block_table, job.prompt_tokens.len()) {
+                        if let Some(ds) = dflash_slot.take() {
+                            free_dflash_slots.push_back(ds);
+                        }
+                        pool.release_pages(&block_table);
+                        pool.free_swa_slot(swa_slot);
+                        let _ = job.req.event_tx.send(JobEvent::Error(e.to_string()));
+                        continue;
+                    }
+
+                    let rng_state = job.req.params.seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                    let guards = build_sampling_guards(&job.req);
+                    let parser = GlimmerStreamParser::with_options(
+                        job.req.started_in_user,
+                        job.req.stop_sequences.clone(),
+                        job.req.forced_tool_prefix.as_deref(),
+                    );
+                    let stats = GenerationStats {
+                        prompt_tokens: job.prompt_tokens.len(),
+                        cached_tokens: cached_len,
+                        restore_ms,
+                        ..Default::default()
+                    };
+                    let prompt_len = job.prompt_tokens.len();
+                    let all_tokens = job.prompt_tokens[..cached_len].to_vec();
+                    let prio = job.req.priority;
+                    let active = ActiveJob {
+                        id: job.id,
+                        req: job.req,
+                        prompt_tokens: job.prompt_tokens,
+                        all_tokens,
+                        vision_map: job.vision_map,
+                        swa_slot,
+                        block_table,
+                        prefill_pos: cached_len,
+                        seq_len: prompt_len,
+                        next_tok: 0,
+                        generated_count: 0,
+                        token_counts: HashMap::new(),
+                        guards,
+                        parser,
+                        rng_state,
+                        stats,
+                        prefill_burst_start: None,
+                        decode_start: None,
+                        abl_on: engine.abl.as_ref().is_some_and(|a| !a.has_gate()),
+                        dflash_slot,
+                        dflash_synced: restored_dflash_ring && cached_len == prompt_len,
+                        spec_ema_tok_per_step: 3.5,
+                        spec_steps_seen: 0,
+                        spec_cooldown: 0,
+                        content_logprobs: Vec::new(),
+                    };
+                    if prio > 0 {
+                        active_prefill.push_front(active);
+                    } else {
+                        active_prefill.push_back(active);
+                    }
+                }
+
+                update_health(
+                    &engine,
+                    active_prefill.len() + active_decode.len(),
+                    pending.len(),
+                    paused.len(),
+                    pool.cached_radix_pages(),
+                    d2d_swa_forks,
+                    h2d_swa_restores,
+                    total_pauses,
+                );
+
+                // 5. #1 Short-Prefill Drain + Chunked Prefill!
+                //    - Drains short prefills (`remaining <= ubatch`, up to 2048 tokens/tick) so B=16 hits
+                //      full batch CUDA Graph on Tick 1!
+                //    - Long prefills (`remaining > ubatch`) advance 1 ubatch (512 tok) per tick to keep ITL smooth!
+                let mut prefill_toks_this_tick = 0usize;
+                let max_prefill_toks_this_tick = 2048usize;
+
+                while let Some(mut job) = active_prefill.pop_front() {
+                    if job.req.cancel.load(Ordering::Relaxed) {
+                        if let Some(ds) = job.dflash_slot.take() {
+                            free_dflash_slots.push_back(ds);
+                        }
+                        pool.release_pages(&job.block_table);
+                        pool.free_swa_slot(job.swa_slot);
+                        continue;
+                    }
+                    let rem = job.prompt_tokens.len() - job.prefill_pos;
+                    let is_short = rem <= engine.opts.ubatch;
+                    if prefill_toks_this_tick > 0 && (!is_short || prefill_toks_this_tick + rem > max_prefill_toks_this_tick) {
+                        active_prefill.push_front(job);
+                        break;
+                    }
+
+                    let clen = rem.min(engine.opts.ubatch);
+                    let is_last = job.prefill_pos + clen == job.prompt_tokens.len();
+                    if job.prefill_burst_start.is_none() {
+                        job.prefill_burst_start = Some(Instant::now());
+                    }
+                    let eval_gate = is_last && engine.abl.as_ref().is_some_and(|a| a.has_gate());
+
+                    // Populate this job's dedicated DFlash 2 ring slot (`0..4`) whenever total active <= 4!
+                    let total_active_now = active_prefill.len() + active_decode.len() + 1;
+                    let df_slot = job.dflash_slot.unwrap_or(0);
+                    let record_taps = job.dflash_slot.is_some()
+                        && total_active_now <= MAX_DFLASH_SLOTS
+                        && engine.opts.use_dflash
+                        && engine.dflash.as_ref().is_some_and(|df| {
+                            job.prefill_pos + clen > job.prompt_tokens.len().saturating_sub(df.swa_window)
+                        });
+
+                    // Writing new tokens to `job.swa_slot` invalidates any D2D template pointing to it!
+                    pool.invalidate_live_gpu_slot(job.swa_slot);
+
+                    let res = engine.prefill_chunk_paged(
+                        job.swa_slot,
+                        &job.block_table,
+                        job.prefill_pos,
+                        &job.prompt_tokens[job.prefill_pos..job.prefill_pos + clen],
+                        if job.vision_map.is_empty() {
+                            None
+                        } else {
+                            Some(&job.vision_map)
+                        },
+                        is_last,
+                        record_taps,
+                        df_slot,
+                        job.abl_on,
+                        eval_gate,
+                    );
+                    match res {
+                        Ok(()) => {
+                            job.all_tokens.extend_from_slice(&job.prompt_tokens[job.prefill_pos..job.prefill_pos + clen]);
+                            job.prefill_pos += clen;
+                            prefill_toks_this_tick += clen;
+
+                            if is_last {
+                                let _ = engine.stream.sync();
+                                if let Some(t_b) = job.prefill_burst_start.take() {
+                                    job.stats.prefill_ms += t_b.elapsed().as_secs_f64() * 1000.0;
+                                }
+                                if record_taps {
+                                    job.dflash_synced = true;
+                                }
+                                if eval_gate {
+                                    if let Ok(score) = engine.abl.as_ref().unwrap().read_gate_score(&engine.stream) {
+                                        job.stats.abl_gate_score = Some(score);
+                                        if score > 0.0 {
+                                            job.abl_on = true;
+                                            job.stats.abl_triggered = true;
+                                        }
+                                    }
+                                }
+                                job.decode_start = Some(Instant::now());
+                                match engine.sample_from_prefill_logits(
+                                    &job.req.params,
+                                    &mut job.rng_state,
+                                    &job.token_counts,
+                                    job.guards.as_ref(),
+                                    job.req.logit_bias.as_ref(),
+                                ) {
+                                    Ok((tok, lp)) => {
+                                        let done = push_and_check_finish(&mut job, tok, lp, &engine.tokenizer);
+                                        if done || job.req.params.max_tokens <= 1 {
+                                            finalize_active_job(job, &engine, &mut pool, &mut free_dflash_slots, &metrics_bg);
+                                        } else {
+                                            job.next_tok = tok;
+                                            active_decode.push(job);
+                                        }
+                                    }
+                                    Err(e) => {
+                                        if let Some(ds) = job.dflash_slot.take() {
+                                            free_dflash_slots.push_back(ds);
+                                        }
+                                        if let Ok(mut m) = metrics_bg.write() {
+                                            m.requests_total += 1;
+                                            m.requests_errors_total += 1;
+                                        }
+                                        let _ = job.req.event_tx.send(JobEvent::Error(e.to_string()));
+                                        pool.release_pages(&job.block_table);
+                                        pool.free_swa_slot(job.swa_slot);
+                                    }
+                                }
+                            } else if active_decode.is_empty() && active_prefill.is_empty() {
+                                // Bubble-free solo long prefill: keep streaming chunks without host-GPU sync!
+                                // Only yield if a high-priority or new pending request arrived.
+                                drain_cmds(&mut cmd_rx, &mut engine, &mut pending, &mut next_job_id, &mut shutdown_ack);
+                                if pending.is_empty() && !job.req.cancel.load(Ordering::Relaxed) {
+                                    active_prefill.push_front(job);
+                                    prefill_toks_this_tick = 0; // allow continuous async pipeline!
+                                    continue;
+                                }
+                                let _ = engine.stream.sync();
+                                if let Some(t_b) = job.prefill_burst_start.take() {
+                                    job.stats.prefill_ms += t_b.elapsed().as_secs_f64() * 1000.0;
+                                }
+                                active_prefill.push_back(job);
+                                break;
+                            } else {
+                                let _ = engine.stream.sync();
+                                if let Some(t_b) = job.prefill_burst_start.take() {
+                                    job.stats.prefill_ms += t_b.elapsed().as_secs_f64() * 1000.0;
+                                }
+                                active_prefill.push_back(job);
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            if let Some(ds) = job.dflash_slot.take() {
+                                free_dflash_slots.push_back(ds);
+                            }
+                            let _ = job.req.event_tx.send(JobEvent::Error(e.to_string()));
+                            pool.release_pages(&job.block_table);
+                            pool.free_swa_slot(job.swa_slot);
+                        }
+                    }
+
+                    // Check if any high-priority job arrived while draining short prefills
+                    drain_cmds(&mut cmd_rx, &mut engine, &mut pending, &mut next_job_id, &mut shutdown_ack);
+                    if pending.front().is_some_and(|j| j.req.priority > 0) {
+                        break;
+                    }
+                }
+
+                // 6. Decode Step:
+                //    - 6a. Solo Unified Paged DFlash 2 (`B == 1`, offer <= 15)
+                //    - 6b. Batched DFlash 2 (`B ∈ 2..=4`, offer = 7/4/3 each, ONE M=16 CUDA Graph verify pass!)
+                //    - 6c. Bucketed Batched Decode CUDA Graphs (`B ∈ 5..=16`, or when prefills/pending active)
+                if !active_decode.is_empty() {
+                    // Remove cancelled / max_ctx jobs first
+                    let mut i = 0;
+                    while i < active_decode.len() {
+                        if active_decode[i].req.cancel.load(Ordering::Relaxed)
+                            || active_decode[i].seq_len >= cfg.max_ctx
+                        {
+                            let job = active_decode.swap_remove(i);
+                            finalize_active_job(job, &engine, &mut pool, &mut free_dflash_slots, &metrics_bg);
+                        } else {
+                            i += 1;
+                        }
+                    }
+
+                    let dflash_eligible = !active_decode.is_empty()
+                        && active_decode.len() <= MAX_DFLASH_SLOTS
+                        && active_prefill.is_empty()
+                        && pending.is_empty()
+                        && paused.is_empty()
+                        && engine.opts.use_dflash
+                        && engine.dflash.is_some();
+
+                    if dflash_eligible {
+                        // Ensure every active job (B <= 4) owns a dedicated DFlash 2 drafter slot (0..4)
+                        for job in &mut active_decode {
+                            if job.dflash_slot.is_none() {
+                                if let Some(ds) = free_dflash_slots.pop_front() {
+                                    job.dflash_slot = Some(ds);
+                                    job.dflash_synced = false;
+                                }
+                            }
+                        }
+                        // If any active job isn't DFlash-synced yet (e.g. just resumed from pause or dropped from B > 4),
+                        // run a 1-token tap-recording sync step for each unsynced job so next tick hits full DFlash 2!
+                        let unsynced_idx = active_decode
+                            .iter()
+                            .position(|j| {
+                                j.dflash_slot.is_some()
+                                    && !j.dflash_synced
+                                    && !(cfg.adaptive_spec && j.spec_cooldown > 0)
+                            });
+                        if let Some(u_idx) = unsynced_idx {
+                            let next_len = active_decode[u_idx].seq_len + 1;
+                            let need_p = ((next_len + PAGE_SIZE - 1) / PAGE_SIZE)
+                                .saturating_sub(active_decode[u_idx].block_table.len());
+                            free_vram_pages_from_paused(
+                                &mut paused, need_p, &engine, &mut pool,
+                                cfg.paused_ddr4_budget_bytes, &paused_dir,
+                            );
+                            if let Err(e) = pool.ensure_pages(&mut active_decode[u_idx].block_table, next_len) {
+                                let mut job = active_decode.swap_remove(u_idx);
+                                if let Some(ds) = job.dflash_slot.take() {
+                                    free_dflash_slots.push_back(ds);
+                                }
+                                let _ = job.req.event_tx.send(JobEvent::Error(e.to_string()));
+                                pool.release_pages(&job.block_table);
+                                pool.free_swa_slot(job.swa_slot);
+                                continue;
+                            }
+                            pool.invalidate_live_gpu_slot(active_decode[u_idx].swa_slot);
+                            let swa_slot = active_decode[u_idx].swa_slot;
+                            let df_slot = active_decode[u_idx].dflash_slot.unwrap();
+                            let pos = active_decode[u_idx].seq_len;
+                            let cur_tok = active_decode[u_idx].next_tok;
+                            let abl_on = active_decode[u_idx].abl_on;
+                            let step_res = engine.prefill_chunk_paged(
+                                swa_slot, &active_decode[u_idx].block_table, pos, &[cur_tok],
+                                None, true, true, df_slot, abl_on, false,
+                            );
+                            match step_res {
+                                Ok(()) => {
+                                    let params = active_decode[u_idx].req.params;
+                                    let mut rng = active_decode[u_idx].rng_state;
+                                    match engine.sample_from_prefill_logits(
+                                        &params, &mut rng, &active_decode[u_idx].token_counts,
+                                        active_decode[u_idx].guards.as_ref(),
+                                        active_decode[u_idx].req.logit_bias.as_ref(),
+                                    ) {
+                                        Ok((new_tok, new_lp)) => {
+                                            let job = &mut active_decode[u_idx];
+                                            job.rng_state = rng;
+                                            job.all_tokens.push(cur_tok);
+                                            job.seq_len += 1;
+                                            job.dflash_synced = true;
+                                            if push_and_check_finish(job, new_tok, new_lp, &engine.tokenizer) {
+                                                let job = active_decode.swap_remove(u_idx);
+                                                finalize_active_job(job, &engine, &mut pool, &mut free_dflash_slots, &metrics_bg);
+                                            } else {
+                                                job.next_tok = new_tok;
+                                            }
+                                        }
+                                        Err(e) => {
+                                            let mut job = active_decode.swap_remove(u_idx);
+                                            if let Some(ds) = job.dflash_slot.take() {
+                                                free_dflash_slots.push_back(ds);
+                                            }
+                                            let _ = job.req.event_tx.send(JobEvent::Error(e.to_string()));
+                                            pool.release_pages(&job.block_table);
+                                            pool.free_swa_slot(job.swa_slot);
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    let mut job = active_decode.swap_remove(u_idx);
+                                    if let Some(ds) = job.dflash_slot.take() {
+                                        free_dflash_slots.push_back(ds);
+                                    }
+                                    let _ = job.req.event_tx.send(JobEvent::Error(e.to_string()));
+                                    pool.release_pages(&job.block_table);
+                                    pool.free_swa_slot(job.swa_slot);
+                                }
+                            }
+                            continue;
+                        }
+                    }
+
+                    // 6a. Solo Unified Paged DFlash 2 Fast Path (`B == 1`, offer <= 15)
+                    //     Adaptive speculation: skip when only <=1 token remains OR rolling yield dropped below target-only break-even!
+                    let solo_room_gen = if active_decode.len() == 1 {
+                        active_decode[0]
+                            .req
+                            .params
+                            .max_tokens
+                            .saturating_sub(active_decode[0].generated_count + 1)
+                    } else {
+                        0
+                    };
+                    let solo_cooldown_skip = cfg.adaptive_spec
+                        && active_decode.len() == 1
+                        && (solo_room_gen <= 1 || active_decode[0].spec_cooldown > 0);
+                    let can_solo_dflash = dflash_eligible
+                        && active_decode.len() == 1
+                        && active_decode[0].dflash_slot.is_some()
+                        && active_decode[0].dflash_synced
+                        && !solo_cooldown_skip;
+
+                    // 6b. Batched DFlash 2 Fast Path (`B ∈ 2..=4`, ONE captured M=16 CUDA Graph verify pass!)
+                    let batch_cooldown_skip = cfg.adaptive_spec
+                        && active_decode.len() >= 2
+                        && active_decode.iter().all(|j| j.spec_cooldown > 0);
+                    let can_batched_dflash = dflash_eligible
+                        && active_decode.len() >= 2
+                        && active_decode.iter().all(|j| j.dflash_slot.is_some() && j.dflash_synced)
+                        && !batch_cooldown_skip;
+
+                    if can_solo_dflash {
+                        let room_ctx = cfg.max_ctx.saturating_sub(active_decode[0].seq_len + 1);
+                        let room_gen = active_decode[0]
+                            .req
+                            .params
+                            .max_tokens
+                            .saturating_sub(active_decode[0].generated_count + 1);
+                        let max_offer = room_ctx.min(room_gen).min(15);
+                        let target_len = active_decode[0].seq_len + max_offer + 1;
+                        let need_p = ((target_len + PAGE_SIZE - 1) / PAGE_SIZE)
+                            .saturating_sub(active_decode[0].block_table.len());
+                        free_vram_pages_from_paused(
+                            &mut paused,
+                            need_p,
+                            &engine,
+                            &mut pool,
+                            cfg.paused_ddr4_budget_bytes,
+                            &paused_dir,
+                        );
+                        if let Err(e) = pool.ensure_pages(&mut active_decode[0].block_table, target_len) {
+                            let mut job = active_decode.remove(0);
+                            if let Some(ds) = job.dflash_slot.take() {
+                                free_dflash_slots.push_back(ds);
+                            }
+                            let _ = job.req.event_tx.send(JobEvent::Error(e.to_string()));
+                            pool.release_pages(&job.block_table);
+                            pool.free_swa_slot(job.swa_slot);
+                            continue;
+                        }
+                        pool.invalidate_live_gpu_slot(active_decode[0].swa_slot);
+
+                        let swa_slot = active_decode[0].swa_slot;
+                        let df_slot = active_decode[0].dflash_slot.unwrap();
+                        let pos = active_decode[0].seq_len;
+                        let cur_next = active_decode[0].next_tok;
+                        let params = active_decode[0].req.params;
+                        let abl_on = active_decode[0].abl_on;
+                        let mut rng = active_decode[0].rng_state;
+
+                        let res = engine.dflash_step_paged(
+                            swa_slot,
+                            df_slot,
+                            &active_decode[0].block_table,
+                            pos,
+                            cur_next,
+                            max_offer,
+                            &params,
+                            &mut rng,
+                            &active_decode[0].token_counts,
+                            active_decode[0].guards.as_ref(),
+                            active_decode[0].req.logit_bias.as_ref(),
+                            abl_on,
+                        );
+                        match res {
+                            Ok(outcome) => {
+                                let job = &mut active_decode[0];
+                                job.rng_state = rng;
+                                // Tokens committed into KV are [cur_next, accepted_drafts...]
+                                job.all_tokens.push(cur_next);
+                                for &t in &outcome.emitted_tokens[..outcome.accepted] {
+                                    job.all_tokens.push(t);
+                                }
+                                job.seq_len += outcome.n_committed_kv;
+                                job.stats.dflash_steps += 1;
+                                job.stats.dflash_drafted += outcome.drafted;
+                                job.stats.dflash_accepted += outcome.accepted;
+                                job.stats.dflash_draft_ms += outcome.draft_ms;
+                                job.stats.dflash_verify_ms += outcome.verify_ms;
+                                for d in 0..outcome.accepted.min(16) {
+                                    job.stats.dflash_depth_accepts[d] += 1;
+                                }
+                                job.spec_steps_seen += 1;
+                                job.spec_ema_tok_per_step =
+                                    0.75 * job.spec_ema_tok_per_step + 0.25 * (outcome.n_committed_kv as f32);
+                                if cfg.adaptive_spec
+                                    && job.spec_steps_seen >= 8
+                                    && job.spec_ema_tok_per_step < 1.25
+                                {
+                                    job.spec_cooldown = 16;
+                                }
+
+                                let mut stopped = false;
+                                let last_tok = *outcome.emitted_tokens.last().unwrap();
+                                for (tok, lp) in outcome.emitted_tokens.into_iter().zip(outcome.emitted_logprobs.into_iter()) {
+                                    if push_and_check_finish(job, tok, lp, &engine.tokenizer) {
+                                        stopped = true;
+                                        break;
+                                    }
+                                }
+                                if stopped {
+                                    let job = active_decode.remove(0);
+                                    finalize_active_job(job, &engine, &mut pool, &mut free_dflash_slots, &metrics_bg);
+                                } else {
+                                    job.next_tok = last_tok;
+                                }
+                            }
+                            Err(e) => {
+                                let mut job = active_decode.remove(0);
+                                if let Some(ds) = job.dflash_slot.take() {
+                                    free_dflash_slots.push_back(ds);
+                                }
+                                let _ = job.req.event_tx.send(JobEvent::Error(e.to_string()));
+                                pool.release_pages(&job.block_table);
+                                pool.free_swa_slot(job.swa_slot);
+                            }
+                        }
+                    } else if can_batched_dflash {
+                        // Batched DFlash 2 (`B ∈ 2..=4`): offer 7 (B=2), 4 (B=3), or 3 (B=4) drafts per user!
+                        let b = active_decode.len();
+                        let per_seq_cap = match b {
+                            2 => 7usize,
+                            3 => 4usize,
+                            _ => 3usize,
+                        };
+                        let mut max_offers = Vec::with_capacity(b);
+                        let mut page_ok = true;
+                        for idx in 0..b {
+                            let room_ctx = cfg.max_ctx.saturating_sub(active_decode[idx].seq_len + 1);
+                            let room_gen = active_decode[idx]
+                                .req
+                                .params
+                                .max_tokens
+                                .saturating_sub(active_decode[idx].generated_count + 1);
+                            let offer = room_ctx.min(room_gen).min(per_seq_cap);
+                            let target_len = active_decode[idx].seq_len + offer + 1;
+                            let need_p = ((target_len + PAGE_SIZE - 1) / PAGE_SIZE)
+                                .saturating_sub(active_decode[idx].block_table.len());
+                            free_vram_pages_from_paused(
+                                &mut paused,
+                                need_p,
+                                &engine,
+                                &mut pool,
+                                cfg.paused_ddr4_budget_bytes,
+                                &paused_dir,
+                            );
+                            if let Err(e) = pool.ensure_pages(&mut active_decode[idx].block_table, target_len) {
+                                let mut job = active_decode.swap_remove(idx);
+                                if let Some(ds) = job.dflash_slot.take() {
+                                    free_dflash_slots.push_back(ds);
+                                }
+                                let _ = job.req.event_tx.send(JobEvent::Error(e.to_string()));
+                                pool.release_pages(&job.block_table);
+                                pool.free_swa_slot(job.swa_slot);
+                                page_ok = false;
+                                break;
+                            }
+                            pool.invalidate_live_gpu_slot(active_decode[idx].swa_slot);
+                            max_offers.push(offer);
+                        }
+                        if !page_ok {
+                            continue;
+                        }
+
+                        let swa_slots: Vec<usize> = active_decode.iter().map(|j| j.swa_slot).collect();
+                        let df_slots: Vec<usize> = active_decode.iter().map(|j| j.dflash_slot.unwrap()).collect();
+                        let positions: Vec<usize> = active_decode.iter().map(|j| j.seq_len).collect();
+                        let next_toks: Vec<u32> = active_decode.iter().map(|j| j.next_tok).collect();
+                        let params_list: Vec<SampleParams> = active_decode.iter().map(|j| j.req.params).collect();
+                        let mut rng_states: Vec<u64> = active_decode.iter().map(|j| j.rng_state).collect();
+                        let any_abl = active_decode.iter().any(|j| j.abl_on);
+
+                        let step_res = {
+                            let bt_refs: Vec<&[i32]> = active_decode.iter().map(|j| j.block_table.as_slice()).collect();
+                            let cnt_refs: Vec<&HashMap<u32, u32>> = active_decode.iter().map(|j| &j.token_counts).collect();
+                            let gd_refs: Vec<Option<&SamplingGuards>> = active_decode.iter().map(|j| j.guards.as_ref()).collect();
+                            let lb_refs: Vec<Option<&HashMap<u32, f32>>> = active_decode.iter().map(|j| j.req.logit_bias.as_ref()).collect();
+                            engine.dflash_batched_step_paged(
+                                &swa_slots,
+                                &df_slots,
+                                &bt_refs,
+                                &positions,
+                                &next_toks,
+                                &max_offers,
+                                &params_list,
+                                &mut rng_states,
+                                &cnt_refs,
+                                &gd_refs,
+                                &lb_refs,
+                                any_abl,
+                            )
+                        };
+
+                        match step_res {
+                            Ok(outcomes) => {
+                                let mut finished_indices = Vec::new();
+                                for (idx, outcome) in outcomes.into_iter().enumerate() {
+                                    let job = &mut active_decode[idx];
+                                    let cur_next = job.next_tok;
+                                    job.rng_state = rng_states[idx];
+                                    job.all_tokens.push(cur_next);
+                                    for &t in &outcome.emitted_tokens[..outcome.accepted] {
+                                        job.all_tokens.push(t);
+                                    }
+                                    job.seq_len += outcome.n_committed_kv;
+                                    job.stats.dflash_steps += 1;
+                                    job.stats.dflash_drafted += outcome.drafted;
+                                    job.stats.dflash_accepted += outcome.accepted;
+                                    job.stats.dflash_draft_ms += outcome.draft_ms;
+                                    job.stats.dflash_verify_ms += outcome.verify_ms;
+                                    for d in 0..outcome.accepted.min(16) {
+                                        job.stats.dflash_depth_accepts[d] += 1;
+                                    }
+                                    job.spec_steps_seen += 1;
+                                    job.spec_ema_tok_per_step =
+                                        0.75 * job.spec_ema_tok_per_step + 0.25 * (outcome.n_committed_kv as f32);
+                                    if cfg.adaptive_spec
+                                        && job.spec_steps_seen >= 8
+                                        && job.spec_ema_tok_per_step < 1.15
+                                    {
+                                        job.spec_cooldown = 16;
+                                    }
+
+                                    let mut stopped = false;
+                                    let last_tok = *outcome.emitted_tokens.last().unwrap();
+                                    for (tok, lp) in outcome.emitted_tokens.into_iter().zip(outcome.emitted_logprobs.into_iter()) {
+                                        if push_and_check_finish(job, tok, lp, &engine.tokenizer) {
+                                            stopped = true;
+                                            break;
+                                        }
+                                    }
+                                    if stopped {
+                                        finished_indices.push(idx);
+                                    } else {
+                                        job.next_tok = last_tok;
+                                    }
+                                }
+                                for idx in finished_indices.into_iter().rev() {
+                                    let job = active_decode.remove(idx);
+                                    finalize_active_job(job, &engine, &mut pool, &mut free_dflash_slots, &metrics_bg);
+                                }
+                            }
+                            Err(e) => {
+                                let msg = e.to_string();
+                                for mut job in active_decode.drain(..) {
+                                    if let Some(ds) = job.dflash_slot.take() {
+                                        free_dflash_slots.push_back(ds);
+                                    }
+                                    let _ = job.req.event_tx.send(JobEvent::Error(msg.clone()));
+                                    pool.release_pages(&job.block_table);
+                                    pool.free_swa_slot(job.swa_slot);
+                                }
+                            }
+                        }
+                    } else if !active_decode.is_empty() {
+                        // 6c. Bucketed Batched Decode CUDA Graphs (`1 <= B <= 16`)!
+                        // Ensure 1 page room for each decoding sequence
+                        let mut idx = 0;
+                        while idx < active_decode.len() {
+                            let next_len = active_decode[idx].seq_len + 1;
+                            let need_p = ((next_len + PAGE_SIZE - 1) / PAGE_SIZE)
+                                .saturating_sub(active_decode[idx].block_table.len());
+                            free_vram_pages_from_paused(
+                                &mut paused,
+                                need_p,
+                                &engine,
+                                &mut pool,
+                                cfg.paused_ddr4_budget_bytes,
+                                &paused_dir,
+                            );
+                            if let Err(e) = pool.ensure_pages(&mut active_decode[idx].block_table, next_len) {
+                                let mut job = active_decode.swap_remove(idx);
+                                if let Some(ds) = job.dflash_slot.take() {
+                                    free_dflash_slots.push_back(ds);
+                                }
+                                let _ = job.req.event_tx.send(JobEvent::Error(e.to_string()));
+                                pool.release_pages(&job.block_table);
+                                pool.free_swa_slot(job.swa_slot);
+                                continue;
+                            }
+                            pool.invalidate_live_gpu_slot(active_decode[idx].swa_slot);
+                            idx += 1;
+                        }
+
+                        if !active_decode.is_empty() {
+                            // Non-DFlash batched step does not feed drafter taps; mark synced false so drop to B<=4 auto-resyncs!
+                            for j in &mut active_decode {
+                                j.dflash_synced = false;
+                                if j.spec_cooldown > 0 {
+                                    j.spec_cooldown -= 1;
+                                    if j.spec_cooldown == 0 {
+                                        j.spec_ema_tok_per_step = 2.0; // re-probe speculation cleanly!
+                                        j.spec_steps_seen = 0;
+                                    }
+                                }
+                            }
+                            let slots: Vec<i32> = active_decode.iter().map(|j| j.swa_slot as i32).collect();
+                            let positions: Vec<i32> = active_decode.iter().map(|j| j.seq_len as i32).collect();
+                            let tokens: Vec<u32> = active_decode.iter().map(|j| j.next_tok).collect();
+                            let params_list: Vec<SampleParams> = active_decode.iter().map(|j| j.req.params).collect();
+                            let mut rng_states: Vec<u64> = active_decode.iter().map(|j| j.rng_state).collect();
+                            let any_abl = active_decode.iter().any(|j| j.abl_on);
+
+                            let step_res = {
+                                let bt_refs: Vec<&[i32]> = active_decode.iter().map(|j| j.block_table.as_slice()).collect();
+                                let cnt_refs: Vec<&HashMap<u32, u32>> = active_decode.iter().map(|j| &j.token_counts).collect();
+                                let gd_refs: Vec<Option<&SamplingGuards>> = active_decode.iter().map(|j| j.guards.as_ref()).collect();
+                                let lb_refs: Vec<Option<&HashMap<u32, f32>>> = active_decode.iter().map(|j| j.req.logit_bias.as_ref()).collect();
+                                engine.decode_batched_paged(
+                                    &slots,
+                                    &positions,
+                                    &bt_refs,
+                                    &tokens,
+                                    &params_list,
+                                    &mut rng_states,
+                                    &cnt_refs,
+                                    &gd_refs,
+                                    &lb_refs,
+                                    any_abl,
+                                )
+                            };
+
+                            match step_res {
+                                Ok(new_tokens) => {
+                                    let mut finished_indices = Vec::new();
+                                    for (idx, (tok, lp)) in new_tokens.into_iter().enumerate() {
+                                        let fed_tok = active_decode[idx].next_tok;
+                                        active_decode[idx].all_tokens.push(fed_tok);
+                                        active_decode[idx].rng_state = rng_states[idx];
+                                        active_decode[idx].seq_len += 1;
+                                        let done = push_and_check_finish(&mut active_decode[idx], tok, lp, &engine.tokenizer);
+                                        if done {
+                                            finished_indices.push(idx);
+                                        } else {
+                                            active_decode[idx].next_tok = tok;
+                                        }
+                                    }
+                                    for idx in finished_indices.into_iter().rev() {
+                                        let job = active_decode.remove(idx);
+                                        finalize_active_job(job, &engine, &mut pool, &mut free_dflash_slots, &metrics_bg);
+                                    }
+                                }
+                                Err(e) => {
+                                    let msg = e.to_string();
+                                    for mut job in active_decode.drain(..) {
+                                        if let Some(ds) = job.dflash_slot.take() {
+                                            free_dflash_slots.push_back(ds);
+                                        }
+                                        let _ = job.req.event_tx.send(JobEvent::Error(msg.clone()));
+                                        pool.release_pages(&job.block_table);
+                                        pool.free_swa_slot(job.swa_slot);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Graceful SIGTERM shutdown: persist warm Radix+SWA snapshots to NVMe!
+            if let Some(ref snap_dir) = cfg.slot_snapshot_dir {
+                eprintln!(
+                    "[glimmer-server] Graceful shutdown — snapshotting warm Radix+SWA prefixes to {}...",
+                    snap_dir.display()
+                );
+                if let Err(e) = engine
+                    .kv
+                    .save_paged_radix_to_dir(&pool, snap_dir, 8, &engine.stream)
+                {
+                    eprintln!("[glimmer-server] Warning: failed to save paged Radix snapshots: {e}");
+                }
+            }
+            if let Some(tx) = shutdown_ack {
+                let _ = tx.send(());
+            }
+        })
+        .expect("failed to spawn glimmer-gpu-scheduler thread");
+
+    SchedulerHandle { cmd_tx, health, metrics }
+}

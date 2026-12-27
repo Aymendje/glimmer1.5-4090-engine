@@ -1,0 +1,1802 @@
+use crate::scheduler::{JobEvent, JobRequest, SchedulerCmd, SchedulerHandle};
+use anyhow::{bail, ensure, Context, Result};
+use axum::{
+    body::Bytes,
+    extract::{
+        ws::{Message, WebSocket, WebSocketUpgrade},
+        Path, Query, State,
+    },
+    http::{header, HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    Json,
+};
+use base64::Engine as _;
+use futures_util::{SinkExt, StreamExt};
+use glimmer_core::json_fsm::SchemaNode;
+use glimmer_core::tokenizer::{ChatMessage, StreamDelta};
+use glimmer_runtime::{EncodedMediaChunk, SampleParams};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
+use tokio::sync::{mpsc, oneshot, Notify, Semaphore};
+
+const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024; // 16 MiB hard cap per frame
+const THUMB_W: usize = 64;
+const THUMB_H: usize = 36;
+const TILE_COLS: usize = 8;
+const TILE_ROWS: usize = 6;
+const DEFAULT_SYSTEM_PROMPT: &str = "You are a real-time live vision monitor observing a continuous stream of frames ordered chronologically from oldest to newest. Focus on what changed in the newest frame compared to earlier frames, answer accurately, and be concise.";
+const DEFAULT_WATCH_PROMPT: &str = "Inspect the newest live frame in context of prior frames. Return a JSON object with keys: \"detected\" (boolean: true only if a notable event, person, object change, alert, or actionable item is present), \"summary\" (one concise sentence describing the current scene or change), \"objects\" (array of notable objects/elements), and \"actions\" (array of suggested actions, empty if none).";
+
+static STREAM_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StreamMode {
+    /// Encode changed frames into rolling memory AND automatically run watch_prompt on changes.
+    Watch,
+    /// Encode changed frames silently into rolling DDR4 memory (0 LLM decode until queried!).
+    Memory,
+    /// Hold only latest raw frame in RAM (0% GPU!) until an explicit query arrives.
+    OnDemand,
+}
+
+impl Default for StreamMode {
+    fn default() -> Self {
+        Self::Watch
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StreamConfig {
+    #[serde(default)]
+    pub mode: StreamMode,
+    #[serde(default = "default_system_prompt")]
+    pub system_prompt: String,
+    #[serde(default = "default_watch_prompt")]
+    pub watch_prompt: String,
+    #[serde(default)]
+    pub response_format: Option<serde_json::Value>,
+    #[serde(default)]
+    pub tools: Option<Vec<serde_json::Value>>,
+    /// Vision token budget per encoded frame (`64..=4096`; default `512` for fast camera/screen push).
+    #[serde(default = "default_max_vision_tokens")]
+    pub max_vision_tokens: usize,
+    /// When true, encodes `(prev_rgb, curr_rgb)` via Muse Glimmer's native 2-frame temporal video pool.
+    #[serde(default)]
+    pub temporal_pair: bool,
+    /// Rolling visual history cap (`1..=24`; uses 2-tier hysteresis trim for max Radix KV cache hits!).
+    #[serde(default = "default_max_history_frames")]
+    pub max_history_frames: usize,
+    /// CPU motion/UI tile-diff threshold (`0.0..=1.0`; `0.0` encodes every frame subject to min_interval_ms).
+    #[serde(default = "default_change_threshold")]
+    pub change_threshold: f32,
+    /// Minimum milliseconds between GPU encodes (`0..=60000`; default `500` ms).
+    #[serde(default = "default_min_interval_ms")]
+    pub min_interval_ms: u64,
+    /// Optional forced periodic check interval in ms even on static scenes (`0` = disabled).
+    #[serde(default)]
+    pub heartbeat_ms: u64,
+    /// Optional normalized ROI crop `[x, y, w, h]` in `[0.0, 1.0]`.
+    #[serde(default)]
+    pub roi: Option<[f32; 4]>,
+    #[serde(default = "default_max_tokens")]
+    pub max_tokens: usize,
+    #[serde(default)]
+    pub temperature: f32,
+    #[serde(default = "default_effort")]
+    pub reasoning_effort: String,
+    #[serde(default)]
+    pub emit_skipped: bool,
+    /// Seconds to retain session history in DDR4 after WS disconnects or HTTP inactivity (default 60s).
+    #[serde(default = "default_keep_alive_secs")]
+    pub keep_alive_secs: u64,
+}
+
+fn default_system_prompt() -> String {
+    DEFAULT_SYSTEM_PROMPT.to_string()
+}
+fn default_watch_prompt() -> String {
+    DEFAULT_WATCH_PROMPT.to_string()
+}
+fn default_max_vision_tokens() -> usize {
+    512
+}
+fn default_max_history_frames() -> usize {
+    8
+}
+fn default_change_threshold() -> f32 {
+    0.04
+}
+fn default_min_interval_ms() -> u64 {
+    500
+}
+fn default_max_tokens() -> usize {
+    256
+}
+fn default_effort() -> String {
+    "off".to_string()
+}
+fn default_keep_alive_secs() -> u64 {
+    60
+}
+
+impl Default for StreamConfig {
+    fn default() -> Self {
+        Self {
+            mode: StreamMode::Watch,
+            system_prompt: default_system_prompt(),
+            watch_prompt: default_watch_prompt(),
+            response_format: Some(serde_json::json!({"type": "json_object"})),
+            tools: None,
+            max_vision_tokens: default_max_vision_tokens(),
+            temporal_pair: false,
+            max_history_frames: default_max_history_frames(),
+            change_threshold: default_change_threshold(),
+            min_interval_ms: default_min_interval_ms(),
+            heartbeat_ms: 0,
+            roi: None,
+            max_tokens: default_max_tokens(),
+            temperature: 0.0,
+            reasoning_effort: default_effort(),
+            emit_skipped: false,
+            keep_alive_secs: default_keep_alive_secs(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct StreamConfigPatch {
+    #[allow(dead_code)]
+    pub session_id: Option<String>,
+    pub mode: Option<StreamMode>,
+    pub system_prompt: Option<String>,
+    pub watch_prompt: Option<String>,
+    pub response_format: Option<Option<serde_json::Value>>,
+    pub tools: Option<Option<Vec<serde_json::Value>>>,
+    pub max_vision_tokens: Option<usize>,
+    pub temporal_pair: Option<bool>,
+    pub max_history_frames: Option<usize>,
+    pub change_threshold: Option<f32>,
+    pub min_interval_ms: Option<u64>,
+    pub heartbeat_ms: Option<u64>,
+    pub roi: Option<Option<[f32; 4]>>,
+    pub max_tokens: Option<usize>,
+    pub temperature: Option<f32>,
+    pub reasoning_effort: Option<String>,
+    pub emit_skipped: Option<bool>,
+    pub keep_alive_secs: Option<u64>,
+}
+
+impl StreamConfig {
+    pub fn sanitize(&mut self) {
+        self.max_vision_tokens = self.max_vision_tokens.clamp(64, 4096);
+        self.max_history_frames = self.max_history_frames.clamp(1, 24);
+        self.change_threshold = self.change_threshold.clamp(0.0, 1.0);
+        self.min_interval_ms = self.min_interval_ms.min(60_000);
+        self.max_tokens = self.max_tokens.clamp(16, 2048);
+        self.temperature = self.temperature.clamp(0.0, 2.0);
+        self.keep_alive_secs = self.keep_alive_secs.min(3600);
+        if let Some(ref mut r) = self.roi {
+            r[0] = r[0].clamp(0.0, 0.99);
+            r[1] = r[1].clamp(0.0, 0.99);
+            r[2] = r[2].clamp(0.01, 1.0 - r[0]);
+            r[3] = r[3].clamp(0.01, 1.0 - r[1]);
+        }
+    }
+
+    pub fn apply_patch(&mut self, p: StreamConfigPatch) {
+        if let Some(v) = p.mode {
+            self.mode = v;
+        }
+        if let Some(v) = p.system_prompt {
+            self.system_prompt = v;
+        }
+        if let Some(v) = p.watch_prompt {
+            self.watch_prompt = v;
+        }
+        if let Some(v) = p.response_format {
+            self.response_format = v;
+        }
+        if let Some(v) = p.tools {
+            self.tools = v;
+        }
+        if let Some(v) = p.max_vision_tokens {
+            self.max_vision_tokens = v;
+        }
+        if let Some(v) = p.temporal_pair {
+            self.temporal_pair = v;
+        }
+        if let Some(v) = p.max_history_frames {
+            self.max_history_frames = v;
+        }
+        if let Some(v) = p.change_threshold {
+            self.change_threshold = v;
+        }
+        if let Some(v) = p.min_interval_ms {
+            self.min_interval_ms = v;
+        }
+        if let Some(v) = p.heartbeat_ms {
+            self.heartbeat_ms = v;
+        }
+        if let Some(v) = p.roi {
+            self.roi = v;
+        }
+        if let Some(v) = p.max_tokens {
+            self.max_tokens = v;
+        }
+        if let Some(v) = p.temperature {
+            self.temperature = v;
+        }
+        if let Some(v) = p.reasoning_effort {
+            self.reasoning_effort = v;
+        }
+        if let Some(v) = p.emit_skipped {
+            self.emit_skipped = v;
+        }
+        if let Some(v) = p.keep_alive_secs {
+            self.keep_alive_secs = v;
+        }
+        self.sanitize();
+    }
+}
+
+#[derive(Clone)]
+struct EncodedFrameEntry {
+    frame_index: u64,
+    ts_s: f64,
+    is_video_pair: bool,
+    chunk: EncodedMediaChunk,
+}
+
+#[derive(Clone)]
+struct RawFrame {
+    rgb: Vec<u8>,
+    width: u32,
+    height: u32,
+    thumb: Vec<u8>, // THUMB_W * THUMB_H * 3
+    content_hash: u64,
+    ts_s: f64,
+    force: bool,
+}
+
+struct SessionInner {
+    config: StreamConfig,
+    created_at: Instant,
+    last_activity: Instant,
+    last_encode_at: Option<Instant>,
+    last_watch_at: Option<Instant>,
+    history: VecDeque<EncodedFrameEntry>,
+    last_encoded_thumb: Option<Vec<u8>>,
+    last_encoded_rgb: Option<(Vec<u8>, u32, u32)>,
+    /// Freshest decoded raw frame (used by OnDemand mode & flushing before ad-hoc queries).
+    latest_unencoded: Option<RawFrame>,
+    frames_received: u64,
+    frames_encoded: u64,
+    frames_skipped: u64,
+    events_emitted: u64,
+    queries_served: u64,
+    last_event: Option<serde_json::Value>,
+    ws_connected: bool,
+}
+
+pub struct StreamSession {
+    pub id: String,
+    inner: Mutex<SessionInner>,
+    /// Latest-frame-wins single pending slot (never queues stale frames under backpressure!).
+    pending_raw: Mutex<Option<(Vec<u8>, Option<f64>, bool)>>,
+    pending_notify: Notify,
+    /// Serializes GPU encode / watch / query operations on this session cleanly.
+    op_lock: Semaphore,
+    cancel_flag: Arc<AtomicBool>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct StreamSessionSummary {
+    pub session_id: String,
+    pub mode: StreamMode,
+    pub ws_connected: bool,
+    pub max_vision_tokens: usize,
+    pub temporal_pair: bool,
+    pub max_history_frames: usize,
+    pub change_threshold: f32,
+    pub history_frames: usize,
+    pub has_unencoded_frame: bool,
+    pub frames_received: u64,
+    pub frames_encoded: u64,
+    pub frames_skipped: u64,
+    pub events_emitted: u64,
+    pub queries_served: u64,
+    pub idle_ms: u64,
+    pub last_event: Option<serde_json::Value>,
+}
+
+pub struct StreamMetrics {
+    pub frames_received_total: AtomicU64,
+    pub frames_encoded_total: AtomicU64,
+    pub frames_skipped_total: AtomicU64,
+    pub events_emitted_total: AtomicU64,
+    pub queries_total: AtomicU64,
+}
+
+impl Default for StreamMetrics {
+    fn default() -> Self {
+        Self {
+            frames_received_total: AtomicU64::new(0),
+            frames_encoded_total: AtomicU64::new(0),
+            frames_skipped_total: AtomicU64::new(0),
+            events_emitted_total: AtomicU64::new(0),
+            queries_total: AtomicU64::new(0),
+        }
+    }
+}
+
+pub struct StreamRegistry {
+    sessions: RwLock<HashMap<String, Arc<StreamSession>>>,
+    max_sessions: usize,
+    /// Optional Bearer auth key (`GLIMMER_STREAM_API_KEY`).
+    /// When unset, endpoints assume trusted local/private network isolation (`127.0.0.1:8080`).
+    /// Set `GLIMMER_STREAM_API_KEY` if exposing beyond trusted local harnesses.
+    api_key: Option<String>,
+    pub metrics: StreamMetrics,
+}
+
+impl StreamRegistry {
+    pub fn new(max_sessions: usize, api_key: Option<String>) -> Self {
+        Self {
+            sessions: RwLock::new(HashMap::new()),
+            max_sessions: max_sessions.clamp(1, 64),
+            api_key: api_key.filter(|k| !k.trim().is_empty()),
+            metrics: StreamMetrics::default(),
+        }
+    }
+
+    pub fn active_count(&self) -> usize {
+        self.reap_expired();
+        self.sessions.read().map(|m| m.len()).unwrap_or(0)
+    }
+
+    pub fn check_auth(&self, headers: &HeaderMap, query_token: Option<&str>) -> bool {
+        let Some(ref expected) = self.api_key else {
+            return true;
+        };
+        let header_tok = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.strip_prefix("Bearer ").or_else(|| s.strip_prefix("bearer ")))
+            .map(str::trim);
+        let provided = header_tok.or(query_token);
+        match provided {
+            Some(tok) => constant_time_eq(tok.as_bytes(), expected.as_bytes()),
+            None => false,
+        }
+    }
+
+    pub fn reap_expired(&self) {
+        let now = Instant::now();
+        if let Ok(mut map) = self.sessions.write() {
+            map.retain(|_, sess| {
+                let st = sess.inner.lock().unwrap();
+                if st.ws_connected {
+                    return true;
+                }
+                let ttl = Duration::from_secs(st.config.keep_alive_secs);
+                now.saturating_duration_since(st.last_activity) <= ttl
+            });
+        }
+    }
+
+    pub fn get(&self, id: &str) -> Option<Arc<StreamSession>> {
+        self.reap_expired();
+        self.sessions.read().ok()?.get(id).cloned()
+    }
+
+    pub fn get_or_create(
+        &self,
+        requested_id: Option<&str>,
+        ws_connected: bool,
+    ) -> Result<Arc<StreamSession>> {
+        self.reap_expired();
+        let id = match requested_id {
+            Some(s) if !s.is_empty() => {
+                validate_session_id(s)?;
+                s.to_string()
+            }
+            _ => format!("stream-{}", STREAM_SEQ.fetch_add(1, Ordering::Relaxed)),
+        };
+
+        let mut map = self.sessions.write().unwrap();
+        if let Some(existing) = map.get(&id) {
+            let mut st = existing.inner.lock().unwrap();
+            st.last_activity = Instant::now();
+            if ws_connected {
+                st.ws_connected = true;
+            }
+            return Ok(Arc::clone(existing));
+        }
+
+        ensure!(
+            map.len() < self.max_sessions,
+            "maximum active vision streams reached ({})",
+            self.max_sessions
+        );
+        let now = Instant::now();
+        let sess = Arc::new(StreamSession {
+            id: id.clone(),
+            inner: Mutex::new(SessionInner {
+                config: StreamConfig::default(),
+                created_at: now,
+                last_activity: now,
+                last_encode_at: None,
+                last_watch_at: None,
+                history: VecDeque::with_capacity(16),
+                last_encoded_thumb: None,
+                last_encoded_rgb: None,
+                latest_unencoded: None,
+                frames_received: 0,
+                frames_encoded: 0,
+                frames_skipped: 0,
+                events_emitted: 0,
+                queries_served: 0,
+                last_event: None,
+                ws_connected,
+            }),
+            pending_raw: Mutex::new(None),
+            pending_notify: Notify::new(),
+            op_lock: Semaphore::new(1),
+            cancel_flag: Arc::new(AtomicBool::new(false)),
+        });
+        map.insert(id, Arc::clone(&sess));
+        Ok(sess)
+    }
+
+    pub fn remove(&self, id: &str) -> bool {
+        if let Ok(mut map) = self.sessions.write() {
+            if let Some(sess) = map.remove(id) {
+                sess.cancel_flag.store(true, Ordering::Relaxed);
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn list_summaries(&self) -> Vec<StreamSessionSummary> {
+        self.reap_expired();
+        let now = Instant::now();
+        let map = self.sessions.read().unwrap();
+        let mut out = Vec::with_capacity(map.len());
+        for sess in map.values() {
+            let st = sess.inner.lock().unwrap();
+            out.push(StreamSessionSummary {
+                session_id: sess.id.clone(),
+                mode: st.config.mode,
+                ws_connected: st.ws_connected,
+                max_vision_tokens: st.config.max_vision_tokens,
+                temporal_pair: st.config.temporal_pair,
+                max_history_frames: st.config.max_history_frames,
+                change_threshold: st.config.change_threshold,
+                history_frames: st.history.len(),
+                has_unencoded_frame: st.latest_unencoded.is_some(),
+                frames_received: st.frames_received,
+                frames_encoded: st.frames_encoded,
+                frames_skipped: st.frames_skipped,
+                events_emitted: st.events_emitted,
+                queries_served: st.queries_served,
+                idle_ms: now.saturating_duration_since(st.last_activity).as_millis() as u64,
+                last_event: st.last_event.clone(),
+            });
+        }
+        out.sort_by(|a, b| a.session_id.cmp(&b.session_id));
+        out
+    }
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn validate_session_id(id: &str) -> Result<()> {
+    ensure!(
+        !id.is_empty() && id.len() <= 64,
+        "session_id must be 1..=64 characters"
+    );
+    ensure!(
+        id.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.'),
+        "session_id may only contain ASCII letters, digits, '-', '_', '.'"
+    );
+    ensure!(
+        !id.contains(".."),
+        "session_id must not contain '..'"
+    );
+    Ok(())
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+/// Decode JPEG/PNG/WebP/BMP/GIF in-process, apply optional normalized ROI crop,
+/// and build a fast 64x36 RGB thumbnail for `< 1 ms` global + 8x6 tile-grid change detection!
+fn decode_frame_blocking(
+    bytes: Vec<u8>,
+    roi: Option<[f32; 4]>,
+    ts_s: f64,
+    force: bool,
+) -> Result<RawFrame> {
+    ensure!(
+        !bytes.is_empty() && bytes.len() <= MAX_FRAME_BYTES,
+        "frame payload size {} outside 1..={MAX_FRAME_BYTES} bytes",
+        bytes.len()
+    );
+    let mut img = image::load_from_memory(&bytes).context("failed to decode pushed frame image")?;
+    if let Some([rx, ry, rw, rh]) = roi {
+        let w = img.width();
+        let h = img.height();
+        let cx = ((rx * w as f32).round() as u32).min(w.saturating_sub(16));
+        let cy = ((ry * h as f32).round() as u32).min(h.saturating_sub(16));
+        let cw = ((rw * w as f32).round() as u32).clamp(16, w - cx);
+        let ch = ((rh * h as f32).round() as u32).clamp(16, h - cy);
+        img = img.crop_imm(cx, cy, cw, ch);
+    }
+    let rgb_img = img.to_rgb8();
+    let width = rgb_img.width();
+    let height = rgb_img.height();
+    ensure!(width >= 16 && height >= 16, "frame dimensions {width}x{height} too small");
+    let rgb = rgb_img.into_raw();
+
+    // Fast nearest-neighbor downsample to 64x36 RGB thumbnail (< 0.1 ms on CPU!)
+    let mut thumb = vec![0u8; THUMB_W * THUMB_H * 3];
+    let w_us = width as usize;
+    let h_us = height as usize;
+    for ty in 0..THUMB_H {
+        let sy = (ty * h_us + h_us / 2) / THUMB_H;
+        let sy = sy.min(h_us - 1);
+        for tx in 0..THUMB_W {
+            let sx = (tx * w_us + w_us / 2) / THUMB_W;
+            let sx = sx.min(w_us - 1);
+            let src_off = (sy * w_us + sx) * 3;
+            let dst_off = (ty * THUMB_W + tx) * 3;
+            thumb[dst_off] = rgb[src_off];
+            thumb[dst_off + 1] = rgb[src_off + 1];
+            thumb[dst_off + 2] = rgb[src_off + 2];
+        }
+    }
+
+    let content_hash = if roi.is_some() {
+        fnv1a_64(&rgb)
+    } else {
+        fnv1a_64(&bytes)
+    };
+    Ok(RawFrame {
+        rgb,
+        width,
+        height,
+        thumb,
+        content_hash,
+        ts_s,
+        force,
+    })
+}
+
+/// Returns `(effective_change, global_mad, tile_max_mad)` in `[0.0, 1.0]`.
+/// Tile-grid max catches localized UI popups / terminal errors / porch visitors that global MAD misses!
+fn compute_change_scores(prev: &[u8], curr: &[u8]) -> (f32, f32, f32) {
+    if prev.len() != curr.len() || prev.len() != THUMB_W * THUMB_H * 3 {
+        return (1.0, 1.0, 1.0);
+    }
+    let mut total_abs: u64 = 0;
+    let mut tile_sums = [0u64; TILE_COLS * TILE_ROWS];
+    let tile_w = THUMB_W / TILE_COLS; // 8
+    let tile_h = THUMB_H / TILE_ROWS; // 6
+
+    for y in 0..THUMB_H {
+        let tr = y / tile_h;
+        for x in 0..THUMB_W {
+            let tc = x / tile_w;
+            let off = (y * THUMB_W + x) * 3;
+            let d = (prev[off] as i32 - curr[off] as i32).unsigned_abs() as u64
+                + (prev[off + 1] as i32 - curr[off + 1] as i32).unsigned_abs() as u64
+                + (prev[off + 2] as i32 - curr[off + 2] as i32).unsigned_abs() as u64;
+            total_abs += d;
+            tile_sums[tr * TILE_COLS + tc] += d;
+        }
+    }
+    let global_mad = (total_abs as f64 / ((THUMB_W * THUMB_H * 3) as f64 * 255.0)) as f32;
+    let tile_denom = (tile_w * tile_h * 3) as f64 * 255.0;
+    let mut tile_max: f32 = 0.0;
+    for &ts in &tile_sums {
+        let m = (ts as f64 / tile_denom) as f32;
+        if m > tile_max {
+            tile_max = m;
+        }
+    }
+    let effective = global_mad.max(tile_max * 0.55);
+    (effective, global_mad, tile_max)
+}
+
+fn parse_stream_response_format(
+    rf: Option<&serde_json::Value>,
+) -> Result<(bool, bool, Option<Arc<SchemaNode>>, Option<String>)> {
+    let Some(rf) = rf else {
+        return Ok((false, false, None, None));
+    };
+    let rf_type = rf.get("type").and_then(|v| v.as_str()).unwrap_or("text");
+    match rf_type {
+        "json_object" => Ok((
+            true,
+            true,
+            None,
+            Some("Respond with ONLY a single valid JSON object and nothing else.".to_string()),
+        )),
+        "json_schema" => {
+            let schema_obj = rf
+                .get("json_schema")
+                .and_then(|js| js.get("schema"))
+                .or_else(|| rf.get("schema"))
+                .context("json_schema response_format missing schema")?;
+            let node = SchemaNode::from_json_schema(schema_obj);
+            let req_obj = schema_obj
+                .get("type")
+                .and_then(|t| t.as_str())
+                .is_some_and(|t| t == "object");
+            let compact = serde_json::to_string(schema_obj).unwrap_or_default();
+            Ok((
+                true,
+                req_obj,
+                Some(node),
+                Some(format!(
+                    "Respond with ONLY valid JSON strictly conforming to this JSON Schema:\n{compact}"
+                )),
+            ))
+        }
+        _ => Ok((false, false, None, None)),
+    }
+}
+
+/// Build an immutable-prefix multimodal conversation from the session's rolling DDR4 frames so
+/// `[system, frame_0..frame_(k-2)]` hits our Paged Radix KV Cache cleanly on every step & query!
+fn build_stream_prompt_messages(
+    system_prompt: &str,
+    frames: &[EncodedFrameEntry],
+    instruction: &str,
+    current_ts_s: f64,
+) -> (Vec<ChatMessage>, Vec<EncodedMediaChunk>) {
+    let mut messages = Vec::with_capacity(2);
+    if !system_prompt.trim().is_empty() {
+        messages.push(ChatMessage {
+            role: "system".to_string(),
+            content: Some(serde_json::Value::String(system_prompt.to_string())),
+            reasoning_content: None,
+            name: None,
+            tool_call_id: None,
+            tool_calls: None,
+        });
+    }
+
+    let mut parts = Vec::with_capacity(frames.len() * 2 + 1);
+    let mut chunks = Vec::with_capacity(frames.len());
+    let total_video = frames.iter().filter(|f| f.is_video_pair).count() as u64;
+    let mut video_ci = 0u64;
+
+    for (idx, f) in frames.iter().enumerate() {
+        // Fixed monotonic label per frame -> 100% immutable token prefix -> Radix KV prefix hits!
+        parts.push(serde_json::json!({
+            "type": "text",
+            "text": format!("\n[Frame #{} @ t={:.1}s]\n", f.frame_index, f.ts_s)
+        }));
+        if f.is_video_pair {
+            parts.push(serde_json::json!({
+                "type": "pre_encoded_video",
+                "index": idx,
+                "chunk": video_ci,
+                "chunks": total_video.max(1),
+                "time": format!("{:.1}", f.ts_s)
+            }));
+            video_ci += 1;
+        } else {
+            parts.push(serde_json::json!({
+                "type": "pre_encoded_image",
+                "index": idx
+            }));
+        }
+        chunks.push(f.chunk.clone());
+    }
+
+    parts.push(serde_json::json!({
+        "type": "text",
+        "text": format!("\n[Live Time: t={current_ts_s:.1}s | {n} frame(s) in window]\n{instruction}", n = frames.len())
+    }));
+
+    messages.push(ChatMessage {
+        role: "user".to_string(),
+        content: Some(serde_json::Value::Array(parts)),
+        reasoning_content: None,
+        name: None,
+        tool_call_id: None,
+        tool_calls: None,
+    });
+    (messages, chunks)
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct StreamQueryRequest {
+    pub id: Option<String>,
+    pub prompt: String,
+    #[serde(default)]
+    pub stream: bool,
+    pub max_tokens: Option<usize>,
+    pub temperature: Option<f32>,
+    pub reasoning_effort: Option<String>,
+    pub response_format: Option<serde_json::Value>,
+    pub tools: Option<Vec<serde_json::Value>>,
+    pub max_frames: Option<usize>,
+    /// Optional per-query vision token override when encoding an unencoded fresh frame (e.g. 1536 for reading small text!).
+    pub max_vision_tokens: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct StreamInferTimings {
+    pub encode_ms: f64,
+    pub prefill_ms: f64,
+    pub decode_ms: f64,
+    pub total_ms: f64,
+    pub prompt_tokens: usize,
+    pub cached_tokens: usize,
+    pub completion_tokens: usize,
+    pub decode_tok_s: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct StreamInferOutput {
+    pub content: String,
+    pub reasoning_content: Option<String>,
+    pub json: Option<serde_json::Value>,
+    pub tool_calls: Option<serde_json::Value>,
+    pub frames_used: usize,
+    pub timings: StreamInferTimings,
+}
+
+/// Encode a decoded `RawFrame` through the GPU scheduler and append it to the session's rolling
+/// DDR4 memory using 2-tier hysteresis trimming so the prefix hits the Radix KV cache cleanly.
+async fn encode_and_store_frame(
+    session: &Arc<StreamSession>,
+    scheduler: &SchedulerHandle,
+    registry: &StreamRegistry,
+    raw: RawFrame,
+    max_tokens_override: Option<usize>,
+) -> Result<(EncodedFrameEntry, f64)> {
+    let (prev_rgb, max_toks, temporal_pair, max_hist, next_idx) = {
+        let st = session.inner.lock().unwrap();
+        let prev = if st.config.temporal_pair {
+            st.last_encoded_rgb
+                .as_ref()
+                .filter(|(_, w, h)| *w == raw.width && *h == raw.height)
+                .map(|(buf, _, _)| buf.clone())
+        } else {
+            None
+        };
+        let mt = max_tokens_override
+            .unwrap_or(st.config.max_vision_tokens)
+            .clamp(64, 4096);
+        (
+            prev,
+            mt,
+            st.config.temporal_pair,
+            st.config.max_history_frames.clamp(1, 24),
+            st.frames_encoded + 1,
+        )
+    };
+
+    let use_video_pair = temporal_pair && prev_rgb.is_some();
+    let t0 = Instant::now();
+    let (reply_tx, reply_rx) = oneshot::channel();
+    scheduler
+        .cmd_tx
+        .send(SchedulerCmd::EncodeStreamFrame {
+            rgb: raw.rgb.clone(),
+            prev_rgb,
+            width: raw.width,
+            height: raw.height,
+            content_hash: raw.content_hash,
+            max_tokens: max_toks,
+            temporal_pair: use_video_pair,
+            time_s: raw.ts_s,
+            reply: reply_tx,
+        })
+        .map_err(|_| anyhow::anyhow!("scheduler channel closed"))?;
+    let chunk = reply_rx
+        .await
+        .context("scheduler dropped encode reply")??;
+    let encode_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    let entry = EncodedFrameEntry {
+        frame_index: next_idx,
+        ts_s: raw.ts_s,
+        is_video_pair: use_video_pair,
+        chunk,
+    };
+
+    {
+        let mut st = session.inner.lock().unwrap();
+        st.frames_encoded += 1;
+        st.last_encode_at = Some(Instant::now());
+        st.last_activity = Instant::now();
+        st.last_encoded_thumb = Some(raw.thumb);
+        st.last_encoded_rgb = Some((raw.rgb, raw.width, raw.height));
+        st.latest_unencoded = None;
+        st.history.push_back(entry.clone());
+        // 2-tier hysteresis trim: grow cleanly to `max_hist`, then drop oldest half once so
+        // consecutive steps reuse the exact same Radix KV prefix instead of shifting every frame!
+        if st.history.len() > max_hist {
+            let keep = (max_hist / 2).max(1);
+            while st.history.len() > keep {
+                st.history.pop_front();
+            }
+        }
+    }
+    registry
+        .metrics
+        .frames_encoded_total
+        .fetch_add(1, Ordering::Relaxed);
+
+    Ok((entry, encode_ms))
+}
+
+/// Run an inference pass (proactive watch OR live query) on the session's rolling DDR4 frames.
+#[allow(clippy::too_many_arguments)]
+async fn run_stream_inference(
+    session: &Arc<StreamSession>,
+    scheduler: &SchedulerHandle,
+    system_prompt: &str,
+    instruction: &str,
+    frames: Vec<EncodedFrameEntry>,
+    current_ts_s: f64,
+    response_format: Option<&serde_json::Value>,
+    tools: Option<Vec<serde_json::Value>>,
+    max_tokens: usize,
+    temperature: f32,
+    effort: &str,
+    encode_ms: f64,
+    priority: u8,
+    cancel: Arc<AtomicBool>,
+    delta_tx: Option<mpsc::UnboundedSender<StreamDelta>>,
+) -> Result<StreamInferOutput> {
+    let t_total = Instant::now();
+    let frames_used = frames.len();
+    let (messages, pre_encoded_chunks) =
+        build_stream_prompt_messages(system_prompt, &frames, instruction, current_ts_s);
+    let (is_json, req_obj, json_schema, rf_instruction) =
+        parse_stream_response_format(response_format)?;
+
+    let started_in_user = effort == "off" || effort == "none";
+    let seed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(42);
+    let params = SampleParams {
+        temperature: temperature.clamp(0.0, 2.0),
+        top_k: if temperature > 0.0 { 64 } else { 1 },
+        top_p: 0.95,
+        min_p: 0.0,
+        max_tokens: max_tokens.clamp(16, 2048),
+        presence_penalty: 0.0,
+        frequency_penalty: 0.0,
+        repetition_penalty: 1.0,
+        seed,
+        json_constrained: is_json,
+        json_require_object: req_obj,
+        started_in_user,
+        want_logprobs: false,
+        top_logprobs: 0,
+    };
+
+    let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+    let job = JobRequest {
+        slot_id: format!("stream:{}", session.id),
+        priority,
+        messages,
+        tools,
+        effort: effort.to_string(),
+        rf_instruction,
+        forced_tool_prefix: None,
+        require_tool_call: false,
+        params,
+        logit_bias: None,
+        json_schema,
+        stop_sequences: Vec::new(),
+        is_json_mode: is_json,
+        started_in_user,
+        pre_encoded_chunks,
+        cancel,
+        event_tx: ev_tx,
+    };
+
+    scheduler
+        .cmd_tx
+        .send(SchedulerCmd::Submit(job))
+        .map_err(|_| anyhow::anyhow!("scheduler channel closed"))?;
+
+    while let Some(ev) = ev_rx.recv().await {
+        match ev {
+            JobEvent::Delta { delta, .. } => {
+                if let Some(ref tx) = delta_tx {
+                    let _ = tx.send(delta);
+                }
+            }
+            JobEvent::Finished { parsed, stats, .. } => {
+                let content = parsed.content.trim().to_string();
+                let parsed_json = serde_json::from_str::<serde_json::Value>(&content).ok();
+                let tool_calls = if parsed.tool_calls.is_empty() {
+                    None
+                } else {
+                    Some(serde_json::Value::Array(
+                        parsed
+                            .tool_calls
+                            .iter()
+                            .enumerate()
+                            .map(|(i, tc)| {
+                                serde_json::json!({
+                                    "id": if tc.id.is_empty() { format!("call_stream_{i}") } else { tc.id.clone() },
+                                    "type": tc.kind,
+                                    "function": {
+                                        "name": tc.function.name,
+                                        "arguments": tc.function.arguments
+                                    }
+                                })
+                            })
+                            .collect(),
+                    ))
+                };
+                let dec_tok_s = if stats.decode_ms > 0.0 {
+                    (stats.generated_tokens as f64) / (stats.decode_ms / 1000.0)
+                } else {
+                    0.0
+                };
+                return Ok(StreamInferOutput {
+                    content,
+                    reasoning_content: if parsed.reasoning_content.trim().is_empty() {
+                        None
+                    } else {
+                        Some(parsed.reasoning_content)
+                    },
+                    json: parsed_json,
+                    tool_calls,
+                    frames_used,
+                    timings: StreamInferTimings {
+                        encode_ms,
+                        prefill_ms: stats.prefill_ms,
+                        decode_ms: stats.decode_ms,
+                        total_ms: encode_ms + t_total.elapsed().as_secs_f64() * 1000.0,
+                        prompt_tokens: stats.prompt_tokens,
+                        cached_tokens: stats.cached_tokens,
+                        completion_tokens: stats.generated_tokens,
+                        decode_tok_s: dec_tok_s,
+                    },
+                });
+            }
+            JobEvent::Error(e) => bail!("stream inference failed: {e}"),
+        }
+    }
+    bail!("stream inference aborted before completion")
+}
+
+/// Process a single pushed frame (used by BOTH the WS frame worker and HTTP `POST .../frame`).
+async fn process_pushed_frame(
+    session: &Arc<StreamSession>,
+    scheduler: &SchedulerHandle,
+    registry: &StreamRegistry,
+    raw_bytes: Vec<u8>,
+    ts_override: Option<f64>,
+    force: bool,
+) -> Result<Vec<serde_json::Value>> {
+    registry
+        .metrics
+        .frames_received_total
+        .fetch_add(1, Ordering::Relaxed);
+
+    let (roi, ts_s) = {
+        let mut st = session.inner.lock().unwrap();
+        st.frames_received += 1;
+        st.last_activity = Instant::now();
+        let ts = ts_override.unwrap_or_else(|| st.created_at.elapsed().as_secs_f64());
+        (st.config.roi, ts)
+    };
+
+    let raw = tokio::task::spawn_blocking(move || decode_frame_blocking(raw_bytes, roi, ts_s, force))
+        .await
+        .context("frame decode task panicked")??;
+
+    // Acquire per-session op lock cleanly
+    let _permit = session
+        .op_lock
+        .acquire()
+        .await
+        .map_err(|_| anyhow::anyhow!("session closed"))?;
+
+    let (mode, threshold, min_int, heartbeat, emit_skipped, prev_thumb, last_enc_at, last_watch_at, has_hist) = {
+        let st = session.inner.lock().unwrap();
+        (
+            st.config.mode,
+            st.config.change_threshold,
+            st.config.min_interval_ms,
+            st.config.heartbeat_ms,
+            st.config.emit_skipped,
+            st.last_encoded_thumb.clone(),
+            st.last_encode_at,
+            st.last_watch_at,
+            !st.history.is_empty(),
+        )
+    };
+
+    // OnDemand mode: keep only latest raw frame in RAM (0% GPU!) until queried
+    if mode == StreamMode::OnDemand && !raw.force {
+        let mut st = session.inner.lock().unwrap();
+        st.latest_unencoded = Some(raw);
+        return Ok(Vec::new());
+    }
+
+    let (eff_change, global_mad, tile_max) = match prev_thumb.as_deref() {
+        Some(pt) => compute_change_scores(pt, &raw.thumb),
+        None => (1.0, 1.0, 1.0),
+    };
+
+    let now = Instant::now();
+    let interval_ok = match last_enc_at {
+        Some(t) => now.saturating_duration_since(t).as_millis() as u64 >= min_int,
+        None => true,
+    };
+    let heartbeat_due = heartbeat > 0
+        && last_watch_at
+            .map(|t| now.saturating_duration_since(t).as_millis() as u64 >= heartbeat)
+            .unwrap_or(false);
+
+    let should_encode = raw.force
+        || !has_hist
+        || (interval_ok && (eff_change >= threshold || heartbeat_due));
+
+    if !should_encode {
+        {
+            let mut st = session.inner.lock().unwrap();
+            st.frames_skipped += 1;
+            st.latest_unencoded = Some(raw);
+        }
+        registry
+            .metrics
+            .frames_skipped_total
+            .fetch_add(1, Ordering::Relaxed);
+        if emit_skipped {
+            return Ok(vec![serde_json::json!({
+                "type": "frame_skipped",
+                "session_id": session.id,
+                "change_score": (eff_change * 10000.0).round() / 10000.0,
+                "global_mad": (global_mad * 10000.0).round() / 10000.0,
+                "tile_max_diff": (tile_max * 10000.0).round() / 10000.0
+            })]);
+        }
+        return Ok(Vec::new());
+    }
+
+    let (entry, encode_ms) = encode_and_store_frame(session, scheduler, registry, raw, None).await?;
+    let (hist_len, cfg_snapshot, frames_vec) = {
+        let st = session.inner.lock().unwrap();
+        (
+            st.history.len(),
+            st.config.clone(),
+            st.history.iter().cloned().collect::<Vec<_>>(),
+        )
+    };
+
+    let mut out_msgs = vec![serde_json::json!({
+        "type": "frame_encoded",
+        "session_id": session.id,
+        "frame_index": entry.frame_index,
+        "ts_s": (entry.ts_s * 100.0).round() / 100.0,
+        "n_tokens": entry.chunk.n_tokens,
+        "temporal_pair": entry.is_video_pair,
+        "encode_ms": (encode_ms * 10.0).round() / 10.0,
+        "change_score": (eff_change * 10000.0).round() / 10000.0,
+        "tile_max_diff": (tile_max * 10000.0).round() / 10000.0,
+        "history_frames": hist_len
+    })];
+
+    if cfg_snapshot.mode == StreamMode::Watch {
+        let cancel = Arc::clone(&session.cancel_flag);
+        let inf = run_stream_inference(
+            session,
+            scheduler,
+            &cfg_snapshot.system_prompt,
+            &cfg_snapshot.watch_prompt,
+            frames_vec,
+            entry.ts_s,
+            cfg_snapshot.response_format.as_ref(),
+            cfg_snapshot.tools.clone(),
+            cfg_snapshot.max_tokens,
+            cfg_snapshot.temperature,
+            &cfg_snapshot.reasoning_effort,
+            encode_ms,
+            0, // Normal priority so interactive HA / chat never starves
+            cancel,
+            None,
+        )
+        .await?;
+
+        let ev_msg = serde_json::json!({
+            "type": "event",
+            "session_id": session.id,
+            "frame_index": entry.frame_index,
+            "ts_s": (entry.ts_s * 100.0).round() / 100.0,
+            "change_score": (eff_change * 10000.0).round() / 10000.0,
+            "content": inf.content,
+            "reasoning_content": inf.reasoning_content,
+            "json": inf.json,
+            "tool_calls": inf.tool_calls,
+            "frames_used": inf.frames_used,
+            "timings": inf.timings
+        });
+        {
+            let mut st = session.inner.lock().unwrap();
+            st.events_emitted += 1;
+            st.last_watch_at = Some(Instant::now());
+            st.last_event = Some(ev_msg.clone());
+        }
+        registry
+            .metrics
+            .events_emitted_total
+            .fetch_add(1, Ordering::Relaxed);
+        out_msgs.push(ev_msg);
+    }
+
+    Ok(out_msgs)
+}
+
+/// Answer an on-demand query against a stream session's rolling DDR4 visual memory
+/// (flushing any fresher unencoded frame first so the model always sees *right now*!).
+async fn execute_stream_query(
+    session: &Arc<StreamSession>,
+    scheduler: &SchedulerHandle,
+    registry: &StreamRegistry,
+    q: StreamQueryRequest,
+    delta_tx: Option<mpsc::UnboundedSender<StreamDelta>>,
+) -> Result<StreamInferOutput> {
+    let _permit = session
+        .op_lock
+        .acquire()
+        .await
+        .map_err(|_| anyhow::anyhow!("session closed"))?;
+
+    // 1. If a newer unencoded frame is sitting in `pending_raw` or `latest_unencoded`, encode it first!
+    let mut encode_ms = 0.0;
+    let pending_bytes = session.pending_raw.lock().unwrap().take();
+    if let Some((raw_bytes, ts_ov, _)) = pending_bytes {
+        let (roi, ts_s) = {
+            let st = session.inner.lock().unwrap();
+            (
+                st.config.roi,
+                ts_ov.unwrap_or_else(|| st.created_at.elapsed().as_secs_f64()),
+            )
+        };
+        let raw = tokio::task::spawn_blocking(move || decode_frame_blocking(raw_bytes, roi, ts_s, true))
+            .await
+            .context("query frame decode panicked")??;
+        let (_, ms) =
+            encode_and_store_frame(session, scheduler, registry, raw, q.max_vision_tokens).await?;
+        encode_ms = ms;
+    } else {
+        let unenc = session.inner.lock().unwrap().latest_unencoded.take();
+        if let Some(raw) = unenc {
+            // Only encode unencoded frame if history is empty OR it differs slightly OR caller asked higher resolution
+            let need_enc = {
+                let st = session.inner.lock().unwrap();
+                if st.history.is_empty() || q.max_vision_tokens.is_some() {
+                    true
+                } else if let Some(ref pt) = st.last_encoded_thumb {
+                    let (eff, _, _) = compute_change_scores(pt, &raw.thumb);
+                    eff >= (st.config.change_threshold * 0.5).min(0.015)
+                } else {
+                    true
+                }
+            };
+            if need_enc {
+                let (_, ms) =
+                    encode_and_store_frame(session, scheduler, registry, raw, q.max_vision_tokens)
+                        .await?;
+                encode_ms = ms;
+            }
+        }
+    }
+
+    let (cfg, frames, current_ts_s) = {
+        let mut st = session.inner.lock().unwrap();
+        st.last_activity = Instant::now();
+        let cap = q
+            .max_frames
+            .unwrap_or(st.config.max_history_frames)
+            .clamp(1, 24);
+        let skip = st.history.len().saturating_sub(cap);
+        let fs: Vec<EncodedFrameEntry> = st.history.iter().skip(skip).cloned().collect();
+        let ts = st.created_at.elapsed().as_secs_f64();
+        (st.config.clone(), fs, ts)
+    };
+    ensure!(
+        !frames.is_empty(),
+        "stream '{}' has no frames yet; push at least one frame before querying",
+        session.id
+    );
+
+    let rf = q.response_format.as_ref();
+    let tools = q.tools.or(cfg.tools);
+    let max_tokens = q.max_tokens.unwrap_or(cfg.max_tokens);
+    let temperature = q.temperature.unwrap_or(cfg.temperature);
+    let effort = q.reasoning_effort.unwrap_or(cfg.reasoning_effort);
+    let cancel = Arc::new(AtomicBool::new(false));
+
+    let out = run_stream_inference(
+        session,
+        scheduler,
+        &cfg.system_prompt,
+        &q.prompt,
+        frames,
+        current_ts_s,
+        rf,
+        tools,
+        max_tokens,
+        temperature,
+        &effort,
+        encode_ms,
+        1, // Slightly elevated priority for interactive on-demand queries!
+        cancel,
+        delta_tx,
+    )
+    .await?;
+
+    {
+        let mut st = session.inner.lock().unwrap();
+        st.queries_served += 1;
+        st.last_activity = Instant::now();
+    }
+    registry.metrics.queries_total.fetch_add(1, Ordering::Relaxed);
+    Ok(out)
+}
+
+// =============================================================================
+// Axum Route Handlers: WebSocket Push + Companion HTTP MCP Endpoints
+// =============================================================================
+
+#[derive(Debug, Deserialize)]
+pub struct WsStreamParams {
+    pub session_id: Option<String>,
+    pub token: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum WsClientMsg {
+    Config(StreamConfigPatch),
+    Frame {
+        image_base64: String,
+        ts_s: Option<f64>,
+        #[serde(default)]
+        force: bool,
+    },
+    Query(StreamQueryRequest),
+    Clear,
+    Ping,
+}
+
+pub async fn ws_vision_stream(
+    ws: WebSocketUpgrade,
+    State(state): State<Arc<crate::AppState>>,
+    headers: HeaderMap,
+    Query(params): Query<WsStreamParams>,
+) -> Response {
+    if !state
+        .streams
+        .check_auth(&headers, params.token.as_deref())
+    {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({"error": "unauthorized vision stream"})),
+        )
+            .into_response();
+    }
+
+    let session = match state
+        .streams
+        .get_or_create(params.session_id.as_deref(), true)
+    {
+        Ok(s) => s,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"error": e.to_string()})),
+            )
+                .into_response();
+        }
+    };
+
+    ws.max_message_size(MAX_FRAME_BYTES + 64 * 1024)
+        .on_upgrade(move |socket| handle_ws_socket(socket, state, session))
+}
+
+async fn handle_ws_socket(
+    socket: WebSocket,
+    state: Arc<crate::AppState>,
+    session: Arc<StreamSession>,
+) {
+    session.cancel_flag.store(false, Ordering::Relaxed);
+    let (mut ws_tx, mut ws_rx) = socket.split();
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<serde_json::Value>();
+
+    // Send initial ready handshake
+    {
+        let cfg = session.inner.lock().unwrap().config.clone();
+        let _ = out_tx.send(serde_json::json!({
+            "type": "ready",
+            "session_id": session.id,
+            "config": cfg
+        }));
+    }
+
+    // Writer task: serializes JSON server messages onto WebSocket
+    let writer = tokio::spawn(async move {
+        while let Some(val) = out_rx.recv().await {
+            if let Ok(txt) = serde_json::to_string(&val) {
+                if ws_tx.send(Message::Text(txt.into())).await.is_err() {
+                    break;
+                }
+            }
+        }
+    });
+
+    // Latest-frame-wins worker task: never builds lag queue under fast frame push!
+    let worker_sess = Arc::clone(&session);
+    let worker_state = Arc::clone(&state);
+    let worker_out = out_tx.clone();
+    let worker_stop = Arc::new(AtomicBool::new(false));
+    let worker_stop_bg = Arc::clone(&worker_stop);
+    let worker = tokio::spawn(async move {
+        loop {
+            worker_sess.pending_notify.notified().await;
+            if worker_stop_bg.load(Ordering::Relaxed) {
+                break;
+            }
+            loop {
+                let next = worker_sess.pending_raw.lock().unwrap().take();
+                let Some((bytes, ts_ov, force)) = next else {
+                    break;
+                };
+                if worker_stop_bg.load(Ordering::Relaxed) {
+                    break;
+                }
+                match process_pushed_frame(
+                    &worker_sess,
+                    &worker_state.scheduler,
+                    &worker_state.streams,
+                    bytes,
+                    ts_ov,
+                    force,
+                )
+                .await
+                {
+                    Ok(msgs) => {
+                        for m in msgs {
+                            let _ = worker_out.send(m);
+                        }
+                    }
+                    Err(e) => {
+                        let _ = worker_out.send(serde_json::json!({
+                            "type": "error",
+                            "session_id": worker_sess.id,
+                            "message": e.to_string()
+                        }));
+                    }
+                }
+            }
+        }
+    });
+
+    // Reader loop: handles Binary frames + JSON control/query messages
+    while let Some(Ok(msg)) = ws_rx.next().await {
+        match msg {
+            Message::Binary(bin) => {
+                if bin.len() > MAX_FRAME_BYTES {
+                    let _ = out_tx.send(serde_json::json!({
+                        "type": "error",
+                        "message": format!("frame exceeds {} MiB limit", MAX_FRAME_BYTES / (1024 * 1024))
+                    }));
+                    continue;
+                }
+                *session.pending_raw.lock().unwrap() = Some((bin.to_vec(), None, false));
+                session.pending_notify.notify_one();
+            }
+            Message::Text(txt) => {
+                match serde_json::from_str::<WsClientMsg>(&txt) {
+                    Ok(WsClientMsg::Config(patch)) => {
+                        let cfg = {
+                            let mut st = session.inner.lock().unwrap();
+                            st.config.apply_patch(patch);
+                            st.last_activity = Instant::now();
+                            st.config.clone()
+                        };
+                        let _ = out_tx.send(serde_json::json!({
+                            "type": "config_ack",
+                            "session_id": session.id,
+                            "config": cfg
+                        }));
+                    }
+                    Ok(WsClientMsg::Frame {
+                        image_base64,
+                        ts_s,
+                        force,
+                    }) => {
+                        let stripped = image_base64
+                            .split_once(',')
+                            .map(|(_, b)| b)
+                            .unwrap_or(&image_base64);
+                        let cleaned: String =
+                            stripped.chars().filter(|c| !c.is_whitespace()).collect();
+                        match base64::engine::general_purpose::STANDARD.decode(cleaned) {
+                            Ok(bytes) if bytes.len() <= MAX_FRAME_BYTES => {
+                                *session.pending_raw.lock().unwrap() = Some((bytes, ts_s, force));
+                                session.pending_notify.notify_one();
+                            }
+                            Ok(_) => {
+                                let _ = out_tx.send(serde_json::json!({
+                                    "type": "error",
+                                    "message": "decoded frame exceeds 16 MiB limit"
+                                }));
+                            }
+                            Err(e) => {
+                                let _ = out_tx.send(serde_json::json!({
+                                    "type": "error",
+                                    "message": format!("invalid base64 frame: {e}")
+                                }));
+                            }
+                        }
+                    }
+                    Ok(WsClientMsg::Query(q)) => {
+                        let q_id = q.id.clone();
+                        let want_stream = q.stream;
+                        let q_sess = Arc::clone(&session);
+                        let q_state = Arc::clone(&state);
+                        let q_out = out_tx.clone();
+                        tokio::spawn(async move {
+                            let delta_tx = if want_stream {
+                                let (dtx, mut drx) = mpsc::unbounded_channel::<StreamDelta>();
+                                let d_out = q_out.clone();
+                                let d_id = q_id.clone();
+                                let sid = q_sess.id.clone();
+                                tokio::spawn(async move {
+                                    while let Some(d) = drx.recv().await {
+                                        let msg = match d {
+                                            StreamDelta::Content(c) => serde_json::json!({
+                                                "type": "query_delta",
+                                                "id": d_id,
+                                                "session_id": sid,
+                                                "content": c
+                                            }),
+                                            StreamDelta::Reasoning(r) => serde_json::json!({
+                                                "type": "query_delta",
+                                                "id": d_id,
+                                                "session_id": sid,
+                                                "reasoning_content": r
+                                            }),
+                                            StreamDelta::ToolCall { .. } => continue,
+                                        };
+                                        let _ = d_out.send(msg);
+                                    }
+                                });
+                                Some(dtx)
+                            } else {
+                                None
+                            };
+                            match execute_stream_query(
+                                &q_sess,
+                                &q_state.scheduler,
+                                &q_state.streams,
+                                q,
+                                delta_tx,
+                            )
+                            .await
+                            {
+                                Ok(res) => {
+                                    let _ = q_out.send(serde_json::json!({
+                                        "type": "query_result",
+                                        "id": q_id,
+                                        "session_id": q_sess.id,
+                                        "content": res.content,
+                                        "reasoning_content": res.reasoning_content,
+                                        "json": res.json,
+                                        "tool_calls": res.tool_calls,
+                                        "frames_used": res.frames_used,
+                                        "timings": res.timings
+                                    }));
+                                }
+                                Err(e) => {
+                                    let _ = q_out.send(serde_json::json!({
+                                        "type": "error",
+                                        "id": q_id,
+                                        "session_id": q_sess.id,
+                                        "message": e.to_string()
+                                    }));
+                                }
+                            }
+                        });
+                    }
+                    Ok(WsClientMsg::Clear) => {
+                        let mut st = session.inner.lock().unwrap();
+                        st.history.clear();
+                        st.last_encoded_thumb = None;
+                        st.last_encoded_rgb = None;
+                        st.latest_unencoded = None;
+                        st.last_activity = Instant::now();
+                        let _ = out_tx.send(serde_json::json!({
+                            "type": "cleared",
+                            "session_id": session.id
+                        }));
+                    }
+                    Ok(WsClientMsg::Ping) => {
+                        let _ = out_tx.send(serde_json::json!({
+                            "type": "pong",
+                            "session_id": session.id
+                        }));
+                    }
+                    Err(e) => {
+                        let _ = out_tx.send(serde_json::json!({
+                            "type": "error",
+                            "message": format!("invalid ws message: {e}")
+                        }));
+                    }
+                }
+            }
+            Message::Close(_) => break,
+            Message::Ping(_) | Message::Pong(_) => {}
+        }
+    }
+
+    // Clean disconnect: stop worker, cancel in-flight watch job, respect keep_alive_secs
+    worker_stop.store(true, Ordering::Relaxed);
+    session.cancel_flag.store(true, Ordering::Relaxed);
+    session.pending_notify.notify_one();
+    let keep_alive = {
+        let mut st = session.inner.lock().unwrap();
+        st.ws_connected = false;
+        st.last_activity = Instant::now();
+        st.config.keep_alive_secs
+    };
+    if keep_alive == 0 {
+        state.streams.remove(&session.id);
+    }
+    drop(out_tx);
+    let _ = worker.await;
+    let _ = writer.await;
+}
+
+pub async fn http_list_vision_streams(
+    State(state): State<Arc<crate::AppState>>,
+    headers: HeaderMap,
+) -> Response {
+    if !state.streams.check_auth(&headers, None) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({"error": "unauthorized"})),
+        )
+            .into_response();
+    }
+    let sessions = state.streams.list_summaries();
+    Json(serde_json::json!({
+        "object": "list",
+        "data": sessions
+    }))
+    .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct HttpPushFrameJson {
+    image_base64: String,
+    ts_s: Option<f64>,
+    #[serde(default)]
+    force: bool,
+    config: Option<StreamConfigPatch>,
+}
+
+pub async fn http_push_vision_frame(
+    State(state): State<Arc<crate::AppState>>,
+    Path(session_id): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if !state.streams.check_auth(&headers, None) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({"error": "unauthorized"})),
+        )
+            .into_response();
+    }
+    let session = match state.streams.get_or_create(Some(&session_id), false) {
+        Ok(s) => s,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"error": e.to_string()})),
+            )
+                .into_response();
+        }
+    };
+    session.cancel_flag.store(false, Ordering::Relaxed);
+
+    let ct = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let (raw_bytes, ts_ov, force) = if ct.contains("application/json") {
+        let parsed: HttpPushFrameJson = match serde_json::from_slice(&body) {
+            Ok(p) => p,
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({"error": format!("invalid json frame body: {e}")})),
+                )
+                    .into_response();
+            }
+        };
+        if let Some(patch) = parsed.config {
+            session.inner.lock().unwrap().config.apply_patch(patch);
+        }
+        let stripped = parsed
+            .image_base64
+            .split_once(',')
+            .map(|(_, b)| b)
+            .unwrap_or(&parsed.image_base64);
+        let cleaned: String = stripped.chars().filter(|c| !c.is_whitespace()).collect();
+        match base64::engine::general_purpose::STANDARD.decode(cleaned) {
+            Ok(b) => (b, parsed.ts_s, parsed.force),
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({"error": format!("invalid base64: {e}")})),
+                )
+                    .into_response();
+            }
+        }
+    } else {
+        // Raw binary JPEG/PNG/WebP push!
+        let force_hdr = headers
+            .get("x-glimmer-force")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|s| s == "1" || s.eq_ignore_ascii_case("true"));
+        (body.to_vec(), None, force_hdr)
+    };
+
+    match process_pushed_frame(
+        &session,
+        &state.scheduler,
+        &state.streams,
+        raw_bytes,
+        ts_ov,
+        force,
+    )
+    .await
+    {
+        Ok(messages) => Json(serde_json::json!({
+            "session_id": session.id,
+            "messages": messages
+        }))
+        .into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": e.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+pub async fn http_query_vision_stream(
+    State(state): State<Arc<crate::AppState>>,
+    Path(session_id): Path<String>,
+    headers: HeaderMap,
+    Json(req): Json<StreamQueryRequest>,
+) -> Response {
+    if !state.streams.check_auth(&headers, None) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({"error": "unauthorized"})),
+        )
+            .into_response();
+    }
+    let Some(session) = state.streams.get(&session_id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"error": format!("vision stream session '{session_id}' not found")})),
+        )
+            .into_response();
+    };
+    match execute_stream_query(&session, &state.scheduler, &state.streams, req, None).await {
+        Ok(res) => Json(serde_json::json!({
+            "session_id": session.id,
+            "content": res.content,
+            "reasoning_content": res.reasoning_content,
+            "json": res.json,
+            "tool_calls": res.tool_calls,
+            "frames_used": res.frames_used,
+            "timings": res.timings
+        }))
+        .into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": e.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+pub async fn http_config_vision_stream(
+    State(state): State<Arc<crate::AppState>>,
+    Path(session_id): Path<String>,
+    headers: HeaderMap,
+    Json(patch): Json<StreamConfigPatch>,
+) -> Response {
+    if !state.streams.check_auth(&headers, None) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({"error": "unauthorized"})),
+        )
+            .into_response();
+    }
+    let session = match state.streams.get_or_create(Some(&session_id), false) {
+        Ok(s) => s,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"error": e.to_string()})),
+            )
+                .into_response();
+        }
+    };
+    let cfg = {
+        let mut st = session.inner.lock().unwrap();
+        st.config.apply_patch(patch);
+        st.last_activity = Instant::now();
+        st.config.clone()
+    };
+    Json(serde_json::json!({
+        "session_id": session.id,
+        "config": cfg
+    }))
+    .into_response()
+}
+
+pub async fn http_delete_vision_stream(
+    State(state): State<Arc<crate::AppState>>,
+    Path(session_id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if !state.streams.check_auth(&headers, None) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({"error": "unauthorized"})),
+        )
+            .into_response();
+    }
+    let removed = state.streams.remove(&session_id);
+    Json(serde_json::json!({
+        "session_id": session_id,
+        "deleted": removed
+    }))
+    .into_response()
+}

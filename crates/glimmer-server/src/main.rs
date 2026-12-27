@@ -1,0 +1,1080 @@
+mod scheduler;
+mod stream_vision;
+
+use anyhow::Result;
+use axum::{
+    extract::{DefaultBodyLimit, State},
+    http::{header, HeaderMap, StatusCode},
+    response::{
+        sse::{Event, KeepAlive, Sse},
+        IntoResponse, Response,
+    },
+    routing::{delete, get, post},
+    Json, Router,
+};
+use clap::Parser;
+use glimmer_core::json_fsm::SchemaNode;
+use glimmer_core::tokenizer::{ChatMessage, StreamDelta};
+use glimmer_runtime::{EngineOptions, GlimmerEngine, SampleParams};
+use scheduler::{spawn_scheduler, JobEvent, JobRequest, SchedulerCmd, SchedulerConfig, SchedulerHandle};
+use stream_vision::{
+    http_config_vision_stream, http_delete_vision_stream, http_list_vision_streams,
+    http_push_vision_frame, http_query_vision_stream, ws_vision_stream, StreamRegistry,
+};
+use serde::Deserialize;
+use std::collections::HashMap;
+use std::convert::Infallible;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::sync::{mpsc, oneshot};
+use tokio_stream::wrappers::ReceiverStream;
+
+static REQ_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct CancelOnDrop(Arc<AtomicBool>);
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "glimmer-server",
+    about = "Lean LiteLLM-dedicated sm_89 OpenAI HTTP/SSE server for Muse Glimmer 1.5 with Batched DFlash 2, Continuous Batching, Paged Radix Prefix Sharing & Hybrid Multimodal Ingestion"
+)]
+struct Args {
+    #[arg(long)]
+    model_dir: PathBuf,
+
+    #[arg(long, default_value = "0.0.0.0")]
+    host: String,
+
+    #[arg(long, default_value_t = 8080)]
+    port: u16,
+
+    #[arg(long, default_value_t = 1_048_576)]
+    max_ctx: usize,
+
+    #[arg(long, default_value_t = 512)]
+    ubatch: usize,
+
+    /// Maximum concurrent active continuous-batching slots in VRAM (1..=16; default 16)
+    #[arg(long, default_value_t = 16)]
+    max_batch: usize,
+
+    #[arg(long)]
+    exact_prefill: bool,
+
+    #[arg(long)]
+    no_cuda_graph: bool,
+
+    #[arg(long)]
+    no_dflash: bool,
+
+    /// Disable DDTree 16-row tree verification (linear chain control; or set GLIMMER_DFLASH_TREE=0)
+    #[arg(long)]
+    no_dflash_tree: bool,
+
+    /// Max children per parent node in DDTree (1=linear, default 4; or GLIMMER_DFLASH_TREE_BRANCH)
+    #[arg(long, default_value_t = 4)]
+    dflash_tree_branch: usize,
+
+    /// Zero-VRAM permuted draft vocab shortlist size (0=full 202048, e.g. 65536; or GLIMMER_DRAFT_VOCAB)
+    #[arg(long, default_value_t = 0)]
+    draft_vocab: usize,
+
+    /// Disable rolling EMA adaptive speculation cooldown (or GLIMMER_ADAPTIVE_SPEC=0)
+    #[arg(long)]
+    no_adaptive_spec: bool,
+
+    /// DDR4 RAM budget in MiB for per-page/image/video vision LRU cache (default 2048; or GLIMMER_VISION_CACHE_MB)
+    #[arg(long, default_value_t = 2048)]
+    vision_cache_mb: usize,
+
+    #[arg(long, default_value_t = 0.0)]
+    dflash_min_p: f32,
+
+    /// Maximum frames to extract per video attachment (default 180, max 600)
+    #[arg(long, default_value_t = 180)]
+    video_max_frames: usize,
+
+    /// Target sampling FPS for video attachments (default 1.0)
+    #[arg(long, default_value_t = 1.0)]
+    video_fps: f32,
+
+    /// Scene-change detection threshold for long videos (0.0 disables, default 0.25)
+    #[arg(long, default_value_t = 0.25)]
+    video_scene_threshold: f32,
+
+    /// Maximum vision tokens per still image (64..=4096; 4096 = max native ~185 DPI OCR)
+    #[arg(long, default_value_t = 4096)]
+    image_max_tokens: usize,
+
+    /// Idle TTL in seconds before parked DDR4 KV slots auto-evict (0 = never expire; default 7200 = 2h)
+    #[arg(long, default_value_t = 7200)]
+    slot_idle_ttl_secs: u64,
+
+    /// Disable `.abl2` uncensor switch sidecar even if present in model_dir
+    #[arg(long)]
+    no_abl: bool,
+
+    /// Multiplier for `.abl2` projection strength (default 1.0)
+    #[arg(long, default_value_t = 1.0)]
+    abl_scale: f32,
+
+    /// Maximum pages to ingest from a single PDF attachment (default 128 via Hybrid Digital+Scanned engine)
+    #[arg(long, default_value_t = 128)]
+    pdf_max_pages: usize,
+
+    /// Rasterization DPI for scanned/visual PDF pages (default 185)
+    #[arg(long, default_value_t = 185)]
+    pdf_dpi: u32,
+
+    /// Advertised default model name in /v1/models and /health (or GLIMMER_MODEL_NAME)
+    #[arg(long, default_value = "muse-glimmer-1.5")]
+    model_name: String,
+
+    /// OpenAI-compatible Speech-to-Text endpoint for audio & video audio tracks (empty disables)
+    #[arg(long, default_value = "")]
+    stt_url: String,
+
+    /// Model name to pass to the Speech-to-Text endpoint
+    #[arg(long, default_value = "whisper-1")]
+    stt_model: String,
+
+    /// Default language hint for Speech-to-Text (`en` or `fr`)
+    #[arg(long, default_value = "en")]
+    stt_language: String,
+
+    /// Optional directory to snapshot warm KV/Radix slots on graceful SIGTERM & reload on startup
+    #[arg(long)]
+    slot_snapshot_dir: Option<PathBuf>,
+
+    /// Quantize SWA KV ring buffers to Q8_0 (51.8 MiB/slot vs 97.5 MiB/slot F16 -> saves 731 MiB at B=16!)
+    #[arg(long)]
+    swa_q8: bool,
+
+    /// Maximum pinned DDR4 RAM in MiB for paused jobs before spilling to NVMe Tier-2 (default 49152 = 48 GiB)
+    #[arg(long, default_value_t = 49152)]
+    paused_ddr4_max_mb: usize,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum StopParam {
+    Single(String),
+    Multi(Vec<String>),
+}
+
+impl StopParam {
+    fn into_vec(self) -> Vec<String> {
+        match self {
+            Self::Single(s) => if s.is_empty() { Vec::new() } else { vec![s] },
+            Self::Multi(v) => v.into_iter().filter(|s| !s.is_empty()).take(4).collect(),
+        }
+    }
+}
+
+pub(crate) struct AppState {
+    pub(crate) scheduler: SchedulerHandle,
+    pub(crate) streams: Arc<StreamRegistry>,
+    pub(crate) max_ctx: usize,
+    pub(crate) model_name: String,
+}
+
+#[derive(Deserialize, Default)]
+struct StreamOptions {
+    #[serde(default)]
+    include_usage: bool,
+}
+
+#[derive(Deserialize)]
+struct ChatCompletionRequest {
+    #[serde(default = "default_model")]
+    model: String,
+    messages: Vec<ChatMessage>,
+    #[serde(default)]
+    tools: Option<Vec<serde_json::Value>>,
+    #[serde(default)]
+    tool_choice: Option<serde_json::Value>,
+    #[serde(default)]
+    reasoning_effort: Option<String>,
+    #[serde(default)]
+    chat_template_kwargs: Option<serde_json::Value>,
+    #[serde(default)]
+    strata_prefix: Option<serde_json::Value>,
+    #[serde(default)]
+    temperature: Option<f32>,
+    #[serde(default)]
+    top_p: Option<f32>,
+    #[serde(default)]
+    min_p: Option<f32>,
+    #[serde(default)]
+    top_k: Option<usize>,
+    #[serde(default)]
+    max_tokens: Option<i64>,
+    #[serde(default)]
+    max_completion_tokens: Option<i64>,
+    #[serde(default)]
+    stream: bool,
+    #[serde(default)]
+    stream_options: Option<StreamOptions>,
+    #[serde(default)]
+    seed: Option<u64>,
+    #[serde(default)]
+    stop: Option<StopParam>,
+    #[serde(default)]
+    response_format: Option<serde_json::Value>,
+    #[serde(default)]
+    presence_penalty: Option<f32>,
+    #[serde(default)]
+    frequency_penalty: Option<f32>,
+    #[serde(default)]
+    repetition_penalty: Option<f32>,
+    #[serde(default)]
+    logit_bias: Option<HashMap<String, f32>>,
+    #[serde(default)]
+    logprobs: Option<bool>,
+    #[serde(default)]
+    top_logprobs: Option<usize>,
+}
+
+fn default_model() -> String {
+    "muse-glimmer-1.5".to_string()
+}
+
+fn unix_ts() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+async fn health(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
+    let snap = state.scheduler.health.read().unwrap().clone();
+    let mut val = serde_json::to_value(snap).unwrap_or_else(|_| serde_json::json!({"status": "ok"}));
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("vision_stream_enabled".to_string(), serde_json::json!(true));
+        obj.insert(
+            "active_vision_streams".to_string(),
+            serde_json::json!(state.streams.active_count()),
+        );
+    }
+    Json(val)
+}
+
+async fn prometheus_metrics(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let h = state.scheduler.health.read().unwrap().clone();
+    let m = state.scheduler.metrics.read().unwrap().clone();
+    let uptime_s = m.start_time.elapsed().as_secs_f64();
+    let body = format!(
+        "# HELP glimmer_up Whether glimmer-engine is healthy and loaded.\n\
+         # TYPE glimmer_up gauge\n\
+         glimmer_up {}\n\
+         # HELP glimmer_uptime_seconds Process uptime in seconds.\n\
+         # TYPE glimmer_uptime_seconds gauge\n\
+         glimmer_uptime_seconds {:.3}\n\
+         # HELP glimmer_requests_total Total completed or errored chat completion requests.\n\
+         # TYPE glimmer_requests_total counter\n\
+         glimmer_requests_total {}\n\
+         # HELP glimmer_requests_errors_total Total failed chat completion requests.\n\
+         # TYPE glimmer_requests_errors_total counter\n\
+         glimmer_requests_errors_total {}\n\
+         # HELP glimmer_prompt_tokens_total Cumulative prompt tokens processed.\n\
+         # TYPE glimmer_prompt_tokens_total counter\n\
+         glimmer_prompt_tokens_total {}\n\
+         # HELP glimmer_cached_tokens_total Cumulative prompt tokens served from Radix+SWA cache.\n\
+         # TYPE glimmer_cached_tokens_total counter\n\
+         glimmer_cached_tokens_total {}\n\
+         # HELP glimmer_generated_tokens_total Cumulative completion tokens generated.\n\
+         # TYPE glimmer_generated_tokens_total counter\n\
+         glimmer_generated_tokens_total {}\n\
+         # HELP glimmer_prefill_seconds_total Cumulative GPU prefill wall time in seconds.\n\
+         # TYPE glimmer_prefill_seconds_total counter\n\
+         glimmer_prefill_seconds_total {:.6}\n\
+         # HELP glimmer_decode_seconds_total Cumulative GPU decode wall time in seconds.\n\
+         # TYPE glimmer_decode_seconds_total counter\n\
+         glimmer_decode_seconds_total {:.6}\n\
+         # HELP glimmer_dflash_steps_total Cumulative DFlash 2 speculative decode steps.\n\
+         # TYPE glimmer_dflash_steps_total counter\n\
+         glimmer_dflash_steps_total {}\n\
+         # HELP glimmer_dflash_drafted_total Cumulative DFlash 2 draft tokens offered.\n\
+         # TYPE glimmer_dflash_drafted_total counter\n\
+         glimmer_dflash_drafted_total {}\n\
+         # HELP glimmer_dflash_accepted_total Cumulative DFlash 2 draft tokens accepted.\n\
+         # TYPE glimmer_dflash_accepted_total counter\n\
+         glimmer_dflash_accepted_total {}\n\
+         # HELP glimmer_active_batch_size Current number of active in-flight GPU requests.\n\
+         # TYPE glimmer_active_batch_size gauge\n\
+         glimmer_active_batch_size {}\n\
+         # HELP glimmer_queued_requests Current number of queued pending requests.\n\
+         # TYPE glimmer_queued_requests gauge\n\
+         glimmer_queued_requests {}\n\
+         # HELP glimmer_paused_jobs Current number of paused offloaded jobs.\n\
+         # TYPE glimmer_paused_jobs gauge\n\
+         glimmer_paused_jobs {}\n\
+         # HELP glimmer_radix_cached_pages Current number of warm 64-token Radix Global KV pages.\n\
+         # TYPE glimmer_radix_cached_pages gauge\n\
+         glimmer_radix_cached_pages {}\n\
+         # HELP glimmer_vision_cache_entries Current number of cached encoded vision/video entries.\n\
+         # TYPE glimmer_vision_cache_entries gauge\n\
+         glimmer_vision_cache_entries {}\n\
+         # HELP glimmer_d2d_swa_forks_total Cumulative GPU-to-GPU D2D SWA prefix forks.\n\
+         # TYPE glimmer_d2d_swa_forks_total counter\n\
+         glimmer_d2d_swa_forks_total {}\n\
+         # HELP glimmer_h2d_swa_restores_total Cumulative DDR4-to-GPU H2D SWA prefix restores.\n\
+         # TYPE glimmer_h2d_swa_restores_total counter\n\
+         glimmer_h2d_swa_restores_total {}\n\
+         # HELP glimmer_pauses_total Cumulative priority preemption pauses.\n\
+         # TYPE glimmer_pauses_total counter\n\
+         glimmer_pauses_total {}\n\
+         # HELP glimmer_vision_streams_active Currently active push vision stream sessions.\n\
+         # TYPE glimmer_vision_streams_active gauge\n\
+         glimmer_vision_streams_active {}\n\
+         # HELP glimmer_vision_stream_frames_received_total Cumulative frames pushed to vision streams.\n\
+         # TYPE glimmer_vision_stream_frames_received_total counter\n\
+         glimmer_vision_stream_frames_received_total {}\n\
+         # HELP glimmer_vision_stream_frames_encoded_total Cumulative stream frames encoded by 50L ViT.\n\
+         # TYPE glimmer_vision_stream_frames_encoded_total counter\n\
+         glimmer_vision_stream_frames_encoded_total {}\n\
+         # HELP glimmer_vision_stream_frames_skipped_total Cumulative static stream frames skipped on CPU.\n\
+         # TYPE glimmer_vision_stream_frames_skipped_total counter\n\
+         glimmer_vision_stream_frames_skipped_total {}\n\
+         # HELP glimmer_vision_stream_events_total Cumulative proactive events emitted by vision streams.\n\
+         # TYPE glimmer_vision_stream_events_total counter\n\
+         glimmer_vision_stream_events_total {}\n\
+         # HELP glimmer_vision_stream_queries_total Cumulative live queries answered against vision streams.\n\
+         # TYPE glimmer_vision_stream_queries_total counter\n\
+         glimmer_vision_stream_queries_total {}\n",
+        if h.loaded { 1 } else { 0 },
+        uptime_s,
+        m.requests_total,
+        m.requests_errors_total,
+        m.prompt_tokens_total,
+        m.cached_tokens_total,
+        m.generated_tokens_total,
+        m.prefill_seconds_total,
+        m.decode_seconds_total,
+        m.dflash_steps_total,
+        m.dflash_drafted_total,
+        m.dflash_accepted_total,
+        h.active_batch_size,
+        h.queued_requests,
+        h.paused_jobs,
+        h.radix_cached_pages,
+        h.vision_cache_entries,
+        h.d2d_swa_forks,
+        h.h2d_swa_restores,
+        h.total_pauses,
+        state.streams.active_count(),
+        state.streams.metrics.frames_received_total.load(Ordering::Relaxed),
+        state.streams.metrics.frames_encoded_total.load(Ordering::Relaxed),
+        state.streams.metrics.frames_skipped_total.load(Ordering::Relaxed),
+        state.streams.metrics.events_emitted_total.load(Ordering::Relaxed),
+        state.streams.metrics.queries_total.load(Ordering::Relaxed),
+    );
+    (
+        [(header::CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")],
+        body,
+    )
+}
+
+async fn list_models(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
+    Json(serde_json::json!({
+        "object": "list",
+        "data": [
+            {
+                "id": state.model_name,
+                "object": "model",
+                "owned_by": "glimmer1.5-4090-engine",
+                "meta": { "n_ctx": state.max_ctx }
+            },
+            {
+                "id": format!("{}-ha", state.model_name),
+                "object": "model",
+                "owned_by": "glimmer1.5-4090-engine",
+                "meta": { "n_ctx": state.max_ctx }
+            }
+        ]
+    }))
+}
+
+fn fnv1a_update(mut h: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+fn choose_slot(
+    headers: &HeaderMap,
+    model: &str,
+    has_strata_prefix: bool,
+    messages: &[ChatMessage],
+) -> String {
+    if let Some(v) = headers.get("x-slot-id").and_then(|h| h.to_str().ok()) {
+        if !v.trim().is_empty() {
+            return v.trim().to_string();
+        }
+    }
+    if has_strata_prefix || model.contains("ha") {
+        return "ha".to_string();
+    }
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut saw_any = false;
+    if let Some(sys) = messages.first().filter(|m| m.role == "system" || m.role == "developer") {
+        if let Some(c) = &sys.content {
+            let s = c.to_string();
+            h = fnv1a_update(h, b"sys:");
+            h = fnv1a_update(h, &s.as_bytes()[..s.len().min(4096)]);
+            saw_any = true;
+        }
+    }
+    if let Some(first_user) = messages.iter().find(|m| m.role == "user") {
+        if let Some(c) = &first_user.content {
+            let s = c.to_string();
+            h = fnv1a_update(h, b"|u0:");
+            h = fnv1a_update(h, &s.as_bytes()[..s.len().min(8192)]);
+            if s.len() > 8192 {
+                h = fnv1a_update(h, &s.as_bytes()[s.len() - 512..]);
+            }
+            saw_any = true;
+        }
+    }
+    if saw_any {
+        format!("sess-{:08x}", ((h ^ (h >> 32)) as u32))
+    } else {
+        "research".to_string()
+    }
+}
+
+fn resolve_reasoning_effort(req: &ChatCompletionRequest, slot_id: &str) -> String {
+    if let Some(ctk) = &req.chat_template_kwargs {
+        if ctk.get("enable_thinking").and_then(|v| v.as_bool()) == Some(false) {
+            return "off".to_string();
+        }
+        if let Some(e) = ctk.get("reasoning_effort").and_then(|v| v.as_str()) {
+            return normalize_effort(e);
+        }
+    }
+    if let Some(e) = req.reasoning_effort.as_deref() {
+        return normalize_effort(e);
+    }
+    if slot_id == "ha" {
+        "low".to_string()
+    } else {
+        "high".to_string()
+    }
+}
+
+fn normalize_effort(raw: &str) -> String {
+    match raw.trim().to_lowercase().as_str() {
+        "off" | "none" => "off".to_string(),
+        "minimal" | "low" => "low".to_string(),
+        "medium" => "medium".to_string(),
+        "high" => "high".to_string(),
+        "xhigh" | "max" => "xhigh".to_string(),
+        _ => "high".to_string(),
+    }
+}
+
+fn build_response_format_instruction(
+    rf: Option<&serde_json::Value>,
+) -> (Option<String>, bool, bool, Option<Arc<SchemaNode>>) {
+    let Some(rf) = rf else {
+        return (None, false, false, None);
+    };
+    let kind = rf.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    match kind {
+        "json_object" => (
+            Some(
+                "OUTPUT FORMAT REQUIREMENT: Respond ONLY with a single valid JSON object. \
+                 Do not wrap the JSON in markdown code fences and do not include any text outside the JSON object."
+                    .to_string(),
+            ),
+            true,
+            true,
+            None,
+        ),
+        "json_schema" => {
+            let js = rf.get("json_schema").unwrap_or(rf);
+            let name = js.get("name").and_then(|v| v.as_str()).unwrap_or("response");
+            let schema_val = js.get("schema");
+            let compiled = schema_val.map(SchemaNode::from_json_schema);
+            let req_obj = schema_val
+                .and_then(|s| s.get("type"))
+                .and_then(|t| t.as_str())
+                .map(|t| t == "object")
+                .unwrap_or(false);
+            let schema_str = schema_val
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| "{}".to_string());
+            (
+                Some(format!(
+                    "OUTPUT FORMAT REQUIREMENT: Respond ONLY with a single valid JSON value strictly conforming \
+                     to the JSON Schema named \"{name}\":\n{schema_str}\n\
+                     Do not wrap the JSON in markdown code fences and do not include any text outside the JSON."
+                )),
+                true,
+                req_obj,
+                compiled,
+            )
+        }
+        _ => (None, false, false, None),
+    }
+}
+
+fn resolve_priority(headers: &HeaderMap, slot_id: &str, model: &str, has_strata: bool) -> u8 {
+    if let Some(v) = headers.get("x-priority").and_then(|h| h.to_str().ok()) {
+        match v.trim().to_lowercase().as_str() {
+            "high" | "urgent" | "1" | "2" => return 1,
+            "normal" | "low" | "0" => return 0,
+            _ => {}
+        }
+    }
+    if slot_id == "ha" || has_strata || model.contains("ha") {
+        1
+    } else {
+        0
+    }
+}
+
+fn extract_forced_tool_name(tool_choice: Option<&serde_json::Value>) -> Option<String> {
+    let tc = tool_choice?;
+    if tc.get("type").and_then(|v| v.as_str()) == Some("function") {
+        if let Some(name) = tc.get("function").and_then(|f| f.get("name")).and_then(|n| n.as_str()) {
+            if !name.is_empty() {
+                return Some(name.to_string());
+            }
+        }
+    }
+    None
+}
+
+async fn chat_completions(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<ChatCompletionRequest>,
+) -> Response {
+    let slot_id = choose_slot(&headers, &req.model, req.strata_prefix.is_some(), &req.messages);
+    let priority = resolve_priority(&headers, &slot_id, &req.model, req.strata_prefix.is_some());
+    let effort = resolve_reasoning_effort(&req, &slot_id);
+    let stop_sequences = req.stop.map(StopParam::into_vec).unwrap_or_default();
+    let (mut rf_instruction, is_json_mode, json_require_object, json_schema) =
+        build_response_format_instruction(req.response_format.as_ref());
+
+    let tc_str = req.tool_choice.as_ref().and_then(|v| v.as_str());
+    let tools = if tc_str == Some("none") {
+        None
+    } else {
+        req.tools
+    };
+    let mut forced_tool_name = extract_forced_tool_name(req.tool_choice.as_ref());
+    let mut require_tool_call = false;
+    if tc_str == Some("required") {
+        if let Some(ref tlist) = tools {
+            if tlist.len() == 1 {
+                if let Some(name) = tlist[0]
+                    .get("function")
+                    .and_then(|f| f.get("name"))
+                    .or_else(|| tlist[0].get("name"))
+                    .and_then(|n| n.as_str())
+                {
+                    if !name.is_empty() {
+                        forced_tool_name = Some(name.to_string());
+                    }
+                }
+            } else if tlist.len() > 1 {
+                require_tool_call = true;
+                let req_note = "TOOL USE REQUIREMENT: You MUST invoke one of the declared tools in this turn; do not reply directly to the user without calling a tool.";
+                rf_instruction = Some(match rf_instruction {
+                    Some(prev) => format!("{prev}\n\n{req_note}"),
+                    None => req_note.to_string(),
+                });
+            }
+        }
+    }
+    let forced_tool_prefix = forced_tool_name.as_deref().map(|name| {
+        format!(" to={name}<|message|><atem:function_calls>\n<atem:invoke name=\"{name}\">\n")
+    });
+    let started_in_user = (effort == "off" || effort == "none")
+        && forced_tool_prefix.is_none()
+        && !require_tool_call;
+
+    let want_logprobs = req.logprobs.unwrap_or(false) || req.top_logprobs.is_some();
+    let top_logprobs = req.top_logprobs.unwrap_or(0).min(20);
+    let include_usage_chunk = req
+        .stream_options
+        .as_ref()
+        .is_some_and(|so| so.include_usage);
+
+    let raw_max = req.max_completion_tokens.or(req.max_tokens).unwrap_or(0);
+    let default_max = if slot_id == "ha" { 8192 } else { 32768 };
+    let max_tokens = if raw_max <= 0 {
+        default_max
+    } else {
+        (raw_max as usize).min(state.max_ctx)
+    };
+    let params = SampleParams {
+        temperature: req.temperature.unwrap_or(0.6),
+        top_p: req.top_p.unwrap_or(0.9),
+        min_p: req.min_p.unwrap_or(0.0).clamp(0.0, 1.0),
+        top_k: req.top_k.unwrap_or(20),
+        max_tokens,
+        seed: req.seed.unwrap_or_else(unix_ts),
+        presence_penalty: req.presence_penalty.unwrap_or(0.0),
+        frequency_penalty: req.frequency_penalty.unwrap_or(0.0),
+        repetition_penalty: req.repetition_penalty.unwrap_or(1.0),
+        json_constrained: is_json_mode && forced_tool_prefix.is_none() && !require_tool_call,
+        json_require_object,
+        started_in_user,
+        want_logprobs,
+        top_logprobs,
+    };
+    let logit_bias: Option<HashMap<u32, f32>> = req.logit_bias.and_then(|raw| {
+        let mut parsed = HashMap::with_capacity(raw.len());
+        for (k, v) in raw {
+            if let Ok(tid) = k.trim().parse::<u32>() {
+                parsed.insert(tid, v.clamp(-100.0, 100.0));
+            }
+        }
+        if parsed.is_empty() { None } else { Some(parsed) }
+    });
+    let seq = REQ_SEQ.fetch_add(1, Ordering::Relaxed);
+    let created = unix_ts();
+    let req_id = format!("chatcmpl-glimmer-{created}-{seq}");
+    let model_name = req.model.clone();
+
+    let (event_tx, mut event_rx) = mpsc::unbounded_channel::<JobEvent>();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let job = JobRequest {
+        slot_id,
+        priority,
+        messages: req.messages,
+        tools,
+        effort,
+        rf_instruction,
+        forced_tool_prefix,
+        require_tool_call,
+        params,
+        logit_bias,
+        json_schema,
+        stop_sequences,
+        is_json_mode,
+        started_in_user,
+        pre_encoded_chunks: Vec::new(),
+        cancel: Arc::clone(&cancel),
+        event_tx,
+    };
+
+    if state.scheduler.cmd_tx.send(SchedulerCmd::Submit(job)).is_err() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({"error": "scheduler shutting down"})),
+        )
+            .into_response();
+    }
+
+    if !req.stream {
+        let _cancel_guard = CancelOnDrop(cancel);
+        while let Some(ev) = event_rx.recv().await {
+            match ev {
+                JobEvent::Delta { .. } => {}
+                JobEvent::Finished { parsed, stats, hit_stop, logprobs, .. } => {
+                    let finish_reason = if !parsed.tool_calls.is_empty() {
+                        "tool_calls"
+                    } else if hit_stop {
+                        "stop"
+                    } else if stats.generated_tokens >= params.max_tokens {
+                        "length"
+                    } else {
+                        "stop"
+                    };
+                    let mut msg = serde_json::json!({
+                        "role": "assistant",
+                        "content": if parsed.content.is_empty() && !parsed.tool_calls.is_empty() {
+                            serde_json::Value::Null
+                        } else {
+                            serde_json::Value::String(parsed.content)
+                        },
+                    });
+                    if !parsed.reasoning_content.is_empty() {
+                        msg["reasoning_content"] = serde_json::Value::String(parsed.reasoning_content);
+                    }
+                    if !parsed.tool_calls.is_empty() {
+                        msg["tool_calls"] = serde_json::to_value(&parsed.tool_calls).unwrap();
+                    }
+                    let mut choice = serde_json::json!({
+                        "index": 0,
+                        "message": msg,
+                        "finish_reason": finish_reason
+                    });
+                    if let Some(lps) = logprobs {
+                        choice["logprobs"] = serde_json::json!({ "content": lps });
+                    }
+                    return Json(serde_json::json!({
+                        "id": req_id,
+                        "object": "chat.completion",
+                        "created": created,
+                        "model": model_name,
+                        "choices": [choice],
+                        "usage": {
+                            "prompt_tokens": stats.prompt_tokens,
+                            "completion_tokens": stats.generated_tokens,
+                            "total_tokens": stats.prompt_tokens + stats.generated_tokens,
+                            "prompt_tokens_details": { "cached_tokens": stats.cached_tokens }
+                        },
+                        "timings": {
+                            "prefill_ms": stats.prefill_ms,
+                            "prefill_tok_s": stats.prefill_tok_s(),
+                            "decode_ms": stats.decode_ms,
+                            "decode_tok_s": stats.decode_tok_s(),
+                            "kv_park_ms": stats.park_ms,
+                            "kv_restore_ms": stats.restore_ms,
+                            "dflash_steps": stats.dflash_steps,
+                            "dflash_draft_ms": stats.dflash_draft_ms,
+                            "dflash_verify_ms": stats.dflash_verify_ms,
+                            "dflash_tokens_per_step": stats.dflash_tokens_per_step(),
+                            "dflash_accept_rate": stats.dflash_accept_rate(),
+                            "dflash_depth_accepts": stats.dflash_depth_accepts,
+                            "abl_triggered": stats.abl_triggered,
+                            "abl_gate_score": stats.abl_gate_score
+                        }
+                    }))
+                    .into_response();
+                }
+                JobEvent::Error(err) => {
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(serde_json::json!({"error": err})),
+                    )
+                        .into_response();
+                }
+            }
+        }
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": "scheduler closed channel unexpectedly"})),
+        )
+            .into_response();
+    }
+
+    // Streaming SSE path (concurrent, cancellation-safe!)
+    let (sse_tx, sse_rx) = mpsc::channel::<Result<Event, Infallible>>(128);
+    tokio::spawn(async move {
+        let _cancel_guard = CancelOnDrop(cancel);
+        while let Some(ev) = event_rx.recv().await {
+            match ev {
+                JobEvent::Delta { delta, logprob } => {
+                    let delta_json = match delta {
+                        StreamDelta::Reasoning(s) => serde_json::json!({ "reasoning_content": s }),
+                        StreamDelta::Content(s) => serde_json::json!({ "content": s }),
+                        StreamDelta::ToolCall { index, id, name, arguments } => {
+                            let tc = if id.is_some() || name.is_some() {
+                                serde_json::json!({
+                                    "index": index,
+                                    "id": id.unwrap_or_else(|| format!("call_{}", index + 1)),
+                                    "type": "function",
+                                    "function": {
+                                        "name": name.unwrap_or_default(),
+                                        "arguments": arguments
+                                    }
+                                })
+                            } else {
+                                serde_json::json!({
+                                    "index": index,
+                                    "function": {
+                                        "arguments": arguments
+                                    }
+                                })
+                            };
+                            serde_json::json!({ "tool_calls": [tc] })
+                        }
+                    };
+                    let mut choice = serde_json::json!({
+                        "index": 0,
+                        "delta": delta_json,
+                        "finish_reason": null
+                    });
+                    if let Some(lp) = logprob {
+                        choice["logprobs"] = serde_json::json!({ "content": [lp] });
+                    }
+                    let chunk = serde_json::json!({
+                        "id": req_id,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": model_name,
+                        "choices": [choice]
+                    });
+                    if sse_tx.send(Ok(Event::default().data(chunk.to_string()))).await.is_err() {
+                        break;
+                    }
+                }
+                JobEvent::Finished { parsed, stats, hit_stop, streamed_tool_calls, .. } => {
+                    let finish_reason = if !parsed.tool_calls.is_empty() {
+                        if !streamed_tool_calls {
+                            let indexed_tcs: Vec<serde_json::Value> = parsed
+                                .tool_calls
+                                .iter()
+                                .enumerate()
+                                .map(|(i, tc)| {
+                                    serde_json::json!({
+                                        "index": i,
+                                        "id": tc.id,
+                                        "type": tc.kind,
+                                        "function": {
+                                            "name": tc.function.name,
+                                            "arguments": tc.function.arguments
+                                        }
+                                    })
+                                })
+                                .collect();
+                            let tc_chunk = serde_json::json!({
+                                "id": req_id,
+                                "object": "chat.completion.chunk",
+                                "created": created,
+                                "model": model_name,
+                                "choices": [{
+                                    "index": 0,
+                                    "delta": { "tool_calls": indexed_tcs },
+                                    "finish_reason": null
+                                }]
+                            });
+                            let _ = sse_tx.send(Ok(Event::default().data(tc_chunk.to_string()))).await;
+                        }
+                        "tool_calls"
+                    } else if hit_stop {
+                        "stop"
+                    } else if stats.generated_tokens >= params.max_tokens {
+                        "length"
+                    } else {
+                        "stop"
+                    };
+                    let usage_val = serde_json::json!({
+                        "prompt_tokens": stats.prompt_tokens,
+                        "completion_tokens": stats.generated_tokens,
+                        "total_tokens": stats.prompt_tokens + stats.generated_tokens,
+                        "prompt_tokens_details": { "cached_tokens": stats.cached_tokens }
+                    });
+                    if include_usage_chunk {
+                        let end_chunk = serde_json::json!({
+                            "id": req_id,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": model_name,
+                            "choices": [{
+                                "index": 0,
+                                "delta": {},
+                                "finish_reason": finish_reason
+                            }]
+                        });
+                        let _ = sse_tx.send(Ok(Event::default().data(end_chunk.to_string()))).await;
+                        let usage_chunk = serde_json::json!({
+                            "id": req_id,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": model_name,
+                            "choices": [],
+                            "usage": usage_val
+                        });
+                        let _ = sse_tx.send(Ok(Event::default().data(usage_chunk.to_string()))).await;
+                    } else {
+                        let end_chunk = serde_json::json!({
+                            "id": req_id,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": model_name,
+                            "choices": [{
+                                "index": 0,
+                                "delta": {},
+                                "finish_reason": finish_reason
+                            }],
+                            "usage": usage_val
+                        });
+                        let _ = sse_tx.send(Ok(Event::default().data(end_chunk.to_string()))).await;
+                    }
+                    let _ = sse_tx.send(Ok(Event::default().data("[DONE]"))).await;
+                    break;
+                }
+                JobEvent::Error(err) => {
+                    let _ = sse_tx
+                        .send(Ok(Event::default().data(
+                            serde_json::json!({"error": err}).to_string(),
+                        )))
+                        .await;
+                    break;
+                }
+            }
+        }
+    });
+
+    Sse::new(ReceiverStream::new(sse_rx))
+        .keep_alive(KeepAlive::default())
+        .into_response()
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            sig.recv().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let args = Args::parse();
+    let max_batch = args.max_batch.clamp(1, 16);
+    let swa_q8 = args.swa_q8
+        || std::env::var("GLIMMER_SWA_Q8")
+            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let exact_prefill = args.exact_prefill
+        || std::env::var("GLIMMER_EXACT_PREFILL")
+            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let paused_ddr4_budget_bytes = std::env::var("GLIMMER_PAUSED_DDR4_MAX_MB")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(args.paused_ddr4_max_mb)
+        * 1024
+        * 1024;
+    let dflash_tree = !args.no_dflash_tree
+        && std::env::var("GLIMMER_DFLASH_TREE")
+            .map(|v| !(v == "0" || v.eq_ignore_ascii_case("false")))
+            .unwrap_or(true);
+    let dflash_tree_branch = std::env::var("GLIMMER_DFLASH_TREE_BRANCH")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(args.dflash_tree_branch)
+        .clamp(1, 16);
+    let draft_vocab = std::env::var("GLIMMER_DRAFT_VOCAB")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(args.draft_vocab);
+    let adaptive_spec = !args.no_adaptive_spec
+        && std::env::var("GLIMMER_ADAPTIVE_SPEC")
+            .map(|v| !(v == "0" || v.eq_ignore_ascii_case("false")))
+            .unwrap_or(true);
+    let vision_cache_mb = std::env::var("GLIMMER_VISION_CACHE_MB")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(args.vision_cache_mb);
+    let opts = EngineOptions {
+        max_ctx: args.max_ctx,
+        ubatch: args.ubatch,
+        int8_ffn_prefill: !exact_prefill,
+        use_cuda_graphs: !args.no_cuda_graph,
+        use_dflash: !args.no_dflash,
+        dflash_tree,
+        dflash_tree_branch,
+        draft_vocab,
+        vision_cache_mb,
+        dflash_min_p: args.dflash_min_p,
+        image_max_tokens: args.image_max_tokens,
+        slot_idle_ttl_secs: args.slot_idle_ttl_secs,
+        use_abl: !args.no_abl,
+        abl_scale: args.abl_scale,
+        max_batch,
+        swa_q8,
+    };
+
+    let mut engine = GlimmerEngine::load(&args.model_dir, opts)?;
+    if let Some(ref snap_dir) = args.slot_snapshot_dir {
+        if let Err(e) = engine.kv.load_slots_from_dir(snap_dir) {
+            eprintln!(
+                "[glimmer-server] Warning: failed to load slot snapshots from {}: {e}",
+                snap_dir.display()
+            );
+        }
+    }
+
+    let model_name = std::env::var("GLIMMER_MODEL_NAME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| args.model_name.clone());
+    let stt_url = std::env::var("GLIMMER_STT_URL").unwrap_or_else(|_| args.stt_url.clone());
+    let stt_model = std::env::var("GLIMMER_STT_MODEL").unwrap_or_else(|_| args.stt_model.clone());
+    let stt_language = std::env::var("GLIMMER_STT_LANGUAGE").unwrap_or_else(|_| args.stt_language.clone());
+    let stt_api_key = std::env::var("GLIMMER_STT_API_KEY")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+
+    let scheduler = spawn_scheduler(
+        engine,
+        SchedulerConfig {
+            model_name: model_name.clone(),
+            max_ctx: args.max_ctx,
+            max_batch,
+            video_max_frames: args.video_max_frames,
+            video_fps: args.video_fps,
+            video_scene_threshold: args.video_scene_threshold,
+            pdf_max_pages: args.pdf_max_pages,
+            pdf_dpi: args.pdf_dpi,
+            stt_url,
+            stt_api_key,
+            stt_model,
+            stt_language,
+            slot_snapshot_dir: args.slot_snapshot_dir,
+            paused_ddr4_budget_bytes,
+            adaptive_spec,
+        },
+    );
+
+    let stream_max_sessions = std::env::var("GLIMMER_STREAM_MAX_SESSIONS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(16);
+    let stream_api_key = std::env::var("GLIMMER_STREAM_API_KEY")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let streams = Arc::new(StreamRegistry::new(stream_max_sessions, stream_api_key));
+
+    let state = Arc::new(AppState {
+        scheduler,
+        streams,
+        max_ctx: args.max_ctx,
+        model_name,
+    });
+
+    let app = Router::new()
+        .route("/health", get(health))
+        .route("/metrics", get(prometheus_metrics))
+        .route("/v1/models", get(list_models))
+        .route("/v1/chat/completions", post(chat_completions))
+        .route("/v1/stream/vision", get(ws_vision_stream))
+        .route("/v1/stream/vision/sessions", get(http_list_vision_streams))
+        .route("/v1/stream/vision/{session_id}/config", post(http_config_vision_stream))
+        .route("/v1/stream/vision/{session_id}/frame", post(http_push_vision_frame))
+        .route("/v1/stream/vision/{session_id}/query", post(http_query_vision_stream))
+        .route("/v1/stream/vision/{session_id}", delete(http_delete_vision_stream))
+        .layer(DefaultBodyLimit::max(128 * 1024 * 1024))
+        .with_state(Arc::clone(&state));
+
+    let addr = format!("{}:{}", args.host, args.port);
+    eprintln!(
+        "[glimmer-server] Listening on http://{addr} (OpenAI-compatible API + WS/HTTP Push Vision Stream, max_ctx={}, max_batch={max_batch})",
+        args.max_ctx
+    );
+    let listener = tokio::net::TcpListener::bind(&addr).await?;
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
+
+    let (ack_tx, ack_rx) = oneshot::channel();
+    let _ = state.scheduler.cmd_tx.send(SchedulerCmd::Shutdown(ack_tx));
+    let _ = ack_rx.await;
+    Ok(())
+}
