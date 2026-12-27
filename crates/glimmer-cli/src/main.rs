@@ -52,9 +52,13 @@ struct Args {
     #[arg(long, default_value_t = 0.0)]
     dflash_min_p: f32,
 
-    /// Use exact FP16 cuBLAS instead of INT8 cuBLAS on FFN prefill
+    /// Keep exact FP16 cuBLAS FFN prefill enabled (default ON; accepted for compatibility)
     #[arg(long)]
     exact_prefill: bool,
+
+    /// Opt in to INT8 cuBLAS FFN prefill (faster long prefill, lower precision)
+    #[arg(long)]
+    int8_ffn_prefill: bool,
 
     /// Optional image file(s) to attach to --chat (PNG, JPEG, WebP, GIF, BMP)
     #[arg(long)]
@@ -149,7 +153,7 @@ fn main() -> Result<()> {
     let opts = EngineOptions {
         max_ctx: args.max_ctx,
         ubatch: args.ubatch,
-        int8_ffn_prefill: !args.exact_prefill,
+        int8_ffn_prefill: args.int8_ffn_prefill && !args.exact_prefill,
         use_cuda_graphs: !args.no_cuda_graph,
         use_dflash: !args.no_dflash,
         dflash_min_p: args.dflash_min_p,

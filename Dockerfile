@@ -17,8 +17,9 @@ WORKDIR /src
 COPY Cargo.toml README.md ./
 COPY crates ./crates
 
-# Run pure-Rust unit tests (glimmer-core) and compile all sm_89 CUDA + Rust release binaries.
-RUN cargo test --workspace --exclude glimmer-cuda --exclude glimmer-bench --exclude glimmer-runtime --exclude glimmer-cli --exclude glimmer-server \
+# Run unit tests across glimmer-core, glimmer-runtime, and glimmer-server, then build sm_89 release binaries.
+RUN LD_LIBRARY_PATH="/usr/local/cuda/lib64:${LD_LIBRARY_PATH}" \
+    cargo test -p glimmer-core -p glimmer-runtime -p glimmer-server \
     && cargo build --release --bin glimmer-bench --bin glimmer-cli --bin glimmer-server
 
 FROM nvidia/cuda:13.5.0-runtime-ubuntu24.04

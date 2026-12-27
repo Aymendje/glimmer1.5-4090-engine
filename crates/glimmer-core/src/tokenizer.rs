@@ -63,6 +63,34 @@ fn build_gpt2_byte_tables() -> ([char; 256], HashMap<char, u8>) {
 }
 
 impl GlimmerTokenizer {
+    /// Construct a minimal in-memory tokenizer with explicit byte-level token entries (for unit tests).
+    #[doc(hidden)]
+    pub fn from_test_vocab(tokens: &[&[u8]]) -> Self {
+        let (byte_to_char, _) = build_gpt2_byte_tables();
+        let mut vocab = HashMap::with_capacity(tokens.len());
+        let mut id_to_piece = Vec::with_capacity(tokens.len());
+        let mut token_bytes_pool = Vec::new();
+        let mut id_byte_spans = Vec::with_capacity(tokens.len());
+        for (idx, bytes) in tokens.iter().enumerate() {
+            let piece: String = bytes.iter().map(|&b| byte_to_char[b as usize]).collect();
+            vocab.insert(piece.clone(), idx as u32);
+            id_to_piece.push(piece);
+            let start = token_bytes_pool.len() as u32;
+            token_bytes_pool.extend_from_slice(bytes);
+            id_byte_spans.push((start, bytes.len() as u32));
+        }
+        Self {
+            vocab,
+            id_to_piece,
+            token_bytes_pool,
+            id_byte_spans,
+            special_tokens: Vec::new(),
+            merges: HashMap::new(),
+            byte_to_char,
+            pre_regex: Regex::new(r".+").unwrap(),
+        }
+    }
+
     pub fn from_dir(dir: &Path) -> Result<Self> {
         let vocab_path = dir.join("vocab.json");
         let merges_path = dir.join("merges.txt");
@@ -343,6 +371,12 @@ impl Utf8TokenDecoder {
         let flushed = String::from_utf8_lossy(&self.pending).into_owned();
         self.pending.clear();
         flushed
+    }
+
+    /// True when no incomplete trailing UTF-8 bytes are currently buffered.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.pending.is_empty()
     }
 
     /// Push one token ID from `GlimmerTokenizer` (buffers incomplete UTF-8 on normal tokens,
@@ -824,6 +858,17 @@ impl GlimmerStreamParser {
     /// True if at least one `StreamDelta::ToolCall` was already emitted incrementally during streaming.
     pub fn streamed_tool_calls(&self) -> bool {
         self.emitted_tool_calls
+    }
+
+    /// True if the parser is currently inside the visible user/commentary content channel (not header/reasoning/tool).
+    pub fn is_in_content_channel(&self) -> bool {
+        !self.hit_stop
+            && matches!(&self.state, StreamState::Body(r) if r == "user" || r == "commentary")
+    }
+
+    /// Number of bytes currently held back for stop-sequence matching in `pending_content`.
+    pub fn pending_content_bytes(&self) -> usize {
+        self.pending_content.len()
     }
 
     fn drain_tool_deltas(&mut self, out: &mut Vec<StreamDelta>) {

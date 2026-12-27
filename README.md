@@ -8,7 +8,7 @@ For a complete deep-dive into every kernel, VRAM/DDR4 memory layout, DDTree veri
 
 ---
 
-## Key Capabilities (`v2.11.1`)
+## Key Capabilities (`v2.12.0`)
 
 - **Native 1M Context in 24 GiB VRAM**:
   - 39 Sliding-Window Attention layers in **exact FP16** (`swa_q8=0`, 2,560-token ring per slot) + 13 Global NoPE layers in 128B-aligned **Planar `uint4` (`Q4_0`)** paged blocks (`22,950 / 24,564 MiB` idle VRAM with `max_ctx=1,048,576` and `max_batch=16`).
@@ -88,11 +88,11 @@ curl -s http://127.0.0.1:8080/health | jq .
 ### Run via Docker CLI
 
 ```bash
-docker build -t glimmer1.5-4090-engine:2.11.1 .
+docker build -t glimmer1.5-4090-engine:2.12.0 .
 
 docker run --rm --gpus all --ulimit memlock=-1 -p 8080:8080 \
   -v /path/to/muse-glimmer-1.5:/models:ro \
-  glimmer1.5-4090-engine:2.11.1 \
+  glimmer1.5-4090-engine:2.12.0 \
   --model-dir /models --max-ctx 1048576 --ubatch 1024
 ```
 

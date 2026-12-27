@@ -7,9 +7,9 @@ use glimmer_core::tokenizer::{
 };
 use glimmer_runtime::{
     extract_and_transcribe_video_audio, extract_office_document_text, transcribe_audio_bytes,
-    EncodedMediaChunk, GenerationStats, GlimmerEngine, JsonChannelGuard, OffloadedBuf, PagedKvPool,
-    PdfPageContent, SampleParams, SamplingGuards, TokenLogprob, ToolCallChannelGuard,
-    MAX_DFLASH_SLOTS, PAGE_SIZE,
+    EncodedMediaChunk, GenerationStats, GlimmerEngine, JsonChannelGuard, MediaSpanIdentity,
+    OffloadedBuf, PagedKvPool, PdfPageContent, SampleParams, SamplingGuards, TokenLogprob,
+    ToolCallChannelGuard, VisionEmbeddingMap, MAX_DFLASH_SLOTS, PAGE_SIZE,
 };
 use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
@@ -90,7 +90,7 @@ impl Default for MetricsSnapshot {
 pub enum JobEvent {
     Delta {
         delta: StreamDelta,
-        logprob: Option<TokenLogprob>,
+        logprobs: Vec<TokenLogprob>,
     },
     Finished {
         parsed: ParsedGlimmerReply,
@@ -167,7 +167,8 @@ struct PreparedJob {
     id: u64,
     req: JobRequest,
     prompt_tokens: Vec<u32>,
-    vision_map: HashMap<u32, Vec<f32>>,
+    vision_map: VisionEmbeddingMap,
+    media_spans: Vec<MediaSpanIdentity>,
 }
 
 struct ActiveJob {
@@ -176,13 +177,16 @@ struct ActiveJob {
     prompt_tokens: Vec<u32>,
     /// Exact tokens currently resident in KV (`all_tokens.len() == seq_len` once prefilled!).
     all_tokens: Vec<u32>,
-    vision_map: HashMap<u32, Vec<f32>>,
+    vision_map: VisionEmbeddingMap,
+    media_spans: Vec<MediaSpanIdentity>,
     swa_slot: usize,
     block_table: Vec<i32>,
     /// Number of prompt tokens already prefilled (`== prompt_tokens.len()` once decoding)
     prefill_pos: usize,
     /// Current KV length (increases by 1 per batched decode step, or `accept + 1` per DFlash 2 step)
     seq_len: usize,
+    /// Earliest logical position still intact in `swa_slot`'s ring buffer (accounts for rejected verify writes!).
+    swa_earliest_valid: usize,
     /// Next sampled token to feed into the next decode/verify step
     next_tok: u32,
     generated_count: usize,
@@ -194,6 +198,8 @@ struct ActiveJob {
     prefill_burst_start: Option<Instant>,
     decode_start: Option<Instant>,
     abl_on: bool,
+    /// False if a gated ABL model flipped `abl_on` mid-request (mixed prompt/decode KV must not be cached).
+    abl_prefix_clean: bool,
     /// Assigned DFlash 2 drafter ring slot (`0..MAX_DFLASH_SLOTS`), if any!
     dflash_slot: Option<usize>,
     /// True if `dflash_slot` drafter ring is populated & synced for this job's KV prefix.
@@ -204,6 +210,8 @@ struct ActiveJob {
     spec_cooldown: usize,
     /// Collected exact `to=user` content token log-probabilities (only populated if `params.want_logprobs`).
     content_logprobs: Vec<TokenLogprob>,
+    /// Buffered content logprobs awaiting multi-token UTF-8 / stop-sequence release!
+    pending_content_logprobs: VecDeque<TokenLogprob>,
 }
 
 struct PausedJob {
@@ -296,7 +304,7 @@ fn prepare_multimodal_prompt(
     eng: &mut GlimmerEngine,
     req: &JobRequest,
     cfg: &SchedulerConfig,
-) -> Result<(Vec<u32>, HashMap<u32, Vec<f32>>)> {
+) -> Result<(Vec<u32>, VisionEmbeddingMap, Vec<MediaSpanIdentity>)> {
     let mut rewritten = Vec::with_capacity(req.messages.len() + 1);
     let mut chunks: Vec<EncodedMediaChunk> = Vec::new();
 
@@ -538,7 +546,7 @@ fn prepare_multimodal_prompt(
         }
     }
     let raw_tokens = eng.tokenizer.encode(&prompt_str, false)?;
-    GlimmerEngine::expand_multimodal_tokens(&raw_tokens, &chunks)
+    GlimmerEngine::expand_multimodal_tokens_ex(&raw_tokens, &chunks)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -556,7 +564,7 @@ fn snapshot_health(
     HealthSnapshot {
         status: "ok",
         loaded: true,
-        engine: "glimmer1.5-4090-engine-v2.11.1",
+        engine: "glimmer1.5-4090-engine-v2.12.0",
         model: cfg.model_name.clone(),
         max_ctx: cfg.max_ctx,
         max_batch: cfg.max_batch,
@@ -699,12 +707,14 @@ fn finalize_active_job(
     if !job.req.cancel.load(Ordering::Relaxed)
         && job.prefill_pos == job.prompt_tokens.len()
         && job.all_tokens.len() >= 128
+        && job.abl_prefix_clean
     {
         if let Ok(swa_snap) = engine.kv.snapshot_swa_slot(job.swa_slot, &engine.stream) {
             let df_snap = if let Some(ds) = job.dflash_slot.filter(|_| job.dflash_synced) {
                 engine
                     .dflash
                     .as_ref()
+                    .filter(|df| df.slot_valid_start(ds) <= job.all_tokens.len().saturating_sub(df.swa_window))
                     .and_then(|df| df.park_rings_slot(ds, &engine.stream).ok())
                     .inspect(|_| {
                         let _ = engine.stream.sync();
@@ -718,6 +728,9 @@ fn finalize_active_job(
                 swa_snap,
                 Some(job.swa_slot),
                 df_snap,
+                job.swa_earliest_valid,
+                job.abl_on,
+                &job.media_spans,
             );
         }
     }
@@ -725,10 +738,29 @@ fn finalize_active_job(
         free_dflash_slots.push_back(ds);
     }
 
-    for delta in job.parser.flush_all() {
-        let _ = job.req.event_tx.send(JobEvent::Delta { delta, logprob: None });
+    let hit_stop_pre_flush = job.parser.hit_stop();
+    let flushed = job.parser.flush_all();
+    let hit_stop = hit_stop_pre_flush || job.parser.hit_stop();
+    for delta in flushed {
+        let delta_lps = if let StreamDelta::Content(ref s) = delta {
+            drain_emitted_logprobs(
+                &mut job.pending_content_logprobs,
+                s.len(),
+                !hit_stop,
+                &mut job.content_logprobs,
+            )
+        } else {
+            Vec::new()
+        };
+        let _ = job.req.event_tx.send(JobEvent::Delta { delta, logprobs: delta_lps });
     }
-    let hit_stop = job.parser.hit_stop();
+    if !hit_stop && !job.pending_content_logprobs.is_empty() {
+        while let Some(lp) = job.pending_content_logprobs.pop_front() {
+            job.content_logprobs.push(lp);
+        }
+    } else {
+        job.pending_content_logprobs.clear();
+    }
     let streamed_tool_calls = job.parser.streamed_tool_calls();
     let mut parsed = job.parser.finalize();
     if job.req.is_json_mode && !parsed.content.is_empty() {
@@ -750,6 +782,44 @@ fn finalize_active_job(
     pool.free_swa_slot(job.swa_slot);
 }
 
+/// Drain byte-aligned `TokenLogprob` entries corresponding to an emitted `StreamDelta::Content` string.
+/// When `drain_all` is true (no stop-sequence holdback and no incomplete UTF-8 tail), flushes the entire
+/// pending queue so multi-token UTF-8 characters (e.g. 4-token `🚀`) emit every byte's logprob cleanly!
+fn drain_emitted_logprobs(
+    pending: &mut VecDeque<TokenLogprob>,
+    emitted_bytes: usize,
+    drain_all: bool,
+    collected: &mut Vec<TokenLogprob>,
+) -> Vec<TokenLogprob> {
+    if pending.is_empty() || emitted_bytes == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    if drain_all {
+        while let Some(lp) = pending.pop_front() {
+            collected.push(lp.clone());
+            out.push(lp);
+        }
+        return out;
+    }
+    let mut acc = 0usize;
+    while let Some(front) = pending.front() {
+        let blen = front.bytes.len().max(1);
+        if acc + blen <= emitted_bytes || acc == 0 {
+            let lp = pending.pop_front().unwrap();
+            acc += blen;
+            collected.push(lp.clone());
+            out.push(lp);
+            if acc >= emitted_bytes {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+    out
+}
+
 fn push_and_check_finish(
     job: &mut ActiveJob,
     tok: u32,
@@ -761,24 +831,31 @@ fn push_and_check_finish(
     if let Some(ref mut gd) = job.guards {
         gd.commit_token(tok, tokenizer);
     }
+    let was_content = job.parser.is_in_content_channel();
+    if was_content && tok < 200_000 {
+        if let Some(lp) = logprob {
+            job.pending_content_logprobs.push_back(lp);
+        }
+    }
     let deltas = job.parser.push_token_id(tok, tokenizer);
-    let mut lp_opt = logprob;
+    let drain_all = job.req.stop_sequences.is_empty() && job.parser.pending_content_bytes() == 0;
     for delta in deltas {
-        let delta_lp = if matches!(delta, StreamDelta::Content(_)) {
-            let lp = lp_opt.take();
-            if let Some(ref l) = lp {
-                job.content_logprobs.push(l.clone());
-            }
-            lp
+        let delta_lps = if let StreamDelta::Content(ref s) = delta {
+            drain_emitted_logprobs(
+                &mut job.pending_content_logprobs,
+                s.len(),
+                drain_all,
+                &mut job.content_logprobs,
+            )
         } else {
-            None
+            Vec::new()
         };
         if job
             .req
             .event_tx
             .send(JobEvent::Delta {
                 delta,
-                logprob: delta_lp,
+                logprobs: delta_lps,
             })
             .is_err()
         {
@@ -967,7 +1044,7 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                                 continue;
                             }
                             match prepare_multimodal_prompt(eng, &req, &cfg) {
-                                Ok((prompt_tokens, vision_map)) => {
+                                Ok((prompt_tokens, vision_map, media_spans)) => {
                                     let id = *next_job_id;
                                     *next_job_id += 1;
                                     enqueue_by_priority(
@@ -977,6 +1054,7 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                                             req,
                                             prompt_tokens,
                                             vision_map,
+                                            media_spans,
                                         },
                                     );
                                 }
@@ -1059,7 +1137,7 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                             if !req.cancel.load(Ordering::Relaxed) {
                                 let prio = req.priority;
                                 match prepare_multimodal_prompt(&mut engine, &req, &cfg) {
-                                    Ok((prompt_tokens, vision_map)) => {
+                                    Ok((prompt_tokens, vision_map, media_spans)) => {
                                         let id = next_job_id;
                                         next_job_id += 1;
                                         enqueue_by_priority(
@@ -1069,6 +1147,7 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                                                 req,
                                                 prompt_tokens,
                                                 vision_map,
+                                                media_spans,
                                             },
                                         );
                                         // Brief 5 ms coalesce ONLY for normal-priority large prompts (>1024 tok)
@@ -1227,14 +1306,23 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                 //    with live_gpu_slot so all queued requests fork via 0.11 ms GPU-to-GPU D2D!
                 if pool.free_swa_slot_count() > 0 && pending.len() >= 2 {
                     if let Some((idx, prefix_len)) = find_shared_prefix_candidate(&pending) {
+                        let prewarm_abl = engine.abl.as_ref().is_some_and(|a| !a.has_gate());
+                        let prewarm_spans: Vec<MediaSpanIdentity> = pending[idx]
+                            .media_spans
+                            .iter()
+                            .copied()
+                            .filter(|s| s.start_pos + s.n_tokens <= prefix_len)
+                            .collect();
                         let probe_slice = &pending[idx].prompt_tokens[..prefix_len + 1];
                         let already_cached = pool
-                            .match_and_pin_prefix(
+                            .match_and_pin_prefix_ex(
                                 probe_slice,
+                                &prewarm_spans,
+                                prewarm_abl,
                                 engine.kv.swa_ring,
                                 engine.weights.hparams.swa_window,
                             )
-                            .map(|(m, pages, _, _)| {
+                            .map(|(m, pages, _, _, _)| {
                                 pool.release_pages(&pages);
                                 m >= prefix_len
                             })
@@ -1249,59 +1337,64 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                                 cfg.paused_ddr4_budget_bytes,
                                 &paused_dir,
                             );
-                            if let Some(tmp_slot) = pool.alloc_swa_slot() {
-                                pool.invalidate_live_gpu_slot(tmp_slot);
-                                let t0 = Instant::now();
-                                let mut tmp_bt = Vec::new();
-                                if pool.ensure_pages(&mut tmp_bt, prefix_len).is_ok() {
-                                    let tokens = pending[idx].prompt_tokens[..prefix_len].to_vec();
-                                    let vmap = if pending[idx].vision_map.is_empty() {
-                                        None
-                                    } else {
-                                        Some(pending[idx].vision_map.clone())
-                                    };
-                                    let mut ok = true;
-                                    let mut off = 0usize;
-                                    while off < prefix_len {
-                                        let clen = (prefix_len - off).min(engine.opts.ubatch);
-                                        if let Err(e) = engine.prefill_chunk_paged(
-                                            tmp_slot,
-                                            &tmp_bt,
-                                            off,
-                                            &tokens[off..off + clen],
-                                            vmap.as_ref(),
-                                            false,
-                                            false,
-                                            0,
-                                            false,
-                                            false,
-                                        ) {
-                                            eprintln!("[glimmer-batch] shared prefix prefill error: {e}");
-                                            ok = false;
-                                            break;
-                                        }
-                                        off += clen;
-                                    }
-                                    if ok {
-                                        if let Ok(swa_snap) = engine.kv.snapshot_swa_slot(tmp_slot, &engine.stream) {
-                                            // Keep live_gpu_slot = Some(tmp_slot) & push tmp_slot to BACK of free queue
-                                            // so all other slots D2D-copy from tmp_slot in 0.11 ms!
-                                            pool.register_prefix_with_swa_and_slot(
-                                                &tokens,
+                            if pool.can_alloc_pages(need_p) {
+                                if let Some(tmp_slot) = pool.alloc_swa_slot() {
+                                    pool.invalidate_live_gpu_slot(tmp_slot);
+                                    let t0 = Instant::now();
+                                    let mut tmp_bt = Vec::new();
+                                    if pool.ensure_pages(&mut tmp_bt, prefix_len).is_ok() {
+                                        let tokens = pending[idx].prompt_tokens[..prefix_len].to_vec();
+                                        let vmap = if pending[idx].vision_map.is_empty() {
+                                            None
+                                        } else {
+                                            Some(pending[idx].vision_map.clone())
+                                        };
+                                        let mut ok = true;
+                                        let mut off = 0usize;
+                                        while off < prefix_len {
+                                            let clen = (prefix_len - off).min(engine.opts.ubatch);
+                                            if let Err(e) = engine.prefill_chunk_paged(
+                                                tmp_slot,
                                                 &tmp_bt,
-                                                swa_snap,
-                                                Some(tmp_slot),
-                                            );
-                                            eprintln!(
-                                                "[glimmer-batch] Pre-warmed shared Radix+SWA prefix ({prefix_len} tok, live_slot={tmp_slot}, queued={}) in {:.1} ms",
-                                                pending.len(),
-                                                t0.elapsed().as_secs_f64() * 1000.0
-                                            );
+                                                off,
+                                                &tokens[off..off + clen],
+                                                vmap.as_ref(),
+                                                false,
+                                                false,
+                                                0,
+                                                prewarm_abl,
+                                                false,
+                                            ) {
+                                                eprintln!("[glimmer-batch] shared prefix prefill error: {e}");
+                                                ok = false;
+                                                break;
+                                            }
+                                            off += clen;
                                         }
+                                        if ok {
+                                            if let Ok(swa_snap) = engine.kv.snapshot_swa_slot(tmp_slot, &engine.stream) {
+                                                let prewarm_earliest = prefix_len.saturating_sub(engine.kv.swa_ring);
+                                                pool.register_prefix_full(
+                                                    &tokens,
+                                                    &tmp_bt,
+                                                    swa_snap,
+                                                    Some(tmp_slot),
+                                                    None,
+                                                    prewarm_earliest,
+                                                    prewarm_abl,
+                                                    &prewarm_spans,
+                                                );
+                                                eprintln!(
+                                                    "[glimmer-batch] Pre-warmed shared Radix+SWA prefix ({prefix_len} tok, live_slot={tmp_slot}, abl={prewarm_abl}, queued={}) in {:.1} ms",
+                                                    pending.len(),
+                                                    t0.elapsed().as_secs_f64() * 1000.0
+                                                );
+                                            }
+                                        }
+                                        pool.release_pages(&tmp_bt);
                                     }
-                                    pool.release_pages(&tmp_bt);
+                                    pool.free_swa_slot(tmp_slot);
                                 }
-                                pool.free_swa_slot(tmp_slot);
                             }
                         }
                     }
@@ -1413,8 +1506,10 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                     };
 
                     let mut cached_len = 0usize;
+                    let mut swa_earliest_valid = 0usize;
                     let mut block_table = Vec::new();
                     let mut restore_ms = 0.0f64;
+                    let initial_abl_on = engine.abl.as_ref().is_some_and(|a| !a.has_gate());
                     let mut dflash_slot = if engine.opts.use_dflash && engine.dflash.is_some() {
                         free_dflash_slots.pop_front()
                     } else {
@@ -1422,11 +1517,15 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                     };
                     let mut restored_dflash_ring = false;
 
-                    if let Some((p_len, pinned_pages, swa_key, live_slot)) = pool.match_and_pin_prefix(
-                        &job.prompt_tokens,
-                        engine.kv.swa_ring,
-                        engine.weights.hparams.swa_window,
-                    ) {
+                    if let Some((p_len, pinned_pages, swa_key, live_slot, inherited_earliest)) =
+                        pool.match_and_pin_prefix_ex(
+                            &job.prompt_tokens,
+                            &job.media_spans,
+                            initial_abl_on,
+                            engine.kv.swa_ring,
+                            engine.weights.hparams.swa_window,
+                        )
+                    {
                         let t_r = Instant::now();
                         let restored = if let Some(src_slot) = live_slot {
                             // #3 Direct GPU-to-GPU D2D SWA Forking (0.11 ms, or 0.00 ms if src == dst!)
@@ -1460,16 +1559,18 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                         if restored {
                             restore_ms = t_r.elapsed().as_secs_f64() * 1000.0;
                             cached_len = p_len;
+                            swa_earliest_valid = inherited_earliest;
                             block_table = pinned_pages;
                             // Restore cached 13.1 MiB DFlash 2 ring into this job's `dflash_slot` (~0.5 ms)
                             // so Turn 2+ immediately hits full DFlash 2 speed on token #1!
                             if let (Some(ds), Some(df), Some(df_buf)) = (
                                 dflash_slot,
-                                engine.dflash.as_ref(),
+                                engine.dflash.as_mut(),
                                 pool.get_dflash_snapshot(&swa_key),
                             ) {
                                 if df.restore_rings_slot(ds, df_buf, &engine.stream).is_ok() {
                                     let _ = engine.stream.sync();
+                                    df.set_slot_valid_start(ds, 0);
                                     restored_dflash_ring = true;
                                 }
                             }
@@ -1478,6 +1579,13 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                         }
                     } else {
                         pool.invalidate_live_gpu_slot(swa_slot);
+                    }
+                    // If we hold a DFlash slot without a restored ring, clear it & set valid_start = cached_len
+                    // so drafter attention NEVER reads stale K/V left behind by a previous occupant!
+                    if let (Some(ds), Some(ref mut df)) = (dflash_slot, engine.dflash.as_mut()) {
+                        if !restored_dflash_ring {
+                            let _ = df.reset_slot(ds, cached_len, &engine.stream);
+                        }
                     }
 
                     let need_new_pages = ((job.prompt_tokens.len() + PAGE_SIZE - 1) / PAGE_SIZE)
@@ -1523,10 +1631,12 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                         prompt_tokens: job.prompt_tokens,
                         all_tokens,
                         vision_map: job.vision_map,
+                        media_spans: job.media_spans,
                         swa_slot,
                         block_table,
                         prefill_pos: cached_len,
                         seq_len: prompt_len,
+                        swa_earliest_valid,
                         next_tok: 0,
                         generated_count: 0,
                         token_counts: HashMap::new(),
@@ -1536,13 +1646,15 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                         stats,
                         prefill_burst_start: None,
                         decode_start: None,
-                        abl_on: engine.abl.as_ref().is_some_and(|a| !a.has_gate()),
+                        abl_on: initial_abl_on,
+                        abl_prefix_clean: true,
                         dflash_slot,
                         dflash_synced: restored_dflash_ring && cached_len == prompt_len,
                         spec_ema_tok_per_step: 3.5,
                         spec_steps_seen: 0,
                         spec_cooldown: 0,
                         content_logprobs: Vec::new(),
+                        pending_content_logprobs: VecDeque::new(),
                     };
                     if prio > 0 {
                         active_prefill.push_front(active);
@@ -1625,6 +1737,9 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                         Ok(()) => {
                             job.all_tokens.extend_from_slice(&job.prompt_tokens[job.prefill_pos..job.prefill_pos + clen]);
                             job.prefill_pos += clen;
+                            job.swa_earliest_valid = job
+                                .swa_earliest_valid
+                                .max(job.prefill_pos.saturating_sub(engine.kv.swa_ring));
                             prefill_toks_this_tick += clen;
 
                             if is_last {
@@ -1639,6 +1754,9 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                                     if let Ok(score) = engine.abl.as_ref().unwrap().read_gate_score(&engine.stream) {
                                         job.stats.abl_gate_score = Some(score);
                                         if score > 0.0 {
+                                            if !job.abl_on {
+                                                job.abl_prefix_clean = false;
+                                            }
                                             job.abl_on = true;
                                             job.stats.abl_triggered = true;
                                         }
@@ -1784,6 +1902,11 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                             let pos = active_decode[u_idx].seq_len;
                             let cur_tok = active_decode[u_idx].next_tok;
                             let abl_on = active_decode[u_idx].abl_on;
+                            // Reset DFlash ring slot & set valid_start = pos so drafter attention
+                            // NEVER attends over stale K/V left behind by a prior occupant or earlier window!
+                            if let Some(ref mut df) = engine.dflash {
+                                let _ = df.reset_slot(df_slot, pos, &engine.stream);
+                            }
                             let step_res = engine.prefill_chunk_paged(
                                 swa_slot, &active_decode[u_idx].block_table, pos, &[cur_tok],
                                 None, true, true, df_slot, abl_on, false,
@@ -1802,6 +1925,9 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                                             job.rng_state = rng;
                                             job.all_tokens.push(cur_tok);
                                             job.seq_len += 1;
+                                            job.swa_earliest_valid = job
+                                                .swa_earliest_valid
+                                                .max(job.seq_len.saturating_sub(engine.kv.swa_ring));
                                             job.dflash_synced = true;
                                             if push_and_check_finish(job, new_tok, new_lp, &engine.tokenizer) {
                                                 let job = active_decode.swap_remove(u_idx);
@@ -1856,11 +1982,14 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                         && !solo_cooldown_skip;
 
                     // 6b. Batched DFlash 2 Fast Path (`B ∈ 2..=4`, ONE captured M=16 CUDA Graph verify pass!)
+                    // Only batch together when all active jobs share the same `abl_on` state (zero cross-request ABL leakage!).
+                    let batch_abl_homogeneous = active_decode.len() >= 2
+                        && active_decode.iter().all(|j| j.abl_on == active_decode[0].abl_on);
                     let batch_cooldown_skip = cfg.adaptive_spec
                         && active_decode.len() >= 2
                         && active_decode.iter().all(|j| j.spec_cooldown > 0);
                     let can_batched_dflash = dflash_eligible
-                        && active_decode.len() >= 2
+                        && batch_abl_homogeneous
                         && active_decode.iter().all(|j| j.dflash_slot.is_some() && j.dflash_synced)
                         && !batch_cooldown_skip;
 
@@ -1926,6 +2055,9 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                                 for &t in &outcome.emitted_tokens[..outcome.accepted] {
                                     job.all_tokens.push(t);
                                 }
+                                job.swa_earliest_valid = job
+                                    .swa_earliest_valid
+                                    .max((pos + outcome.n_written_kv).saturating_sub(engine.kv.swa_ring));
                                 job.seq_len += outcome.n_committed_kv;
                                 job.stats.dflash_steps += 1;
                                 job.stats.dflash_drafted += outcome.drafted;
@@ -2023,7 +2155,7 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                         let next_toks: Vec<u32> = active_decode.iter().map(|j| j.next_tok).collect();
                         let params_list: Vec<SampleParams> = active_decode.iter().map(|j| j.req.params).collect();
                         let mut rng_states: Vec<u64> = active_decode.iter().map(|j| j.rng_state).collect();
-                        let any_abl = active_decode.iter().any(|j| j.abl_on);
+                        let batch_abl = active_decode[0].abl_on;
 
                         let step_res = {
                             let bt_refs: Vec<&[i32]> = active_decode.iter().map(|j| j.block_table.as_slice()).collect();
@@ -2042,7 +2174,7 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                                 &cnt_refs,
                                 &gd_refs,
                                 &lb_refs,
-                                any_abl,
+                                batch_abl,
                             )
                         };
 
@@ -2057,6 +2189,9 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                                     for &t in &outcome.emitted_tokens[..outcome.accepted] {
                                         job.all_tokens.push(t);
                                     }
+                                    job.swa_earliest_valid = job
+                                        .swa_earliest_valid
+                                        .max((positions[idx] + outcome.n_written_kv).saturating_sub(engine.kv.swa_ring));
                                     job.seq_len += outcome.n_committed_kv;
                                     job.stats.dflash_steps += 1;
                                     job.stats.dflash_drafted += outcome.drafted;
@@ -2149,61 +2284,90 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                                     }
                                 }
                             }
-                            let slots: Vec<i32> = active_decode.iter().map(|j| j.swa_slot as i32).collect();
-                            let positions: Vec<i32> = active_decode.iter().map(|j| j.seq_len as i32).collect();
-                            let tokens: Vec<u32> = active_decode.iter().map(|j| j.next_tok).collect();
-                            let params_list: Vec<SampleParams> = active_decode.iter().map(|j| j.req.params).collect();
-                            let mut rng_states: Vec<u64> = active_decode.iter().map(|j| j.rng_state).collect();
-                            let any_abl = active_decode.iter().any(|j| j.abl_on);
+                            // Partition by `abl_on` so mixed batches NEVER contaminate each other!
+                            let mut finished_indices = Vec::new();
+                            let mut errored_indices: Vec<(usize, String)> = Vec::new();
+                            for group_abl in [false, true] {
+                                let grp: Vec<usize> = active_decode
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|(_, j)| j.abl_on == group_abl)
+                                    .map(|(i, _)| i)
+                                    .collect();
+                                if grp.is_empty() {
+                                    continue;
+                                }
+                                let slots: Vec<i32> = grp.iter().map(|&i| active_decode[i].swa_slot as i32).collect();
+                                let positions: Vec<i32> = grp.iter().map(|&i| active_decode[i].seq_len as i32).collect();
+                                let tokens: Vec<u32> = grp.iter().map(|&i| active_decode[i].next_tok).collect();
+                                let params_list: Vec<SampleParams> = grp.iter().map(|&i| active_decode[i].req.params).collect();
+                                let mut rng_states: Vec<u64> = grp.iter().map(|&i| active_decode[i].rng_state).collect();
 
-                            let step_res = {
-                                let bt_refs: Vec<&[i32]> = active_decode.iter().map(|j| j.block_table.as_slice()).collect();
-                                let cnt_refs: Vec<&HashMap<u32, u32>> = active_decode.iter().map(|j| &j.token_counts).collect();
-                                let gd_refs: Vec<Option<&SamplingGuards>> = active_decode.iter().map(|j| j.guards.as_ref()).collect();
-                                let lb_refs: Vec<Option<&HashMap<u32, f32>>> = active_decode.iter().map(|j| j.req.logit_bias.as_ref()).collect();
-                                engine.decode_batched_paged(
-                                    &slots,
-                                    &positions,
-                                    &bt_refs,
-                                    &tokens,
-                                    &params_list,
-                                    &mut rng_states,
-                                    &cnt_refs,
-                                    &gd_refs,
-                                    &lb_refs,
-                                    any_abl,
-                                )
-                            };
+                                let step_res = {
+                                    let bt_refs: Vec<&[i32]> = grp.iter().map(|&i| active_decode[i].block_table.as_slice()).collect();
+                                    let cnt_refs: Vec<&HashMap<u32, u32>> = grp.iter().map(|&i| &active_decode[i].token_counts).collect();
+                                    let gd_refs: Vec<Option<&SamplingGuards>> = grp.iter().map(|&i| active_decode[i].guards.as_ref()).collect();
+                                    let lb_refs: Vec<Option<&HashMap<u32, f32>>> = grp.iter().map(|&i| active_decode[i].req.logit_bias.as_ref()).collect();
+                                    engine.decode_batched_paged(
+                                        &slots,
+                                        &positions,
+                                        &bt_refs,
+                                        &tokens,
+                                        &params_list,
+                                        &mut rng_states,
+                                        &cnt_refs,
+                                        &gd_refs,
+                                        &lb_refs,
+                                        group_abl,
+                                    )
+                                };
 
-                            match step_res {
-                                Ok(new_tokens) => {
-                                    let mut finished_indices = Vec::new();
-                                    for (idx, (tok, lp)) in new_tokens.into_iter().enumerate() {
-                                        let fed_tok = active_decode[idx].next_tok;
-                                        active_decode[idx].all_tokens.push(fed_tok);
-                                        active_decode[idx].rng_state = rng_states[idx];
-                                        active_decode[idx].seq_len += 1;
-                                        let done = push_and_check_finish(&mut active_decode[idx], tok, lp, &engine.tokenizer);
-                                        if done {
-                                            finished_indices.push(idx);
-                                        } else {
-                                            active_decode[idx].next_tok = tok;
+                                match step_res {
+                                    Ok(new_tokens) => {
+                                        for (gi, (tok, lp)) in new_tokens.into_iter().enumerate() {
+                                            let idx = grp[gi];
+                                            let fed_tok = active_decode[idx].next_tok;
+                                            active_decode[idx].all_tokens.push(fed_tok);
+                                            active_decode[idx].rng_state = rng_states[gi];
+                                            active_decode[idx].seq_len += 1;
+                                            active_decode[idx].swa_earliest_valid = active_decode[idx]
+                                                .swa_earliest_valid
+                                                .max(active_decode[idx].seq_len.saturating_sub(engine.kv.swa_ring));
+                                            let done = push_and_check_finish(&mut active_decode[idx], tok, lp, &engine.tokenizer);
+                                            if done {
+                                                finished_indices.push(idx);
+                                            } else {
+                                                active_decode[idx].next_tok = tok;
+                                            }
                                         }
                                     }
-                                    for idx in finished_indices.into_iter().rev() {
-                                        let job = active_decode.remove(idx);
-                                        finalize_active_job(job, &engine, &mut pool, &mut free_dflash_slots, &metrics_bg);
+                                    Err(e) => {
+                                        let msg = e.to_string();
+                                        for &idx in &grp {
+                                            errored_indices.push((idx, msg.clone()));
+                                        }
                                     }
                                 }
-                                Err(e) => {
-                                    let msg = e.to_string();
-                                    for mut job in active_decode.drain(..) {
+                            }
+                            if !errored_indices.is_empty() || !finished_indices.is_empty() {
+                                let mut to_remove: Vec<(usize, Option<String>)> = finished_indices
+                                    .into_iter()
+                                    .map(|i| (i, None))
+                                    .chain(errored_indices.into_iter().map(|(i, m)| (i, Some(m))))
+                                    .collect();
+                                to_remove.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+                                to_remove.dedup_by_key(|(i, _)| *i);
+                                for (idx, err_opt) in to_remove {
+                                    let mut job = active_decode.remove(idx);
+                                    if let Some(msg) = err_opt {
                                         if let Some(ds) = job.dflash_slot.take() {
                                             free_dflash_slots.push_back(ds);
                                         }
-                                        let _ = job.req.event_tx.send(JobEvent::Error(msg.clone()));
+                                        let _ = job.req.event_tx.send(JobEvent::Error(msg));
                                         pool.release_pages(&job.block_table);
                                         pool.free_swa_slot(job.swa_slot);
+                                    } else {
+                                        finalize_active_job(job, &engine, &mut pool, &mut free_dflash_slots, &metrics_bg);
                                     }
                                 }
                             }
@@ -2232,4 +2396,43 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
         .expect("failed to spawn glimmer-gpu-scheduler thread");
 
     SchedulerHandle { cmd_tx, health, metrics }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use glimmer_core::tokenizer::GlimmerTokenizer;
+
+    #[test]
+    fn multitoken_utf8_emoji_preserves_all_four_logprobs() {
+        // 4 single-byte tokens spelling 🚀 (F0 9F 9A 80)
+        let tok = GlimmerTokenizer::from_test_vocab(&[&[0xF0], &[0x9F], &[0x9A], &[0x80]]);
+        let mut parser = GlimmerStreamParser::with_options(true, Vec::new(), None);
+        let mut pending: VecDeque<TokenLogprob> = VecDeque::new();
+        let mut collected: Vec<TokenLogprob> = Vec::new();
+        let mut emitted_deltas: Vec<(String, Vec<TokenLogprob>)> = Vec::new();
+
+        for (tid, byte) in [0xF0u8, 0x9F, 0x9A, 0x80].into_iter().enumerate() {
+            assert!(parser.is_in_content_channel());
+            pending.push_back(TokenLogprob {
+                token: format!("b{tid}"),
+                logprob: -(tid as f32) - 0.1,
+                bytes: vec![byte],
+                top_logprobs: Vec::new(),
+            });
+            let deltas = parser.push_token_id(tid as u32, &tok);
+            let drain_all = parser.pending_content_bytes() == 0;
+            for d in deltas {
+                if let StreamDelta::Content(s) = d {
+                    let lps = drain_emitted_logprobs(&mut pending, s.len(), drain_all, &mut collected);
+                    emitted_deltas.push((s, lps));
+                }
+            }
+        }
+        assert_eq!(emitted_deltas.len(), 1);
+        assert_eq!(emitted_deltas[0].0, "🚀");
+        assert_eq!(emitted_deltas[0].1.len(), 4, "SSE delta must include all 4 byte-level logprobs");
+        assert_eq!(collected.len(), 4, "Finished logprobs must include all 4 byte-level logprobs");
+        assert!(pending.is_empty());
+    }
 }

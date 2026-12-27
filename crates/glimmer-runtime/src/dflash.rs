@@ -203,11 +203,14 @@ pub struct DFlash2Drafter {
     ws_top_vals: GpuBuf,     // [15, 16] f32
     ws_top_tmp: GpuBuf,      // 2-stage Split-V top-16 scratch (64 KB)
     d_base_pos: GpuBuf,      // 1 x i32 (for draft CUDA Graph dynamic position!)
+    d_min_pos: GpuBuf,       // 1 x i32 (earliest valid tap position for solo slot — prevents stale ring reads!)
     d_inj_pos: GpuBuf,       // 1 x i32 (for inject_taps CUDA Graph dynamic position!)
     d_batch_row_pos: GpuBuf,      // 16 x i32 per-row RoPE/append positions for single-pass B=2..4!
     d_batch_row_df_slots: GpuBuf, // 16 x i32 per-row drafter ring slot for single-pass B=2..4 inject!
     d_batch_seq_df_slots: GpuBuf, // 4 x i32 per-seq drafter ring slot for single-pass B=2..4 draft!
     d_batch_seq_base_pos: GpuBuf, // 4 x i32 per-seq base_pos for single-pass B=2..4 draft!
+    d_batch_seq_min_pos: GpuBuf,  // 4 x i32 per-seq earliest valid tap position for single-pass B=2..4 draft!
+    slot_valid_start: [usize; MAX_DFLASH_SLOTS],
     ws_taps_stage: GpuBuf,   // [16, 5 * d_model] f32 staging for per-sequence slice inject in B=2..4!
     draft_graphs: HashMap<(usize, usize), CudaGraphExec>,         // (df_slot, offer)
     inject_graphs: HashMap<(usize, usize), CudaGraphExec>,        // (df_slot, seq_len)
@@ -446,11 +449,15 @@ impl DFlash2Drafter {
         let ws_top_vals = GpuBuf::alloc((block_size - 1) * top_k * 4)?;
         let ws_top_tmp = GpuBuf::alloc((block_size - 1) * 16 * top_k * 8)?;
         let d_base_pos = GpuBuf::alloc(4)?;
+        let d_min_pos = GpuBuf::alloc(4)?;
         let d_inj_pos = GpuBuf::alloc(4)?;
         let d_batch_row_pos = GpuBuf::alloc(16 * 4)?;
         let d_batch_row_df_slots = GpuBuf::alloc(16 * 4)?;
         let d_batch_seq_df_slots = GpuBuf::alloc(MAX_DFLASH_SLOTS * 4)?;
         let d_batch_seq_base_pos = GpuBuf::alloc(MAX_DFLASH_SLOTS * 4)?;
+        let d_batch_seq_min_pos = GpuBuf::alloc(MAX_DFLASH_SLOTS * 4)?;
+        d_min_pos.zero(stream)?;
+        d_batch_seq_min_pos.zero(stream)?;
         let ws_taps_stage = GpuBuf::alloc(block_size * n_taps * d_model * 4)?;
 
         vram += ws_taps.len_bytes() + ws_x16.len_bytes() + ws_enc.len_bytes() + ws_taps_stage.len_bytes();
@@ -512,11 +519,14 @@ impl DFlash2Drafter {
             ws_top_vals,
             ws_top_tmp,
             d_base_pos,
+            d_min_pos,
             d_inj_pos,
             d_batch_row_pos,
             d_batch_row_df_slots,
             d_batch_seq_df_slots,
             d_batch_seq_base_pos,
+            d_batch_seq_min_pos,
+            slot_valid_start: [0usize; MAX_DFLASH_SLOTS],
             ws_taps_stage,
             draft_graphs: HashMap::new(),
             inject_graphs: HashMap::new(),
@@ -648,6 +658,36 @@ impl DFlash2Drafter {
     #[inline]
     fn ring_slot_half_bytes(&self) -> usize {
         self.n_kv_heads * self.ring_size * self.head_dim * 2
+    }
+
+    /// Clear a drafter ring slot (zeroing its K/V rings for defense-in-depth isolation) and set
+    /// its earliest valid tap position so drafter attention never reads stale K/V from prior jobs.
+    pub fn reset_slot(&mut self, df_slot: usize, valid_start: usize, stream: &CudaStream) -> Result<()> {
+        ensure!(df_slot < self.max_slots, "df_slot {df_slot} >= {}", self.max_slots);
+        let half = self.ring_slot_half_bytes();
+        let slot_off = df_slot * half;
+        for layer in &self.layers {
+            layer.k_ring.zero_range(slot_off, half, stream)?;
+            layer.v_ring.zero_range(slot_off, half, stream)?;
+        }
+        self.slot_valid_start[df_slot] = valid_start;
+        Ok(())
+    }
+
+    #[inline]
+    pub fn set_slot_valid_start(&mut self, df_slot: usize, valid_start: usize) {
+        if df_slot < self.max_slots {
+            self.slot_valid_start[df_slot] = valid_start;
+        }
+    }
+
+    #[inline]
+    pub fn slot_valid_start(&self, df_slot: usize) -> usize {
+        if df_slot < self.max_slots {
+            self.slot_valid_start[df_slot]
+        } else {
+            usize::MAX
+        }
     }
 
     fn record_inject_taps(
@@ -912,6 +952,7 @@ impl DFlash2Drafter {
                 &self.ws_attn_o,
                 base_pos as i32,
                 d_pos_opt,
+                Some(&self.d_min_pos),
                 b_i32,
                 self.ring_size as i32,
                 self.swa_window as i32,
@@ -1058,6 +1099,8 @@ impl DFlash2Drafter {
         self.ws_cur.copy_from_f32(&self.host_emb, stream)?;
 
         // 2. Run 5-layer drafter + lm_head + top-16 + selector gate (CUDA Graph for common B=1..4 offers!)
+        let min_pos_i32 = self.slot_valid_start[df_slot] as i32;
+        self.d_min_pos.copy_from_host(&min_pos_i32.to_le_bytes(), stream)?;
         if use_cuda_graphs && matches!(offer, 3 | 4 | 7 | 15) {
             let pos_i32 = base_pos as i32;
             self.d_base_pos.copy_from_host(&pos_i32.to_le_bytes(), stream)?;
@@ -1388,6 +1431,8 @@ impl DFlash2Drafter {
         }
         self.ws_cur.copy_from_f32(&self.host_emb, stream)?;
 
+        let min_pos_i32 = self.slot_valid_start[df_slot] as i32;
+        self.d_min_pos.copy_from_host(&min_pos_i32.to_le_bytes(), stream)?;
         if use_cuda_graphs && matches!(offer, 3 | 4 | 7 | 15) {
             let pos_i32 = base_pos as i32;
             self.d_base_pos.copy_from_host(&pos_i32.to_le_bytes(), stream)?;
@@ -1476,11 +1521,13 @@ impl DFlash2Drafter {
         let mut row_pos = [-1i32; 16];
         let mut seq_df = [-1i32; MAX_DFLASH_SLOTS];
         let mut seq_base = [-1i32; MAX_DFLASH_SLOTS];
+        let mut seq_min = [0i32; MAX_DFLASH_SLOTS];
 
         for s in 0..n_seqs {
             ensure!(df_slots[s] < self.max_slots, "df_slot out of bounds");
             seq_df[s] = df_slots[s] as i32;
             seq_base[s] = base_positions[s] as i32;
+            seq_min[s] = self.slot_valid_start[df_slots[s]] as i32;
             let r0 = s * seq_len;
             weights.embed_token_cpu(last_toks[s], &mut self.host_emb[r0 * d_model..(r0 + 1) * d_model])?;
             row_pos[r0] = base_positions[s] as i32;
@@ -1494,9 +1541,11 @@ impl DFlash2Drafter {
         let rp_bytes = unsafe { std::slice::from_raw_parts(row_pos.as_ptr() as *const u8, total_rows * 4) };
         let sdf_bytes = unsafe { std::slice::from_raw_parts(seq_df.as_ptr() as *const u8, MAX_DFLASH_SLOTS * 4) };
         let sb_bytes = unsafe { std::slice::from_raw_parts(seq_base.as_ptr() as *const u8, MAX_DFLASH_SLOTS * 4) };
+        let sm_bytes = unsafe { std::slice::from_raw_parts(seq_min.as_ptr() as *const u8, MAX_DFLASH_SLOTS * 4) };
         self.d_batch_row_pos.copy_from_host(rp_bytes, stream)?;
         self.d_batch_seq_df_slots.copy_from_host(sdf_bytes, stream)?;
         self.d_batch_seq_base_pos.copy_from_host(sb_bytes, stream)?;
+        self.d_batch_seq_min_pos.copy_from_host(sm_bytes, stream)?;
 
         // 2. Single-pass 5-layer batched drafter + single Q6_K lm_head + single top-16 + single sel_h (CUDA Graph!)
         let record_batched_draft = || -> Result<()> {
@@ -1546,7 +1595,7 @@ impl DFlash2Drafter {
                 rt_dflash_attn_noncausal_batched(
                     stream, &self.ws_q, &self.ws_k, &self.ws_v,
                     &layer.k_ring, &layer.v_ring, stride_halfs, part_o, part_m, part_l, &self.ws_attn_o,
-                    &self.d_batch_seq_df_slots, &self.d_batch_seq_base_pos,
+                    &self.d_batch_seq_df_slots, &self.d_batch_seq_base_pos, Some(&self.d_batch_seq_min_pos),
                     n_seqs as i32, seq_len as i32, self.ring_size as i32, self.swa_window as i32,
                 )?;
 
@@ -1798,10 +1847,12 @@ impl DFlash2Drafter {
         let mut row_pos = [-1i32; 16];
         let mut seq_df = [-1i32; MAX_DFLASH_SLOTS];
         let mut seq_base = [-1i32; MAX_DFLASH_SLOTS];
+        let mut seq_min = [0i32; MAX_DFLASH_SLOTS];
         for s in 0..n_seqs {
             ensure!(df_slots[s] < self.max_slots, "df_slot out of bounds");
             seq_df[s] = df_slots[s] as i32;
             seq_base[s] = base_positions[s] as i32;
+            seq_min[s] = self.slot_valid_start[df_slots[s]] as i32;
             let r0 = s * seq_len;
             weights.embed_token_cpu(last_toks[s], &mut self.host_emb[r0 * d_model..(r0 + 1) * d_model])?;
             row_pos[r0] = base_positions[s] as i32;
@@ -1815,9 +1866,11 @@ impl DFlash2Drafter {
         let rp_bytes = unsafe { std::slice::from_raw_parts(row_pos.as_ptr() as *const u8, total_rows * 4) };
         let sdf_bytes = unsafe { std::slice::from_raw_parts(seq_df.as_ptr() as *const u8, MAX_DFLASH_SLOTS * 4) };
         let sb_bytes = unsafe { std::slice::from_raw_parts(seq_base.as_ptr() as *const u8, MAX_DFLASH_SLOTS * 4) };
+        let sm_bytes = unsafe { std::slice::from_raw_parts(seq_min.as_ptr() as *const u8, MAX_DFLASH_SLOTS * 4) };
         self.d_batch_row_pos.copy_from_host(rp_bytes, stream)?;
         self.d_batch_seq_df_slots.copy_from_host(sdf_bytes, stream)?;
         self.d_batch_seq_base_pos.copy_from_host(sb_bytes, stream)?;
+        self.d_batch_seq_min_pos.copy_from_host(sm_bytes, stream)?;
 
         let record_batched_draft = || -> Result<()> {
             let m_i32 = total_rows as i32;
@@ -1856,7 +1909,7 @@ impl DFlash2Drafter {
                 rt_dflash_attn_noncausal_batched(
                     stream, &self.ws_q, &self.ws_k, &self.ws_v,
                     &layer.k_ring, &layer.v_ring, stride_halfs, part_o, part_m, part_l, &self.ws_attn_o,
-                    &self.d_batch_seq_df_slots, &self.d_batch_seq_base_pos,
+                    &self.d_batch_seq_df_slots, &self.d_batch_seq_base_pos, Some(&self.d_batch_seq_min_pos),
                     n_seqs as i32, seq_len as i32, self.ring_size as i32, self.swa_window as i32,
                 )?;
 

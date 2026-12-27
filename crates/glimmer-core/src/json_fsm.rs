@@ -25,11 +25,45 @@ pub enum SchemaNode {
         required: BTreeSet<String>,
         additional_properties: bool,
     },
+    /// Disjoint or multi-type union (e.g. `type: ["string", "null"]`, `anyOf`, `oneOf`).
+    Union(Vec<Arc<SchemaNode>>),
 }
 
 impl SchemaNode {
-    /// Compile a JSON Schema (`serde_json::Value`) into a `SchemaNode`.
+    /// Compile a JSON Schema (`serde_json::Value`) into a `SchemaNode`
+    /// (supports local `#/$defs/...` / `#/definitions/...` `$ref`, `const`, `enum`,
+    /// multi-type arrays like `["string", "null"]`, `anyOf`, and `oneOf`).
     pub fn from_json_schema(schema: &Value) -> Arc<Self> {
+        Self::from_json_schema_with_root(schema, schema, 0)
+    }
+
+    fn resolve_local_ref<'a>(root: &'a Value, ref_str: &str) -> Option<&'a Value> {
+        let ptr = ref_str.strip_prefix('#')?;
+        if ptr.is_empty() {
+            return Some(root);
+        }
+        root.pointer(ptr)
+    }
+
+    fn from_json_schema_with_root(schema: &Value, root: &Value, depth: usize) -> Arc<Self> {
+        if depth > 32 {
+            return Arc::new(SchemaNode::Any);
+        }
+        // Handle local `$ref` (e.g. "#/$defs/Address")
+        if let Some(ref_str) = schema.get("$ref").and_then(|v| v.as_str()) {
+            if let Some(target) = Self::resolve_local_ref(root, ref_str) {
+                return Self::from_json_schema_with_root(target, root, depth + 1);
+            }
+        }
+        // Handle `const`
+        if let Some(cval) = schema.get("const") {
+            if let Some(s) = cval.as_str() {
+                return Arc::new(SchemaNode::String {
+                    enum_values: Some(vec![s.to_string()]),
+                });
+            }
+            return Arc::new(SchemaNode::EnumLiterals(vec![cval.to_string()]));
+        }
         // Handle `enum`
         if let Some(arr) = schema.get("enum").and_then(|v| v.as_array()) {
             if !arr.is_empty() {
@@ -44,17 +78,45 @@ impl SchemaNode {
                 return Arc::new(SchemaNode::EnumLiterals(lits));
             }
         }
-        // Handle `type` (string or array like ["string", "null"])
-        let ty = match schema.get("type") {
-            Some(Value::String(s)) => Some(s.as_str()),
-            Some(Value::Array(arr)) => {
-                // If nullable or multi-type, keep Any unless single non-null
-                if arr.len() == 1 {
-                    arr[0].as_str()
-                } else {
-                    None
+        // Handle `anyOf` / `oneOf`
+        for kw in ["anyOf", "oneOf"] {
+            if let Some(arr) = schema.get(kw).and_then(|v| v.as_array()) {
+                if !arr.is_empty() {
+                    let variants: Vec<Arc<SchemaNode>> = arr
+                        .iter()
+                        .map(|sub| Self::from_json_schema_with_root(sub, root, depth + 1))
+                        .collect();
+                    if variants.len() == 1 {
+                        return Arc::clone(&variants[0]);
+                    }
+                    return Arc::new(SchemaNode::Union(variants));
                 }
             }
+        }
+        // Handle `type` (string or array like ["string", "null"])
+        if let Some(Value::Array(arr)) = schema.get("type") {
+            if arr.len() > 1 {
+                let mut variants = Vec::with_capacity(arr.len());
+                for item in arr {
+                    if let Some(t_str) = item.as_str() {
+                        let mut sub = schema.clone();
+                        if let Some(m) = sub.as_object_mut() {
+                            m.insert("type".to_string(), Value::String(t_str.to_string()));
+                        }
+                        variants.push(Self::from_json_schema_with_root(&sub, root, depth + 1));
+                    }
+                }
+                if !variants.is_empty() {
+                    if variants.len() == 1 {
+                        return Arc::clone(&variants[0]);
+                    }
+                    return Arc::new(SchemaNode::Union(variants));
+                }
+            }
+        }
+        let ty = match schema.get("type") {
+            Some(Value::String(s)) => Some(s.as_str()),
+            Some(Value::Array(arr)) if arr.len() == 1 => arr[0].as_str(),
             _ => None,
         };
         match ty {
@@ -66,7 +128,7 @@ impl SchemaNode {
             Some("array") => {
                 let items = schema
                     .get("items")
-                    .map(Self::from_json_schema)
+                    .map(|it| Self::from_json_schema_with_root(it, root, depth + 1))
                     .unwrap_or_else(|| Arc::new(SchemaNode::Any));
                 Arc::new(SchemaNode::Array { items })
             }
@@ -74,7 +136,10 @@ impl SchemaNode {
                 let mut properties = BTreeMap::new();
                 if let Some(props) = schema.get("properties").and_then(|v| v.as_object()) {
                     for (k, v) in props {
-                        properties.insert(k.clone(), Self::from_json_schema(v));
+                        properties.insert(
+                            k.clone(),
+                            Self::from_json_schema_with_root(v, root, depth + 1),
+                        );
                     }
                 }
                 let mut required = BTreeSet::new();
@@ -101,7 +166,7 @@ impl SchemaNode {
                     if let Some(m) = obj.as_object_mut() {
                         m.insert("type".to_string(), Value::String("object".to_string()));
                     }
-                    return Self::from_json_schema(&obj);
+                    return Self::from_json_schema_with_root(&obj, root, depth + 1);
                 }
                 Arc::new(SchemaNode::Any)
             }
@@ -766,6 +831,67 @@ impl JsonFsm {
                     return true;
                 }
                 return false;
+            }
+            SchemaNode::Union(variants) => {
+                // Flatten nested unions and dispatch by leading JSON syntax byte `b`.
+                // Prefer Number over Integer if both exist; merge String enum choices if multiple String variants exist.
+                let mut flat: Vec<&Arc<SchemaNode>> = Vec::with_capacity(variants.len());
+                fn collect<'a>(nodes: &'a [Arc<SchemaNode>], out: &mut Vec<&'a Arc<SchemaNode>>) {
+                    for n in nodes {
+                        match n.as_ref() {
+                            SchemaNode::Union(inner) => collect(inner, out),
+                            _ => out.push(n),
+                        }
+                    }
+                }
+                collect(variants, &mut flat);
+
+                if flat.iter().any(|n| matches!(n.as_ref(), SchemaNode::Any)) {
+                    return self.start_value(b, &Arc::new(SchemaNode::Any));
+                }
+                // Merge multiple String variants (e.g. anyOf of string enums)
+                if b == b'"' {
+                    let str_vars: Vec<&Option<Vec<String>>> = flat
+                        .iter()
+                        .filter_map(|n| match n.as_ref() {
+                            SchemaNode::String { enum_values } => Some(enum_values),
+                            _ => None,
+                        })
+                        .collect();
+                    if !str_vars.is_empty() {
+                        let allowed_values = if str_vars.iter().any(|e| e.is_none()) {
+                            None
+                        } else {
+                            let mut merged = Vec::new();
+                            for e in str_vars {
+                                if let Some(vs) = e {
+                                    merged.extend(vs.iter().cloned());
+                                }
+                            }
+                            Some(merged)
+                        };
+                        self.lex = LexState::InString {
+                            escaped: false,
+                            unicode_rem: 0,
+                            is_key: false,
+                            buf: Vec::new(),
+                            allowed_values,
+                        };
+                        return true;
+                    }
+                }
+                // Prefer Number over Integer when both appear in union
+                if matches!(b, b'-' | b'0'..=b'9') {
+                    if let Some(num) = flat.iter().find(|n| matches!(n.as_ref(), SchemaNode::Number)) {
+                        return self.start_value(b, num);
+                    }
+                }
+                for v in flat {
+                    if self.start_value(b, v) {
+                        return true;
+                    }
+                }
+                false
             }
             SchemaNode::Any => match b {
                 b'{' => {
@@ -1473,5 +1599,52 @@ mod tests {
         assert!(tfsm.advance_bytes(b"Ship \xF0\x9F"));
         assert!(tfsm.advance_bytes(b"\x9A\x80</atem:parameter></atem:invoke>"));
         assert!(tfsm.required_complete());
+    }
+
+    #[test]
+    fn enforces_nullable_multitype_union_anyof_const_and_local_refs() {
+        // Direct nullable string: accepts string & null, strictly rejects integers/booleans/objects!
+        let nullable_str = json!({ "type": ["string", "null"] });
+        let mut fsm_s = JsonFsm::from_json_schema_value(&nullable_str);
+        assert!(fsm_s.can_accept_bytes(b"\"ok\""));
+        assert!(fsm_s.can_accept_bytes(b"null"));
+        assert!(!fsm_s.can_accept_bytes(b"42"));
+        assert!(!fsm_s.can_accept_bytes(b"true"));
+        assert!(!fsm_s.can_accept_bytes(b"{}"));
+        assert!(fsm_s.advance_bytes(b"null"));
+        assert!(fsm_s.is_complete());
+
+        // Nested object with nullable property, local #/$defs $ref, const, and anyOf!
+        let complex = json!({
+            "$defs": {
+                "Status": { "type": "string", "enum": ["open", "closed"] }
+            },
+            "type": "object",
+            "properties": {
+                "version": { "const": 2 },
+                "note": { "type": ["string", "null"] },
+                "status": { "$ref": "#/$defs/Status" },
+                "tag": {
+                    "anyOf": [
+                        { "type": "string", "enum": ["a", "b"] },
+                        { "type": "null" }
+                    ]
+                }
+            },
+            "required": ["version", "note", "status", "tag"],
+            "additionalProperties": false
+        });
+        let mut fsm = JsonFsm::from_json_schema_value(&complex);
+        assert!(fsm.advance_bytes(b"{\"version\": "));
+        assert!(!fsm.can_accept_bytes(b"3"));
+        assert!(fsm.advance_bytes(b"2, \"note\": "));
+        assert!(!fsm.can_accept_bytes(b"42"));
+        assert!(fsm.advance_bytes(b"null, \"status\": "));
+        assert!(!fsm.can_accept_bytes(b"\"pending\""));
+        assert!(fsm.advance_bytes(b"\"open\", \"tag\": "));
+        assert!(!fsm.can_accept_bytes(b"\"c\""));
+        assert!(!fsm.can_accept_bytes(b"99"));
+        assert!(fsm.advance_bytes(b"\"b\"}"));
+        assert!(fsm.is_complete());
     }
 }

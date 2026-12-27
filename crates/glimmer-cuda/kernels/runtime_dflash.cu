@@ -1106,7 +1106,8 @@ __global__ void df_attn_noncausal_f16_kernel(
     const __half* __restrict__ K_ring, // [8, ring_size, 128]
     const __half* __restrict__ V_ring, // [8, ring_size, 128]
     float* __restrict__ O,             // [B, 32, 128]
-    int host_base_pos, const int* __restrict__ d_pos, int B, int ring_size, int window
+    int host_base_pos, const int* __restrict__ d_pos, const int* __restrict__ d_min_pos,
+    int B, int ring_size, int window
 ) {
     int qt = blockIdx.x;
     int kvh = blockIdx.y; // 0..7
@@ -1116,8 +1117,9 @@ __global__ void df_attn_noncausal_f16_kernel(
 
     int qh = kvh * 4 + wid;
     int base_pos = (d_pos != nullptr) ? *d_pos : host_base_pos;
+    int min_valid = (d_min_pos != nullptr) ? *d_min_pos : 0;
     int pos = base_pos + qt;
-    int win_start = max(0, pos - window + 1);
+    int win_start = max(min_valid, max(0, pos - window + 1));
     int win_end = base_pos; // committed tokens strictly before base_pos
 
     const float scale = rsqrtf(128.0f);
@@ -1203,7 +1205,8 @@ __global__ void df_attn_noncausal_tc_splitk_kernel(
     float* __restrict__ part_O,        // [B * 32 * splits, 128]
     float* __restrict__ part_m,        // [B * 32 * splits]
     float* __restrict__ part_l,        // [B * 32 * splits]
-    int host_base_pos, const int* __restrict__ d_pos, int B, int ring_size, int window, int splits
+    int host_base_pos, const int* __restrict__ d_pos, const int* __restrict__ d_min_pos,
+    int B, int ring_size, int window, int splits
 ) {
     constexpr int T_TILE = 16;
     int split_id = blockIdx.x;
@@ -1215,7 +1218,8 @@ __global__ void df_attn_noncausal_tc_splitk_kernel(
     int tig = lane & 3;       // 0..3
 
     int base_pos = (d_pos != nullptr) ? *d_pos : host_base_pos;
-    int min_win_start = max(0, base_pos - window + 1);
+    int min_valid = (d_min_pos != nullptr) ? *d_min_pos : 0;
+    int min_win_start = max(min_valid, max(0, base_pos - window + 1));
     int win_end = base_pos; // committed tokens strictly before base_pos
     int total_ring = max(0, win_end - min_win_start);
     int chunk = (total_ring + splits - 1) / splits;
@@ -1245,8 +1249,8 @@ __global__ void df_attn_noncausal_tc_splitk_kernel(
     int qt0 = wid * 4 + (group_id >> 2);      // 0..1 within warp
     int qt1 = wid * 4 + 2 + (group_id >> 2);  // 2..3 within warp
     int qh_l = group_id & 3;                  // 0..3 within KV head
-    int my_ws0 = max(0, base_pos + qt0 - window + 1);
-    int my_ws1 = max(0, base_pos + qt1 - window + 1);
+    int my_ws0 = max(min_valid, max(0, base_pos + qt0 - window + 1));
+    int my_ws1 = max(min_valid, max(0, base_pos + qt1 - window + 1));
 
     float m0 = -1e30f, l0 = 0.0f, m1 = -1e30f, l1 = 0.0f;
     float o_acc[16][4];
@@ -1468,6 +1472,7 @@ __global__ void df_attn_noncausal_batched_tc_splitk_kernel(
     float* __restrict__ part_l,
     const int* __restrict__ d_seq_df_slots,
     const int* __restrict__ d_seq_base_pos,
+    const int* __restrict__ d_seq_min_pos,
     int seq_len, int ring_size, int window, int splits
 ) {
     constexpr int T_TILE = 16;
@@ -1503,7 +1508,8 @@ __global__ void df_attn_noncausal_batched_tc_splitk_kernel(
         return;
     }
 
-    int min_win_start = max(0, base_pos - window + 1);
+    int min_valid = (d_seq_min_pos != nullptr) ? d_seq_min_pos[seq_idx] : 0;
+    int min_win_start = max(min_valid, max(0, base_pos - window + 1));
     int win_end = base_pos;
     int total_ring = max(0, win_end - min_win_start);
     int chunk = (total_ring + splits - 1) / splits;
@@ -1529,8 +1535,8 @@ __global__ void df_attn_noncausal_batched_tc_splitk_kernel(
     }
     __syncthreads();
 
-    int my_ws0 = max(0, base_pos + lqt0 - window + 1);
-    int my_ws1 = max(0, base_pos + lqt1 - window + 1);
+    int my_ws0 = max(min_valid, max(0, base_pos + lqt0 - window + 1));
+    int my_ws1 = max(min_valid, max(0, base_pos + lqt1 - window + 1));
 
     float m0 = -1e30f, l0 = 0.0f, m1 = -1e30f, l1 = 0.0f;
     float o_acc[16][4];
@@ -1813,6 +1819,7 @@ __global__ void df_attn_noncausal_batched_f16_kernel(
     float* __restrict__ O,
     const int* __restrict__ d_seq_df_slots,
     const int* __restrict__ d_seq_base_pos,
+    const int* __restrict__ d_seq_min_pos,
     int seq_len, int ring_size, int window
 ) {
     int qt = blockIdx.x;
@@ -1827,9 +1834,10 @@ __global__ void df_attn_noncausal_batched_f16_kernel(
     int base_pos = d_seq_base_pos[seq_idx];
     if (df_slot < 0 || base_pos < 0) return;
 
+    int min_valid = (d_seq_min_pos != nullptr) ? d_seq_min_pos[seq_idx] : 0;
     int qh = kvh * 4 + wid;
     int pos = base_pos + local_qt;
-    int win_start = max(0, pos - window + 1);
+    int win_start = max(min_valid, max(0, pos - window + 1));
     int win_end = base_pos;
 
     const float scale = rsqrtf(128.0f);
@@ -2142,21 +2150,21 @@ int glimmer_rt_dflash_ring_append(
 int glimmer_rt_dflash_attn_noncausal(
     void* stream, const float* Q, const float* K_blk, const float* V_blk,
     const void* K_ring, const void* V_ring, float* part_O, float* part_m, float* part_l, float* O,
-    int base_pos, const int* d_pos, int B, int ring_size, int window
+    int base_pos, const int* d_pos, const int* d_min_pos, int B, int ring_size, int window
 ) {
     cudaStream_t s = static_cast<cudaStream_t>(stream);
     if (part_O != nullptr && B <= 16) {
         constexpr int SPLITS = 16;
         df_attn_noncausal_tc_splitk_kernel<<<dim3(SPLITS, 8), 128, 0, s>>>(
             Q, K_blk, V_blk, static_cast<const __half*>(K_ring), static_cast<const __half*>(V_ring),
-            part_O, part_m, part_l, base_pos, d_pos, B, ring_size, window, SPLITS);
+            part_O, part_m, part_l, base_pos, d_pos, d_min_pos, B, ring_size, window, SPLITS);
         df_attn_merge_kernel<<<dim3(32, B), 128, 0, s>>>(part_O, part_m, part_l, O, SPLITS);
         return 0;
     }
     dim3 g(B, 8);
     df_attn_noncausal_f16_kernel<<<g, 128, 0, s>>>(
         Q, K_blk, V_blk, static_cast<const __half*>(K_ring), static_cast<const __half*>(V_ring),
-        O, base_pos, d_pos, B, ring_size, window);
+        O, base_pos, d_pos, d_min_pos, B, ring_size, window);
     return 0;
 }
 
@@ -2218,7 +2226,7 @@ int glimmer_rt_dflash_attn_noncausal_batched(
     void* stream, const float* Q, const float* K_blk, const float* V_blk,
     const void* K_ring_pool, const void* V_ring_pool, size_t slot_stride_halfs,
     float* part_O, float* part_m, float* part_l,
-    float* O, const int* d_seq_df_slots, const int* d_seq_base_pos,
+    float* O, const int* d_seq_df_slots, const int* d_seq_base_pos, const int* d_seq_min_pos,
     int n_seqs, int seq_len, int ring_size, int window
 ) {
     cudaStream_t s = static_cast<cudaStream_t>(stream);
@@ -2226,7 +2234,7 @@ int glimmer_rt_dflash_attn_noncausal_batched(
         constexpr int SPLITS = 8;
         df_attn_noncausal_batched_tc_splitk_kernel<<<dim3(SPLITS, n_seqs, 8), 128, 0, s>>>(
             Q, K_blk, V_blk, static_cast<const __half*>(K_ring_pool), static_cast<const __half*>(V_ring_pool),
-            slot_stride_halfs, part_O, part_m, part_l, d_seq_df_slots, d_seq_base_pos,
+            slot_stride_halfs, part_O, part_m, part_l, d_seq_df_slots, d_seq_base_pos, d_seq_min_pos,
             seq_len, ring_size, window, SPLITS);
         df_attn_merge_kernel<<<dim3(32, n_seqs * seq_len), 128, 0, s>>>(
             part_O, part_m, part_l, O, SPLITS);
@@ -2235,7 +2243,7 @@ int glimmer_rt_dflash_attn_noncausal_batched(
     dim3 g(n_seqs * seq_len, 8);
     df_attn_noncausal_batched_f16_kernel<<<g, 128, 0, s>>>(
         Q, K_blk, V_blk, static_cast<const __half*>(K_ring_pool), static_cast<const __half*>(V_ring_pool),
-        slot_stride_halfs, O, d_seq_df_slots, d_seq_base_pos, seq_len, ring_size, window);
+        slot_stride_halfs, O, d_seq_df_slots, d_seq_base_pos, d_seq_min_pos, seq_len, ring_size, window);
     return 0;
 }
 

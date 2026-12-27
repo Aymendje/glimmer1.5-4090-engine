@@ -1,15 +1,19 @@
 use crate::abl::AblSwitch;
 use crate::dflash::{DFlash2Drafter, DraftTree};
 use crate::kv_cache::{HybridKvCache, LayerKv, SwaLayerKv, SwaStorage};
-use crate::vision::{EncodedMediaChunk, GlimmerVisionEncoder, PdfPageContent, PdfPageRaw};
-use crate::weights::{LayerWeights, LinearWeight, ModelWeights};
+use crate::paged_kv::MediaSpanIdentity;
+use crate::vision::{
+    compute_media_identity, hash_bytes_128, EncodedMediaChunk, GlimmerVisionEncoder,
+    PdfPageContent, PdfPageRaw,
+};
+use crate::weights::{LayerWeights, LinearWeight, ModelWeights, VisionEmbeddingMap};
 use anyhow::{bail, ensure, Context, Result};
 use glimmer_core::json_fsm::{JsonFsm, SchemaNode, ToolCallFsm, ToolParamSchema};
 use glimmer_core::tokenizer::{
     GlimmerTokenizer, EOM_ID, EOS_ID, EOT_ID, IMAGE_PATCH_ID, MESSAGE_ID, START_ID, VIDEO_PATCH_ID,
 };
 use glimmer_cuda::runtime::{
-    rt_abl_gate_dot, rt_apply_penalties, rt_batch_softcap_argmax, rt_batch_softcap_top64,
+    rt_abl_gate_dot, rt_batch_softcap_argmax, rt_batch_softcap_top64,
     rt_batch_top64, rt_exl3_linear, rt_exl3_linear_epilogue, rt_exl3_linear_fused,
     rt_exl3_linear_ks_off, rt_f16_linear, rt_global_attn_q4, rt_global_compact_q4_paged,
     rt_global_decode_q4_paged_batched, rt_global_decode_q4_paged_batched_tree,
@@ -21,7 +25,7 @@ use glimmer_cuda::runtime::{
     rt_swa_decode_batched_tree, rt_swiglu, CublasHandle, CudaEvent, CudaGraphExec, CudaStream,
     GpuBuf, PinnedHostBuf,
 };
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -29,7 +33,7 @@ use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct VisionCacheKey {
-    content_hash: u64,
+    content_hash: u128,
     is_video: bool,
     param0: u32,
     param1: u32,
@@ -37,17 +41,39 @@ struct VisionCacheKey {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct PdfDocCacheKey {
-    pdf_hash: u64,
+    pdf_hash: u128,
     max_pages: u32,
     dpi: u32,
     max_toks: u32,
 }
 
-fn fnv1a_64_bytes(bytes: &[u8]) -> u64 {
+fn compute_model_config_fingerprint(
+    weights: &ModelWeights,
+    max_ctx: usize,
+    swa_ring: usize,
+    swa_q8: bool,
+) -> u64 {
+    let hp = &weights.hparams;
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in bytes {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    let mut mix = |bytes: &[u8]| {
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    mix(b"glimmer-kv-fp-v1");
+    mix(&(hp.n_layers as u64).to_le_bytes());
+    mix(&(hp.d_model as u64).to_le_bytes());
+    mix(&(hp.d_ff as u64).to_le_bytes());
+    mix(&(hp.vocab_size as u64).to_le_bytes());
+    mix(&(hp.swa_window as u64).to_le_bytes());
+    mix(&hp.rope_base.to_bits().to_le_bytes());
+    mix(&hp.rms_eps.to_bits().to_le_bytes());
+    mix(&(max_ctx as u64).to_le_bytes());
+    mix(&(swa_ring as u64).to_le_bytes());
+    mix(&[u8::from(swa_q8)]);
+    for &is_swa in &hp.swa_pattern {
+        mix(&[u8::from(is_swa)]);
     }
     h
 }
@@ -91,7 +117,7 @@ impl Default for EngineOptions {
         Self {
             max_ctx: 1_048_576,
             ubatch: 512,
-            int8_ffn_prefill: true,
+            int8_ffn_prefill: false,
             use_cuda_graphs: true,
             use_dflash: true,
             dflash_tree: true,
@@ -132,6 +158,8 @@ pub struct DFlashStepOutcome {
     pub emitted_tokens: Vec<u32>,
     pub emitted_logprobs: Vec<Option<TokenLogprob>>,
     pub n_committed_kv: usize,
+    /// Total physical KV positions written to the SWA ring during verification (including rejected draft rows).
+    pub n_written_kv: usize,
     pub drafted: usize,
     pub accepted: usize,
     pub draft_ms: f64,
@@ -279,8 +307,6 @@ struct Workspace {
     d_top64_ids: GpuBuf,  // 16 x 64 x u32 (4 KB)
     d_top64_vals: GpuBuf, // 16 x 64 x f32 (4 KB)
     ws_top64_tmp: GpuBuf, // 16 x 16 x 64 x 8B (128 KB)
-    d_pen_ids: GpuBuf,       // 16384 x u32 (64 KB) for GPU repetition/frequency/presence penalties
-    d_pen_counts: GpuBuf,    // 16384 x u32 (64 KB)
     d_batch_slots: GpuBuf,     // 16 x i32 for continuous batching active SWA slots
     d_batch_pos: GpuBuf,       // 16 x i32 for continuous batching per-seq positions
     d_batch_bt: GpuBuf,        // 16 x (max_ctx / 64) x i32 (1 MiB) for paged Global KV block tables
@@ -302,8 +328,10 @@ impl Workspace {
         int8_ffn_prefill: bool,
     ) -> Result<Self> {
         let max_k = d_ff.max(d_model);
-        let max_pages = (max_ctx / crate::paged_kv::PAGE_SIZE).max(16);
-        // When `exact_prefill` is active (GLIMMER_EXACT_PREFILL=1), skip allocating unused INT8-only
+        let max_pages = (max_ctx / crate::paged_kv::PAGE_SIZE).max(BATCH_GRAPH_BT_STRIDE);
+        let ws_xr_bytes = (ubatch * max_k * 2).max(768 * 1024);
+        let ws_z_bytes = (ubatch * max_k * 4).max(12 * 1024 * 1024);
+        // When `exact_prefill` is active (default), skip allocating unused INT8-only
         // scratch (ws_xr_tmp 40 MiB + ws_xi8 10 MiB + ws_ci32 40 MiB = ~90 MiB reclaimed for VRAM headroom!).
         let i8_f32_bytes = if int8_ffn_prefill { ubatch * max_k * 4 } else { 4 };
         let i8_u8_bytes = if int8_ffn_prefill { ubatch * max_k } else { 4 };
@@ -323,8 +351,8 @@ impl Workspace {
             verify_hids: GpuBuf::alloc(16 * d_model * 4)?,
             logits_m16: GpuBuf::alloc(16 * vocab_size * 4)?,
 
-            ws_xr: GpuBuf::alloc(ubatch * max_k * 2)?,
-            ws_z: GpuBuf::alloc(ubatch * max_k * 4)?,
+            ws_xr: GpuBuf::alloc(ws_xr_bytes)?,
+            ws_z: GpuBuf::alloc(ws_z_bytes)?,
             ws_xr_tmp: GpuBuf::alloc(i8_f32_bytes)?,
             ws_xi8: GpuBuf::alloc(i8_u8_bytes)?,
             ws_wtmp: GpuBuf::alloc(d_ff * d_model * 2)?,
@@ -341,8 +369,6 @@ impl Workspace {
             d_top64_ids: GpuBuf::alloc(16 * 64 * 4)?,
             d_top64_vals: GpuBuf::alloc(16 * 64 * 4)?,
             ws_top64_tmp: GpuBuf::alloc(16 * 16 * 64 * 8)?,
-            d_pen_ids: GpuBuf::alloc(16384 * 4)?,
-            d_pen_counts: GpuBuf::alloc(16384 * 4)?,
             d_batch_slots: GpuBuf::alloc(16 * 4)?,
             d_batch_pos: GpuBuf::alloc(16 * 4)?,
             d_batch_bt: GpuBuf::alloc(16 * max_pages * 4)?,
@@ -410,6 +436,18 @@ fn batch_graph_bucket(b: usize) -> Option<usize> {
 
 impl GlimmerEngine {
     pub fn load(model_dir: &Path, opts: EngineOptions) -> Result<Self> {
+        ensure!(
+            opts.max_ctx >= 4096 && opts.max_ctx % crate::paged_kv::PAGE_SIZE == 0,
+            "max_ctx ({}) must be >= 4096 and a multiple of PAGE_SIZE ({})",
+            opts.max_ctx,
+            crate::paged_kv::PAGE_SIZE
+        );
+        ensure!(opts.ubatch >= 32, "ubatch ({}) must be >= 32", opts.ubatch);
+        ensure!(
+            opts.max_batch >= 1 && opts.max_batch <= 16,
+            "max_batch ({}) must be in 1..=16",
+            opts.max_batch
+        );
         let stream = CudaStream::new()?;
         let cublas = CublasHandle::new(&stream)?;
         let (weights, tok_dir) = ModelWeights::load_with_draft_vocab(model_dir, opts.draft_vocab, &stream)?;
@@ -426,6 +464,7 @@ impl GlimmerEngine {
             max_batch,
             opts.swa_q8,
         )?;
+        kv.config_fingerprint = compute_model_config_fingerprint(&weights, opts.max_ctx, swa_ring, opts.swa_q8);
         kv.slot_idle_ttl = if opts.slot_idle_ttl_secs == 0 {
             None
         } else {
@@ -1055,7 +1094,7 @@ impl GlimmerEngine {
     fn upload_embeddings(
         &mut self,
         tokens: &[u32],
-        vision_map: Option<&HashMap<u32, Vec<f32>>>,
+        vision_map: Option<&VisionEmbeddingMap>,
         pad_to: usize,
     ) -> Result<()> {
         self.ev_emb_h2d.sync()?;
@@ -1087,7 +1126,7 @@ impl GlimmerEngine {
         run_attn: F,
     ) -> Result<()> {
         let can_fork = if m >= 2 && m <= 16 {
-            true
+            self.ws.ws_xr.len_bytes() >= 768 * 1024 && self.ws.ws_z.len_bytes() >= 12 * 1024 * 1024
         } else if m > 16 && m <= 64 {
             self.ws.ws_xr.len_bytes() >= 6 * 1024 * 1024 && self.ws.ws_z.len_bytes() >= 24 * 1024 * 1024
         } else {
@@ -1487,20 +1526,50 @@ impl GlimmerEngine {
         None
     }
 
+    fn combined_vision_cache_bytes(&self) -> usize {
+        let mut seen_arcs: HashSet<usize> = HashSet::new();
+        let mut total = 0usize;
+        for (_, chunks) in &self.vision_cache {
+            for c in chunks {
+                let ptr = Arc::as_ptr(&c.embeddings) as usize;
+                if seen_arcs.insert(ptr) {
+                    total += c.embeddings.len() * 4;
+                }
+            }
+        }
+        for (_, pages) in &self.pdf_doc_cache {
+            for p in pages {
+                match p {
+                    PdfPageContent::DigitalText { text, .. } => total += text.len(),
+                    PdfPageContent::EncodedImage { chunk, .. } => {
+                        let ptr = Arc::as_ptr(&chunk.embeddings) as usize;
+                        if seen_arcs.insert(ptr) {
+                            total += chunk.embeddings.len() * 4;
+                        }
+                    }
+                }
+            }
+        }
+        total
+    }
+
     fn vision_cache_put(&mut self, key: VisionCacheKey, chunks: Vec<EncodedMediaChunk>) {
         const MAX_ENTRIES: usize = 64;
         let max_bytes = self.opts.vision_cache_mb.max(256) * 1024 * 1024;
-        let entry_bytes = |v: &[EncodedMediaChunk]| -> usize {
-            v.iter().map(|c| c.embeddings.len() * 4).sum()
-        };
+        let new_bytes: usize = chunks.iter().map(|c| c.embeddings.len() * 4).sum();
+        if new_bytes > max_bytes {
+            return;
+        }
         if let Some(pos) = self.vision_cache.iter().position(|(k, _)| *k == key) {
             self.vision_cache.remove(pos);
         }
-        let new_bytes = entry_bytes(&chunks);
         while self.vision_cache.len() >= MAX_ENTRIES
-            || self.vision_cache.iter().map(|(_, v)| entry_bytes(v)).sum::<usize>() + new_bytes > max_bytes
+            || self.combined_vision_cache_bytes() + new_bytes > max_bytes
         {
-            if self.vision_cache.pop_front().is_none() {
+            if self.vision_cache.pop_front().is_some() {
+                continue;
+            }
+            if self.pdf_doc_cache.pop_front().is_none() {
                 break;
             }
         }
@@ -1519,23 +1588,27 @@ impl GlimmerEngine {
 
     fn pdf_doc_cache_put(&mut self, key: PdfDocCacheKey, pages: Vec<PdfPageContent>) {
         const MAX_DOCS: usize = 8;
-        let max_bytes = (self.opts.vision_cache_mb.max(256) / 2).max(256) * 1024 * 1024;
-        let doc_bytes = |v: &[PdfPageContent]| -> usize {
-            v.iter()
-                .map(|p| match p {
-                    PdfPageContent::DigitalText { text, .. } => text.len(),
-                    PdfPageContent::EncodedImage { chunk, .. } => chunk.embeddings.len() * 4,
-                })
-                .sum()
-        };
+        let max_bytes = self.opts.vision_cache_mb.max(256) * 1024 * 1024;
+        let new_bytes: usize = pages
+            .iter()
+            .map(|p| match p {
+                PdfPageContent::DigitalText { text, .. } => text.len(),
+                PdfPageContent::EncodedImage { chunk, .. } => chunk.embeddings.len() * 4,
+            })
+            .sum();
+        if new_bytes > max_bytes {
+            return;
+        }
         if let Some(pos) = self.pdf_doc_cache.iter().position(|(k, _)| *k == key) {
             self.pdf_doc_cache.remove(pos);
         }
-        let new_bytes = doc_bytes(&pages);
         while self.pdf_doc_cache.len() >= MAX_DOCS
-            || self.pdf_doc_cache.iter().map(|(_, v)| doc_bytes(v)).sum::<usize>() + new_bytes > max_bytes
+            || self.combined_vision_cache_bytes() + new_bytes > max_bytes
         {
-            if self.pdf_doc_cache.pop_front().is_none() {
+            if self.pdf_doc_cache.pop_front().is_some() {
+                continue;
+            }
+            if self.vision_cache.pop_front().is_none() {
                 break;
             }
         }
@@ -1551,7 +1624,7 @@ impl GlimmerEngine {
             .context("mmproj vision encoder not loaded in model_dir")?
             .image_max_tokens as u32;
         let key = VisionCacheKey {
-            content_hash: fnv1a_64_bytes(bytes),
+            content_hash: hash_bytes_128(bytes),
             is_video: false,
             param0: max_toks,
             param1: 0,
@@ -1591,8 +1664,13 @@ impl GlimmerEngine {
             .image_max_tokens;
         let capped = max_tokens.clamp(64, vis_max);
         let use_pair = temporal_pair && prev_rgb.is_some_and(|p| p.len() == raw_rgb.len());
+        let pair_prev = if use_pair { prev_rgb } else { None };
+        let cur_h128 = hash_bytes_128(raw_rgb);
+        let prev_h128 = pair_prev.map(hash_bytes_128).unwrap_or(0);
         let key = VisionCacheKey {
-            content_hash,
+            content_hash: compute_media_identity(
+                use_pair, prev_h128, cur_h128, orig_w, orig_h, 0, 0, capped, 0,
+            ),
             is_video: use_pair,
             param0: capped as u32,
             param1: (orig_w & 0xFFFF) | ((orig_h & 0xFFFF) << 16),
@@ -1605,7 +1683,7 @@ impl GlimmerEngine {
         let vis = self.vision.as_ref().unwrap();
         let chunk = vis.encode_rgb_image_budget(
             raw_rgb,
-            prev_rgb,
+            pair_prev,
             orig_w,
             orig_h,
             content_hash,
@@ -1631,7 +1709,7 @@ impl GlimmerEngine {
     ) -> Result<Vec<EncodedMediaChunk>> {
         ensure!(self.vision.is_some(), "mmproj vision encoder not loaded in model_dir");
         let key = VisionCacheKey {
-            content_hash: fnv1a_64_bytes(bytes),
+            content_hash: hash_bytes_128(bytes),
             is_video: true,
             param0: max_frames as u32,
             param1: ((target_fps * 1000.0).round() as u32)
@@ -1675,7 +1753,7 @@ impl GlimmerEngine {
             .map(|v| v.image_max_tokens as u32)
             .unwrap_or(4096);
         let doc_key = PdfDocCacheKey {
-            pdf_hash: fnv1a_64_bytes(bytes),
+            pdf_hash: hash_bytes_128(bytes),
             max_pages: max_pages as u32,
             dpi,
             max_toks,
@@ -1697,7 +1775,9 @@ impl GlimmerEngine {
                 PdfPageRaw::RasterRgb { page, rgb, w, h, hash } => {
                     ensure!(self.vision.is_some(), "mmproj vision encoder not loaded for scanned PDF page {page}");
                     let key = VisionCacheKey {
-                        content_hash: hash,
+                        content_hash: compute_media_identity(
+                            false, 0, hash_bytes_128(&rgb), w, h, 0, 0, max_toks as usize, 0,
+                        ),
                         is_video: false,
                         param0: max_toks,
                         param1: (w & 0xFFFF) | ((dpi & 0xFFFF) << 16),
@@ -1744,7 +1824,9 @@ impl GlimmerEngine {
         for item in rx {
             let (raw_rgb, orig_w, orig_h, p_hash) = item?;
             let key = VisionCacheKey {
-                content_hash: p_hash,
+                content_hash: compute_media_identity(
+                    false, 0, hash_bytes_128(&raw_rgb), orig_w, orig_h, 0, 0, max_toks as usize, 0,
+                ),
                 is_video: false,
                 param0: max_toks,
                 param1: 0,
@@ -1776,17 +1858,19 @@ impl GlimmerEngine {
     }
 
     /// Replace every `<|patch|>` (`200092`) / `<|video|>` (`200091`) placeholder token in `raw_tokens`
-    /// with `chunk.n_tokens` deterministic synthetic vision IDs (`>= 0x8000_0000`) mapped to their
-    /// `[6656]` projected embeddings — giving automatic KV prefix reuse & DDR4 parking across turns!
-    pub fn expand_multimodal_tokens(
+    /// with `chunk.n_tokens` deterministic synthetic vision IDs (`>= 0x8000_0000`) mapped zero-copy to
+    /// `(Arc<Vec<f32>>, offset)` PLUS exact 128-bit `MediaSpanIdentity` spans for collision-free KV prefix reuse!
+    pub fn expand_multimodal_tokens_ex(
         raw_tokens: &[u32],
         chunks: &[EncodedMediaChunk],
-    ) -> Result<(Vec<u32>, HashMap<u32, Vec<f32>>)> {
+    ) -> Result<(Vec<u32>, VisionEmbeddingMap, Vec<MediaSpanIdentity>)> {
         if chunks.is_empty() {
-            return Ok((raw_tokens.to_vec(), HashMap::new()));
+            return Ok((raw_tokens.to_vec(), HashMap::new(), Vec::new()));
         }
-        let mut expanded = Vec::with_capacity(raw_tokens.len() + chunks.iter().map(|c| c.n_tokens).sum::<usize>());
-        let mut vision_map: HashMap<u32, Vec<f32>> = HashMap::new();
+        let mut expanded =
+            Vec::with_capacity(raw_tokens.len() + chunks.iter().map(|c| c.n_tokens).sum::<usize>());
+        let mut vision_map: VisionEmbeddingMap = HashMap::new();
+        let mut media_spans: Vec<MediaSpanIdentity> = Vec::with_capacity(chunks.len());
         let mut c_idx = 0usize;
 
         for &tok in raw_tokens {
@@ -1798,17 +1882,26 @@ impl GlimmerEngine {
                 );
                 let chunk = &chunks[c_idx];
                 c_idx += 1;
+                let start_pos = expanded.len();
                 let dim = chunk.embeddings.len() / chunk.n_tokens.max(1);
+                let id_lo = chunk.identity as u64;
+                let id_hi = (chunk.identity >> 64) as u64;
+                let seed32 = (id_lo as u32)
+                    ^ ((id_lo >> 32) as u32)
+                    ^ (id_hi as u32).rotate_left(7)
+                    ^ ((id_hi >> 32) as u32).rotate_left(19);
+                media_spans.push(MediaSpanIdentity {
+                    start_pos,
+                    n_tokens: chunk.n_tokens,
+                    identity: chunk.identity,
+                });
                 for i in 0..chunk.n_tokens {
                     let mut sid = 0x8000_0000u32
-                        | (((chunk.content_hash as u32)
-                            ^ (chunk.content_hash >> 32) as u32
-                            ^ (i as u32).wrapping_mul(0x9E37_79B1))
-                            & 0x7FFF_FFFF);
+                        | ((seed32 ^ (i as u32).wrapping_mul(0x9E37_79B1)) & 0x7FFF_FFFF);
                     while vision_map.contains_key(&sid) {
                         sid = 0x8000_0000u32 | (sid.wrapping_add(1) & 0x7FFF_FFFF);
                     }
-                    vision_map.insert(sid, chunk.embeddings[i * dim..(i + 1) * dim].to_vec());
+                    vision_map.insert(sid, (Arc::clone(&chunk.embeddings), i * dim));
                     expanded.push(sid);
                 }
             } else {
@@ -1821,7 +1914,15 @@ impl GlimmerEngine {
                 chunks.len()
             );
         }
-        Ok((expanded, vision_map))
+        Ok((expanded, vision_map, media_spans))
+    }
+
+    pub fn expand_multimodal_tokens(
+        raw_tokens: &[u32],
+        chunks: &[EncodedMediaChunk],
+    ) -> Result<(Vec<u32>, VisionEmbeddingMap)> {
+        let (expanded, vmap, _) = Self::expand_multimodal_tokens_ex(raw_tokens, chunks)?;
+        Ok((expanded, vmap))
     }
 
     /// Prefill `tokens` starting at `self.kv.seq_len()` in `ubatch` chunks, computing logits on final token.
@@ -1833,7 +1934,7 @@ impl GlimmerEngine {
     pub fn prefill_tokens_with_vision(
         &mut self,
         new_tokens: &[u32],
-        vision_map: Option<&HashMap<u32, Vec<f32>>>,
+        vision_map: Option<&VisionEmbeddingMap>,
         abl_on: bool,
         eval_abl_gate: bool,
         cancel: Option<&AtomicBool>,
@@ -1980,42 +2081,9 @@ impl GlimmerEngine {
         Ok(())
     }
 
-    fn apply_penalties_gpu(
-        &self,
-        logits_buf: &GpuBuf,
-        m: usize,
-        counts: &HashMap<u32, u32>,
-        params: &SampleParams,
-    ) -> Result<()> {
-        if !params.has_penalties() || counts.is_empty() {
-            return Ok(());
-        }
-        let n_pen = counts.len().min(16384);
-        let mut ids = Vec::with_capacity(n_pen);
-        let mut cnts = Vec::with_capacity(n_pen);
-        for (&id, &c) in counts.iter().take(n_pen) {
-            ids.push(self.weights.vocab_to_perm(id));
-            cnts.push(c);
-        }
-        let id_bytes = unsafe { std::slice::from_raw_parts(ids.as_ptr() as *const u8, n_pen * 4) };
-        let cnt_bytes = unsafe { std::slice::from_raw_parts(cnts.as_ptr() as *const u8, n_pen * 4) };
-        self.ws.d_pen_ids.copy_from_host(id_bytes, &self.stream)?;
-        self.ws.d_pen_counts.copy_from_host(cnt_bytes, &self.stream)?;
-        rt_apply_penalties(
-            &self.stream,
-            logits_buf,
-            &self.ws.d_pen_ids,
-            &self.ws.d_pen_counts,
-            n_pen as i32,
-            m as i32,
-            self.weights.hparams.vocab_size as i32,
-            params.presence_penalty,
-            params.frequency_penalty,
-            params.repetition_penalty,
-        )
-    }
-
-    /// Sample next token from `ws.logits` (supports GPU argmax, GPU Top-64, penalties, min_p, logit_bias, and JSON/Tool FSM!).
+    /// Sample next token from `ws.logits` using the unified exact sampler:
+    /// - Fast GPU argmax / GPU top-64 ONLY when no penalties, bias, active guards, logprobs, or `top_k == 0 / > 64`.
+    /// - Otherwise evaluates full unpermuted host logits so penalties, bias, and guards always apply BEFORE top-k truncation.
     fn sample_next_with_state(
         &mut self,
         params: &SampleParams,
@@ -2026,20 +2094,20 @@ impl GlimmerEngine {
     ) -> Result<u32> {
         let vocab = self.weights.hparams.vocab_size;
         let has_pen = params.has_penalties() && !counts.is_empty();
-        if has_pen {
-            self.apply_penalties_gpu(&self.ws.logits, 1, counts, params)?;
-        }
         let has_bias = logit_bias.is_some_and(|b| !b.is_empty());
         let need_mask = guards.is_some_and(|g| g.is_masking_active());
+        let need_full_host = has_pen
+            || has_bias
+            || need_mask
+            || (params.temperature > 0.0 && (params.top_k == 0 || params.top_k > 64));
 
-        if params.temperature <= 0.0 && !has_pen && !need_mask && !has_bias {
-            let mut id_bytes = [0u8; 4];
-            self.ws.d_argmax.copy_to_host(&mut id_bytes, &self.stream)?;
-            self.stream.sync()?;
-            return Ok(self.weights.perm_to_vocab(u32::from_le_bytes(id_bytes)));
-        }
-
-        if params.top_k <= 64 && !has_bias {
+        if !need_full_host {
+            if params.temperature <= 0.0 {
+                let mut id_bytes = [0u8; 4];
+                self.ws.d_argmax.copy_to_host(&mut id_bytes, &self.stream)?;
+                self.stream.sync()?;
+                return Ok(self.weights.perm_to_vocab(u32::from_le_bytes(id_bytes)));
+            }
             rt_batch_top64(
                 &self.stream,
                 &self.ws.logits,
@@ -2056,36 +2124,6 @@ impl GlimmerEngine {
             self.ws.d_top64_vals.copy_to_f32(&mut self.host_top64_vals[..64], &self.stream)?;
             self.stream.sync()?;
             self.unpermute_top64_ids(1);
-
-            if let Some(gd) = guards.filter(|g| g.is_masking_active()) {
-                let mut f_ids = Vec::with_capacity(64);
-                let mut f_vals = Vec::with_capacity(64);
-                for j in 0..64 {
-                    let tid = self.host_top64_ids[j];
-                    if gd.allows_token(tid, &self.tokenizer) {
-                        f_ids.push(tid);
-                        f_vals.push(self.host_top64_vals[j]);
-                    }
-                }
-                if !f_ids.is_empty() {
-                    if params.temperature <= 0.0 {
-                        return Ok(f_ids[0]);
-                    }
-                    let probs = build_target_dist_from_topk(
-                        &f_ids, &f_vals, params.temperature, params.top_k, params.min_p, params.top_p,
-                    );
-                    return Ok(sample_from_dist(&probs, rng_state));
-                }
-                // Rare fallback: scan full vocab row for highest-logit valid token!
-                self.ws.logits.copy_to_f32(&mut self.host_logits_buf, &self.stream)?;
-                self.stream.sync()?;
-                self.unpermute_host_logits_buf();
-                return Ok(pick_best_guarded_token(&self.host_logits_buf, gd, &self.tokenizer));
-            }
-
-            if params.temperature <= 0.0 {
-                return Ok(self.host_top64_ids[0]);
-            }
             let probs = build_target_dist_from_topk(
                 &self.host_top64_ids[..64],
                 &self.host_top64_vals[..64],
@@ -2100,41 +2138,14 @@ impl GlimmerEngine {
         self.ws.logits.copy_to_f32(&mut self.host_logits_buf, &self.stream)?;
         self.stream.sync()?;
         self.unpermute_host_logits_buf();
-        if let Some(lb) = logit_bias {
-            apply_logit_bias_row(&mut self.host_logits_buf, lb);
-        }
-        if let Some(gd) = guards.filter(|g| g.is_masking_active()) {
-            if params.temperature <= 0.0 {
-                return Ok(pick_best_guarded_token(&self.host_logits_buf, gd, &self.tokenizer));
-            }
-            let probs = build_target_dist_guarded(
-                &self.host_logits_buf,
-                params.temperature,
-                params.top_k,
-                params.min_p,
-                params.top_p,
-                gd,
-                &self.tokenizer,
-            );
-            return Ok(sample_from_dist(&probs, rng_state));
-        }
-        if params.temperature <= 0.0 {
-            let best = self
-                .host_logits_buf
-                .iter()
-                .enumerate()
-                .max_by(|a, b| a.1.total_cmp(b.1))
-                .map(|(i, _)| i as u32)
-                .unwrap_or(0);
-            return Ok(best);
-        }
-        Ok(sample_top_k_top_p(
-            &self.host_logits_buf,
-            params.temperature,
-            params.top_k,
-            params.min_p,
-            params.top_p,
+        Ok(sample_host_logits_row(
+            &mut self.host_logits_buf,
+            params,
             rng_state,
+            counts,
+            guards,
+            logit_bias,
+            &self.tokenizer,
         ))
     }
 
@@ -2157,7 +2168,7 @@ impl GlimmerEngine {
         block_table: &[i32],
         start_pos: usize,
         chunk_tokens: &[u32],
-        vision_map: Option<&HashMap<u32, Vec<f32>>>,
+        vision_map: Option<&VisionEmbeddingMap>,
         compute_logits: bool,
         record_taps: bool,
         df_slot: usize,
@@ -2443,65 +2454,54 @@ impl GlimmerEngine {
                 self.record_verify_paged(swa_slot, m, pos, false, abl_on, true)?;
             }
 
-            let has_pen = params.has_penalties() && !token_counts.is_empty();
-            if has_pen {
-                self.apply_penalties_gpu(&self.ws.logits_m16, m, token_counts, params)?;
-            }
-            let has_bias = logit_bias.is_some_and(|b| !b.is_empty());
-            let has_guards = guards.is_some_and(|g| g.has_any());
+            let need_full_host = needs_full_host_logits_multi(params, guards, logit_bias);
 
-            let (path, emitted_tokens) =
-                if params.temperature <= 0.0 && !has_pen && !has_guards && !has_bias && !params.want_logprobs {
-                    let mut argmax_bytes = [0u8; 64];
-                    self.ws.d_argmax_m16.copy_to_host(&mut argmax_bytes[..m * 4], &self.stream)?;
-                    self.stream.sync()?;
-                    let mut argmax_ids = [0u32; 16];
-                    for i in 0..m {
-                        let raw_id = u32::from_le_bytes(argmax_bytes[i * 4..(i + 1) * 4].try_into().unwrap());
-                        argmax_ids[i] = self.weights.perm_to_vocab(raw_id);
-                    }
-                    let mut path = Vec::with_capacity(m);
-                    let mut emitted = Vec::with_capacity(m);
-                    let mut cur = 0usize;
-                    loop {
-                        path.push(cur);
-                        let tid = argmax_ids[cur];
-                        emitted.push(tid);
-                        if let Some(&child) = tree.nodes[cur].children.iter().find(|&&c| tree.nodes[c].token == tid) {
-                            cur = child;
-                        } else {
-                            break;
-                        }
-                    }
-                    (path, emitted)
-                } else {
-                    let use_gpu_top64 = params.top_k <= 64 && !has_bias && !params.want_logprobs;
-                    if use_gpu_top64 {
-                        rt_batch_top64(
-                            &self.stream, &self.ws.logits_m16, m as i32, vocab as i32,
-                            &self.ws.d_top64_ids, &self.ws.d_top64_vals, &self.ws.ws_top64_tmp,
-                        )?;
-                        let id_bytes = unsafe {
-                            std::slice::from_raw_parts_mut(self.host_top64_ids.as_mut_ptr() as *mut u8, m * 64 * 4)
-                        };
-                        self.ws.d_top64_ids.copy_to_host(id_bytes, &self.stream)?;
-                        self.ws.d_top64_vals.copy_to_f32(&mut self.host_top64_vals[..m * 64], &self.stream)?;
-                        self.stream.sync()?;
-                        self.unpermute_top64_ids(m);
+            let (path, emitted_tokens) = if params.temperature <= 0.0 && !need_full_host {
+                let mut argmax_bytes = [0u8; 64];
+                self.ws.d_argmax_m16.copy_to_host(&mut argmax_bytes[..m * 4], &self.stream)?;
+                self.stream.sync()?;
+                let mut argmax_ids = [0u32; 16];
+                for i in 0..m {
+                    let raw_id = u32::from_le_bytes(argmax_bytes[i * 4..(i + 1) * 4].try_into().unwrap());
+                    argmax_ids[i] = self.weights.perm_to_vocab(raw_id);
+                }
+                let mut path = Vec::with_capacity(m);
+                let mut emitted = Vec::with_capacity(m);
+                let mut cur = 0usize;
+                loop {
+                    path.push(cur);
+                    let tid = argmax_ids[cur];
+                    emitted.push(tid);
+                    if let Some(&child) = tree.nodes[cur].children.iter().find(|&&c| tree.nodes[c].token == tid) {
+                        cur = child;
                     } else {
-                        self.ws.logits_m16.copy_to_f32(&mut self.host_logits_m16[..m * vocab], &self.stream)?;
-                        self.stream.sync()?;
-                        self.unpermute_host_logits_m16(m);
-                        if let Some(lb) = logit_bias {
-                            for i in 0..m {
-                                apply_logit_bias_row(&mut self.host_logits_m16[i * vocab..(i + 1) * vocab], lb);
-                            }
-                        }
+                        break;
                     }
-                    self.verify_tree_rows(
-                        0, &tree, params, rng_state, None, guards, logit_bias, use_gpu_top64, m,
-                    )?
-                };
+                }
+                (path, emitted)
+            } else {
+                let use_gpu_top64 = !need_full_host;
+                if use_gpu_top64 {
+                    rt_batch_top64(
+                        &self.stream, &self.ws.logits_m16, m as i32, vocab as i32,
+                        &self.ws.d_top64_ids, &self.ws.d_top64_vals, &self.ws.ws_top64_tmp,
+                    )?;
+                    let id_bytes = unsafe {
+                        std::slice::from_raw_parts_mut(self.host_top64_ids.as_mut_ptr() as *mut u8, m * 64 * 4)
+                    };
+                    self.ws.d_top64_ids.copy_to_host(id_bytes, &self.stream)?;
+                    self.ws.d_top64_vals.copy_to_f32(&mut self.host_top64_vals[..m * 64], &self.stream)?;
+                    self.stream.sync()?;
+                    self.unpermute_top64_ids(m);
+                } else {
+                    self.ws.logits_m16.copy_to_f32(&mut self.host_logits_m16[..m * vocab], &self.stream)?;
+                    self.stream.sync()?;
+                    self.unpermute_host_logits_m16(m);
+                }
+                self.verify_tree_rows(
+                    0, &tree, params, rng_state, token_counts, guards, logit_bias, use_gpu_top64,
+                )?
+            };
 
             let n_commit = path.len();
             let accept = n_commit - 1;
@@ -2536,6 +2536,7 @@ impl GlimmerEngine {
                 emitted_tokens,
                 emitted_logprobs,
                 n_committed_kv: n_commit,
+                n_written_kv: m,
                 drafted: m - 1,
                 accepted: accept,
                 draft_ms,
@@ -2605,16 +2606,11 @@ impl GlimmerEngine {
             self.record_verify_paged(swa_slot, m, pos, false, abl_on, false)?;
         }
 
-        let has_pen = params.has_penalties() && !token_counts.is_empty();
-        if has_pen {
-            self.apply_penalties_gpu(&self.ws.logits_m16, m, token_counts, params)?;
-        }
-        let has_bias = logit_bias.is_some_and(|b| !b.is_empty());
-        let has_guards = guards.is_some_and(|g| g.has_any());
+        let need_full_host = needs_full_host_logits_multi(params, guards, logit_bias);
 
         let mut accept = 0usize;
         let bonus: u32;
-        if params.temperature <= 0.0 && !has_pen && !has_guards && !has_bias && !params.want_logprobs {
+        if params.temperature <= 0.0 && !need_full_host {
             let mut argmax_bytes = [0u8; 64];
             self.ws.d_argmax_m16.copy_to_host(&mut argmax_bytes[..m * 4], &self.stream)?;
             self.stream.sync()?;
@@ -2631,7 +2627,7 @@ impl GlimmerEngine {
             }
             bonus = chosen;
         } else {
-            let use_gpu_top64 = params.top_k <= 64 && !has_bias && !params.want_logprobs;
+            let use_gpu_top64 = !need_full_host;
             if use_gpu_top64 {
                 rt_batch_top64(
                     &self.stream, &self.ws.logits_m16, m as i32, vocab as i32,
@@ -2648,11 +2644,6 @@ impl GlimmerEngine {
                 self.ws.logits_m16.copy_to_f32(&mut self.host_logits_m16[..m * vocab], &self.stream)?;
                 self.stream.sync()?;
                 self.unpermute_host_logits_m16(m);
-                if let Some(lb) = logit_bias {
-                    for i in 0..m {
-                        apply_logit_bias_row(&mut self.host_logits_m16[i * vocab..(i + 1) * vocab], lb);
-                    }
-                }
             }
 
             let (acc, bon) = self.verify_sequence_rows(
@@ -2661,11 +2652,10 @@ impl GlimmerEngine {
                 &proposals,
                 params,
                 rng_state,
-                None,
+                token_counts,
                 guards,
                 logit_bias,
                 use_gpu_top64,
-                m,
             )?;
             accept = acc;
             bonus = bon;
@@ -2705,6 +2695,7 @@ impl GlimmerEngine {
             emitted_tokens,
             emitted_logprobs,
             n_committed_kv: n_commit,
+            n_written_kv: m,
             drafted: proposals.len(),
             accepted: accept,
             draft_ms,
@@ -2859,9 +2850,7 @@ impl GlimmerEngine {
             }
 
             let any_full_logits = (0..b).any(|s| {
-                params_list[s].top_k > 64
-                    || params_list[s].want_logprobs
-                    || logit_biases[s].is_some_and(|lb| !lb.is_empty())
+                needs_full_host_logits_multi(&params_list[s], guards_list[s], logit_biases[s])
             });
             if any_full_logits {
                 self.ws.logits_m16.copy_to_f32(&mut self.host_logits_m16[..total_rows * vocab], &self.stream)?;
@@ -2884,25 +2873,15 @@ impl GlimmerEngine {
                 let r0 = row_offsets[s];
                 let len_s = trees[s].nodes.len();
                 let use_top64_s = !any_full_logits;
-                if !use_top64_s {
-                    let p = &params_list[s];
-                    let counts = counts_list[s];
-                    for j in 0..len_s {
-                        let row = &mut self.host_logits_m16[(r0 + j) * vocab..(r0 + j + 1) * vocab];
-                        if p.has_penalties() { apply_penalties_row(row, counts, p); }
-                        if let Some(lb) = logit_biases[s] { apply_logit_bias_row(row, lb); }
-                    }
-                }
                 let (path, emitted_tokens) = self.verify_tree_rows(
                     r0,
                     &trees[s],
                     &params_list[s],
                     &mut rng_states[s],
-                    if use_top64_s { Some(counts_list[s]) } else { None },
+                    counts_list[s],
                     guards_list[s],
                     logit_biases[s],
                     use_top64_s,
-                    total_rows,
                 )?;
                 let n_commit = path.len();
                 let accept = n_commit - 1;
@@ -2928,6 +2907,7 @@ impl GlimmerEngine {
                     emitted_tokens,
                     emitted_logprobs,
                     n_committed_kv: n_commit,
+                    n_written_kv: len_s,
                     drafted: len_s - 1,
                     accepted: accept,
                     draft_ms: draft_ms_per,
@@ -3061,11 +3041,9 @@ impl GlimmerEngine {
             self.record_batched_decode_forward(total_rows, max_bt_len, abl_on, use_tc_v2, true, false)?;
         }
 
-        // 3. Read back Top-64 for all `total_rows` (and full logits only if any seq needs top_k > 64, logit_bias, or logprobs)
+        // 3. Read back Top-64 for all `total_rows` ONLY when no sequence needs full host logits
         let any_full_logits = (0..b).any(|s| {
-            params_list[s].top_k > 64
-                || params_list[s].want_logprobs
-                || logit_biases[s].is_some_and(|lb| !lb.is_empty())
+            needs_full_host_logits_multi(&params_list[s], guards_list[s], logit_biases[s])
         });
         if any_full_logits {
             self.ws.logits_m16.copy_to_f32(&mut self.host_logits_m16[..total_rows * vocab], &self.stream)?;
@@ -3089,31 +3067,16 @@ impl GlimmerEngine {
             let r0 = row_offsets[s];
             let m_s = row_lens[s];
             let use_top64_s = !any_full_logits;
-            if !use_top64_s {
-                // Apply per-seq penalties + logit_bias directly on CPU rows `r0..r0+m_s`
-                let p = &params_list[s];
-                let counts = counts_list[s];
-                for j in 0..m_s {
-                    let row = &mut self.host_logits_m16[(r0 + j) * vocab..(r0 + j + 1) * vocab];
-                    if p.has_penalties() {
-                        apply_penalties_row(row, counts, p);
-                    }
-                    if let Some(lb) = logit_biases[s] {
-                        apply_logit_bias_row(row, lb);
-                    }
-                }
-            }
             let (accept, bonus) = self.verify_sequence_rows(
                 r0,
                 m_s,
                 &all_proposals[s],
                 &params_list[s],
                 &mut rng_states[s],
-                if use_top64_s { Some(counts_list[s]) } else { None },
+                counts_list[s],
                 guards_list[s],
                 logit_biases[s],
                 use_top64_s,
-                total_rows,
             )?;
 
             let n_commit = accept + 1;
@@ -3146,6 +3109,7 @@ impl GlimmerEngine {
                 emitted_tokens,
                 emitted_logprobs,
                 n_committed_kv: n_commit,
+                n_written_kv: m_s,
                 drafted: all_proposals[s].len(),
                 accepted: accept,
                 draft_ms: draft_ms_per,
@@ -3172,6 +3136,7 @@ impl GlimmerEngine {
 
     /// Exact 100% lossless DDTree verification (greedy exact match OR proven TVD=0 max-coupling sampling!).
     /// Returns `(winning_path_node_indices, emitted_tokens)`.
+    /// When `use_gpu_top64 == false`, evaluates full host logits with branch-local intra-step penalty updates!
     #[allow(clippy::too_many_arguments)]
     fn verify_tree_rows(
         &mut self,
@@ -3179,79 +3144,35 @@ impl GlimmerEngine {
         tree: &DraftTree,
         params: &SampleParams,
         rng_state: &mut u64,
-        cpu_penalties: Option<&HashMap<u32, u32>>,
+        token_counts: &HashMap<u32, u32>,
         guards: Option<&SamplingGuards>,
         logit_bias: Option<&HashMap<u32, f32>>,
         use_gpu_top64: bool,
-        total_rows_in_buf: usize,
     ) -> Result<(Vec<usize>, Vec<u32>)> {
         let vocab = self.weights.hparams.vocab_size;
-        let mut sim_gd = guards.cloned();
+        if !use_gpu_top64 {
+            return Ok(verify_tree_logits_exact(
+                &mut self.host_logits_m16[row_off * vocab..(row_off + tree.nodes.len()) * vocab],
+                vocab,
+                tree,
+                params,
+                rng_state,
+                token_counts,
+                guards,
+                logit_bias,
+                &self.tokenizer,
+            ));
+        }
+
+        // Fast GPU top-64 path: guaranteed no penalties, no guards, no logit_bias, and 1 <= top_k <= 64!
         let mut path = Vec::with_capacity(tree.nodes.len());
         let mut emitted = Vec::with_capacity(tree.nodes.len());
         let mut cur = 0usize;
-        let mut full_copied = !use_gpu_top64;
-
         loop {
             path.push(cur);
             let r = row_off + cur;
-            let masking = sim_gd.as_ref().is_some_and(|g| g.is_masking_active());
-
             if params.temperature <= 0.0 {
-                let tid = if use_gpu_top64 {
-                    let mut cands: Vec<(u32, f32)> = Vec::with_capacity(64);
-                    for j in 0..64 {
-                        let cand = self.host_top64_ids[r * 64 + j];
-                        if masking && !sim_gd.as_ref().unwrap().allows_token(cand, &self.tokenizer) {
-                            continue;
-                        }
-                        let mut v = self.host_top64_vals[r * 64 + j];
-                        if let Some(counts) = cpu_penalties {
-                            if params.has_penalties() {
-                                if let Some(&cnt) = counts.get(&cand) {
-                                    if params.repetition_penalty != 1.0 && params.repetition_penalty > 0.0 {
-                                        v = if v > 0.0 { v / params.repetition_penalty } else { v * params.repetition_penalty };
-                                    }
-                                    v -= params.presence_penalty + params.frequency_penalty * (cnt as f32);
-                                }
-                            }
-                        }
-                        cands.push((cand, v));
-                    }
-                    if cpu_penalties.is_some() && params.has_penalties() {
-                        cands.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
-                    }
-                    if let Some(&(best, _)) = cands.first() {
-                        best
-                    } else {
-                        if !full_copied {
-                            self.ws.logits_m16.copy_to_f32(&mut self.host_logits_m16[..total_rows_in_buf * vocab], &self.stream)?;
-                            self.stream.sync()?;
-                            self.unpermute_host_logits_m16(total_rows_in_buf);
-                            full_copied = true;
-                        }
-                        let row = &mut self.host_logits_m16[r * vocab..(r + 1) * vocab];
-                        if let Some(counts) = cpu_penalties {
-                            if params.has_penalties() { apply_penalties_row(row, counts, params); }
-                        }
-                        if let Some(lb) = logit_bias { apply_logit_bias_row(row, lb); }
-                        pick_best_guarded_token(row, sim_gd.as_ref().unwrap(), &self.tokenizer)
-                    }
-                } else {
-                    let row = &self.host_logits_m16[r * vocab..(r + 1) * vocab];
-                    if masking {
-                        pick_best_guarded_token(row, sim_gd.as_ref().unwrap(), &self.tokenizer)
-                    } else {
-                        row.iter()
-                            .enumerate()
-                            .max_by(|a, b| a.1.total_cmp(b.1))
-                            .map(|(idx, _)| idx as u32)
-                            .unwrap_or(0)
-                    }
-                };
-                if let Some(ref mut gd) = sim_gd {
-                    gd.commit_token(tid, &self.tokenizer);
-                }
+                let tid = self.host_top64_ids[r * 64];
                 emitted.push(tid);
                 if let Some(&child) = tree.nodes[cur].children.iter().find(|&&c| tree.nodes[c].token == tid) {
                     cur = child;
@@ -3259,137 +3180,19 @@ impl GlimmerEngine {
                     break;
                 }
             } else {
-                // Exact post-filter target distribution p_dist (sum = 1.0)
-                let p_dist = if use_gpu_top64 {
-                    let mut cands: Vec<(u32, f32)> = Vec::with_capacity(64);
-                    for j in 0..64 {
-                        let cand = self.host_top64_ids[r * 64 + j];
-                        if masking && !sim_gd.as_ref().unwrap().allows_token(cand, &self.tokenizer) {
-                            continue;
-                        }
-                        let mut v = self.host_top64_vals[r * 64 + j];
-                        if let Some(counts) = cpu_penalties {
-                            if params.has_penalties() {
-                                if let Some(&cnt) = counts.get(&cand) {
-                                    if params.repetition_penalty != 1.0 && params.repetition_penalty > 0.0 {
-                                        v = if v > 0.0 { v / params.repetition_penalty } else { v * params.repetition_penalty };
-                                    }
-                                    v -= params.presence_penalty + params.frequency_penalty * (cnt as f32);
-                                }
-                            }
-                        }
-                        cands.push((cand, v));
-                    }
-                    if cpu_penalties.is_some() && params.has_penalties() {
-                        cands.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
-                    }
-                    if cands.is_empty() && masking {
-                        if !full_copied {
-                            self.ws.logits_m16.copy_to_f32(&mut self.host_logits_m16[..total_rows_in_buf * vocab], &self.stream)?;
-                            self.stream.sync()?;
-                            self.unpermute_host_logits_m16(total_rows_in_buf);
-                            full_copied = true;
-                        }
-                        let row = &mut self.host_logits_m16[r * vocab..(r + 1) * vocab];
-                        if let Some(counts) = cpu_penalties {
-                            if params.has_penalties() { apply_penalties_row(row, counts, params); }
-                        }
-                        if let Some(lb) = logit_bias { apply_logit_bias_row(row, lb); }
-                        let best = pick_best_guarded_token(row, sim_gd.as_ref().unwrap(), &self.tokenizer);
-                        vec![(best, 1.0)]
-                    } else {
-                        let f_ids: Vec<u32> = cands.iter().map(|(id, _)| *id).collect();
-                        let f_vals: Vec<f32> = cands.iter().map(|(_, v)| *v).collect();
-                        build_target_dist_from_topk(
-                            &f_ids, &f_vals, params.temperature, params.top_k, params.min_p, params.top_p,
-                        )
-                    }
+                let p_dist = build_target_dist_from_topk(
+                    &self.host_top64_ids[r * 64..(r + 1) * 64],
+                    &self.host_top64_vals[r * 64..(r + 1) * 64],
+                    params.temperature,
+                    params.top_k,
+                    params.min_p,
+                    params.top_p,
+                );
+                let (tok, next_child) = verify_tree_step_stochastic(&p_dist, tree, cur, rng_state);
+                emitted.push(tok);
+                if let Some(child) = next_child {
+                    cur = child;
                 } else {
-                    let row = &self.host_logits_m16[r * vocab..(r + 1) * vocab];
-                    if masking {
-                        build_target_dist_guarded(
-                            row, params.temperature, params.top_k, params.min_p, params.top_p,
-                            sim_gd.as_ref().unwrap(), &self.tokenizer,
-                        )
-                    } else {
-                        build_target_dist(row, params.temperature, params.top_k, params.min_p, params.top_p)
-                    }
-                };
-
-                let children = &tree.nodes[cur].children;
-                if children.is_empty() {
-                    let bonus = sample_from_dist(&p_dist, rng_state);
-                    if let Some(ref mut gd) = sim_gd { gd.commit_token(bonus, &self.tokenizer); }
-                    emitted.push(bonus);
-                    break;
-                }
-
-                // Exact TVD=0 Multi-Child Max-Coupling:
-                // Children tokens C = {x_1..x_k} were placed deterministically by drafter independent of u ~ U[0,1).
-                // Accept child x_j with exact probability p(x_j); on reject sample from p restricted to V \ C!
-                let mut child_ps = [0.0f32; 16];
-                let mut sum_c = 0.0f32;
-                let mut last_pos_child: Option<usize> = None;
-                for (ci, &c_idx) in children.iter().enumerate() {
-                    let c_tok = tree.nodes[c_idx].token;
-                    let p_c = p_dist.iter().find(|(id, _)| *id == c_tok).map(|(_, p)| *p).unwrap_or(0.0);
-                    child_ps[ci] = p_c;
-                    sum_c += p_c;
-                    if p_c > 0.0 {
-                        last_pos_child = Some(c_idx);
-                    }
-                }
-                let u = xorshift64(rng_state) as f32;
-                if u < sum_c {
-                    let mut rem_u = u;
-                    let mut picked = last_pos_child.unwrap_or(children[0]);
-                    for (ci, &c_idx) in children.iter().enumerate() {
-                        rem_u -= child_ps[ci];
-                        if rem_u < 0.0 {
-                            picked = c_idx;
-                            break;
-                        }
-                    }
-                    let tok = tree.nodes[picked].token;
-                    if let Some(ref mut gd) = sim_gd { gd.commit_token(tok, &self.tokenizer); }
-                    emitted.push(tok);
-                    cur = picked;
-                    continue;
-                }
-
-                // Reject all children -> sample bonus from residual support V \ C
-                let mut rem_dist: Vec<(u32, f32)> = Vec::with_capacity(p_dist.len());
-                let mut rem_sum = 0.0f32;
-                for &(id, p) in &p_dist {
-                    if !children.iter().any(|&c| tree.nodes[c].token == id) {
-                        rem_dist.push((id, p));
-                        rem_sum += p;
-                    }
-                }
-                if rem_sum > 1e-12 && !rem_dist.is_empty() {
-                    let mut r_u = (xorshift64(rng_state) as f32) * rem_sum;
-                    let mut bonus = rem_dist[0].0;
-                    for &(id, w) in &rem_dist {
-                        r_u -= w;
-                        if r_u <= 0.0 {
-                            bonus = id;
-                            break;
-                        }
-                    }
-                    if let Some(ref mut gd) = sim_gd { gd.commit_token(bonus, &self.tokenizer); }
-                    emitted.push(bonus);
-                    break;
-                } else if let Some(c_idx) = last_pos_child {
-                    // Numerical rounding edge: children covered 100% of p_dist support
-                    let tok = tree.nodes[c_idx].token;
-                    if let Some(ref mut gd) = sim_gd { gd.commit_token(tok, &self.tokenizer); }
-                    emitted.push(tok);
-                    cur = c_idx;
-                    continue;
-                } else {
-                    let bonus = sample_from_dist(&p_dist, rng_state);
-                    if let Some(ref mut gd) = sim_gd { gd.commit_token(bonus, &self.tokenizer); }
-                    emitted.push(bonus);
                     break;
                 }
             }
@@ -3398,6 +3201,7 @@ impl GlimmerEngine {
     }
 
     /// Shared lossless verification over rows `row_off .. row_off + m` of `host_top64_*` / `host_logits_m16`.
+    /// When `use_gpu_top64 == false`, evaluates full host logits with intra-step penalty updates!
     #[allow(clippy::too_many_arguments)]
     fn verify_sequence_rows(
         &mut self,
@@ -3406,145 +3210,49 @@ impl GlimmerEngine {
         proposals: &[crate::dflash::DraftProposal],
         params: &SampleParams,
         rng_state: &mut u64,
-        cpu_penalties: Option<&HashMap<u32, u32>>,
+        token_counts: &HashMap<u32, u32>,
         guards: Option<&SamplingGuards>,
         logit_bias: Option<&HashMap<u32, f32>>,
         use_gpu_top64: bool,
-        total_rows_in_buf: usize,
     ) -> Result<(usize, u32)> {
         let vocab = self.weights.hparams.vocab_size;
-        let mut sim_gd = guards.cloned();
+        if !use_gpu_top64 {
+            return Ok(verify_sequence_logits_exact(
+                &mut self.host_logits_m16[row_off * vocab..(row_off + m) * vocab],
+                vocab,
+                m,
+                proposals,
+                params,
+                rng_state,
+                token_counts,
+                guards,
+                logit_bias,
+                &self.tokenizer,
+            ));
+        }
+
+        // Fast GPU top-64 path: guaranteed no penalties, no guards, no logit_bias, and 1 <= top_k <= 64!
         let mut accept = 0usize;
         let mut chosen = 0u32;
-
         for i in 0..m {
             let r = row_off + i;
-            let masking = sim_gd.as_ref().is_some_and(|g| g.is_masking_active());
             if params.temperature <= 0.0 {
-                let tid = if use_gpu_top64 {
-                    let mut cands: Vec<(u32, f32)> = Vec::with_capacity(64);
-                    for j in 0..64 {
-                        let cand = self.host_top64_ids[r * 64 + j];
-                        if masking && !sim_gd.as_ref().unwrap().allows_token(cand, &self.tokenizer) {
-                            continue;
-                        }
-                        let mut v = self.host_top64_vals[r * 64 + j];
-                        if let Some(counts) = cpu_penalties {
-                            if params.has_penalties() {
-                                if let Some(&cnt) = counts.get(&cand) {
-                                    if params.repetition_penalty != 1.0 && params.repetition_penalty > 0.0 {
-                                        v = if v > 0.0 { v / params.repetition_penalty } else { v * params.repetition_penalty };
-                                    }
-                                    v -= params.presence_penalty + params.frequency_penalty * (cnt as f32);
-                                }
-                            }
-                        }
-                        cands.push((cand, v));
-                    }
-                    if cpu_penalties.is_some() && params.has_penalties() {
-                        cands.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
-                    }
-                    if let Some(&(best, _)) = cands.first() {
-                        best
-                    } else {
-                        self.ws.logits_m16.copy_to_f32(&mut self.host_logits_m16[..total_rows_in_buf * vocab], &self.stream)?;
-                        self.stream.sync()?;
-                        self.unpermute_host_logits_m16(total_rows_in_buf);
-                        let row = &mut self.host_logits_m16[r * vocab..(r + 1) * vocab];
-                        if let Some(counts) = cpu_penalties {
-                            if params.has_penalties() {
-                                apply_penalties_row(row, counts, params);
-                            }
-                        }
-                        if let Some(lb) = logit_bias {
-                            apply_logit_bias_row(row, lb);
-                        }
-                        pick_best_guarded_token(row, sim_gd.as_ref().unwrap(), &self.tokenizer)
-                    }
-                } else {
-                    let row = &self.host_logits_m16[r * vocab..(r + 1) * vocab];
-                    if masking {
-                        pick_best_guarded_token(row, sim_gd.as_ref().unwrap(), &self.tokenizer)
-                    } else {
-                        row.iter()
-                            .enumerate()
-                            .max_by(|a, b| a.1.total_cmp(b.1))
-                            .map(|(idx, _)| idx as u32)
-                            .unwrap_or(0)
-                    }
-                };
+                let tid = self.host_top64_ids[r * 64];
                 chosen = tid;
-                if let Some(ref mut gd) = sim_gd {
-                    gd.commit_token(tid, &self.tokenizer);
-                }
                 if i < proposals.len() && tid == proposals[i].token {
                     accept += 1;
                 } else {
                     break;
                 }
             } else {
-                let p_dist = if use_gpu_top64 {
-                    let mut cands: Vec<(u32, f32)> = Vec::with_capacity(64);
-                    for j in 0..64 {
-                        let cand = self.host_top64_ids[r * 64 + j];
-                        if masking && !sim_gd.as_ref().unwrap().allows_token(cand, &self.tokenizer) {
-                            continue;
-                        }
-                        let mut v = self.host_top64_vals[r * 64 + j];
-                        if let Some(counts) = cpu_penalties {
-                            if params.has_penalties() {
-                                if let Some(&cnt) = counts.get(&cand) {
-                                    if params.repetition_penalty != 1.0 && params.repetition_penalty > 0.0 {
-                                        v = if v > 0.0 { v / params.repetition_penalty } else { v * params.repetition_penalty };
-                                    }
-                                    v -= params.presence_penalty + params.frequency_penalty * (cnt as f32);
-                                }
-                            }
-                        }
-                        cands.push((cand, v));
-                    }
-                    if cpu_penalties.is_some() && params.has_penalties() {
-                        cands.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
-                    }
-                    if cands.is_empty() && masking {
-                        self.ws.logits_m16.copy_to_f32(&mut self.host_logits_m16[..total_rows_in_buf * vocab], &self.stream)?;
-                        self.stream.sync()?;
-                        self.unpermute_host_logits_m16(total_rows_in_buf);
-                        let row = &mut self.host_logits_m16[r * vocab..(r + 1) * vocab];
-                        if let Some(counts) = cpu_penalties {
-                            if params.has_penalties() {
-                                apply_penalties_row(row, counts, params);
-                            }
-                        }
-                        if let Some(lb) = logit_bias {
-                            apply_logit_bias_row(row, lb);
-                        }
-                        let best = pick_best_guarded_token(row, sim_gd.as_ref().unwrap(), &self.tokenizer);
-                        vec![(best, 1.0)]
-                    } else {
-                        let f_ids: Vec<u32> = cands.iter().map(|(id, _)| *id).collect();
-                        let f_vals: Vec<f32> = cands.iter().map(|(_, v)| *v).collect();
-                        build_target_dist_from_topk(
-                            &f_ids, &f_vals, params.temperature, params.top_k, params.min_p, params.top_p,
-                        )
-                    }
-                } else {
-                    let row = &self.host_logits_m16[r * vocab..(r + 1) * vocab];
-                    if masking {
-                        build_target_dist_guarded(
-                            row,
-                            params.temperature,
-                            params.top_k,
-                            params.min_p,
-                            params.top_p,
-                            sim_gd.as_ref().unwrap(),
-                            &self.tokenizer,
-                        )
-                    } else {
-                        build_target_dist(row, params.temperature, params.top_k, params.min_p, params.top_p)
-                    }
-                };
-
+                let p_dist = build_target_dist_from_topk(
+                    &self.host_top64_ids[r * 64..(r + 1) * 64],
+                    &self.host_top64_vals[r * 64..(r + 1) * 64],
+                    params.temperature,
+                    params.top_k,
+                    params.min_p,
+                    params.top_p,
+                );
                 if i < proposals.len() {
                     let prop = &proposals[i];
                     let d_tok = prop.token;
@@ -3552,22 +3260,13 @@ impl GlimmerEngine {
                     let q_d = prop.q_prob(d_tok);
                     let accept_prob = if q_d > 0.0 { (p_d / q_d).min(1.0) } else { 0.0 };
                     if (xorshift64(rng_state) as f32) < accept_prob {
-                        if let Some(ref mut gd) = sim_gd {
-                            gd.commit_token(d_tok, &self.tokenizer);
-                        }
                         accept += 1;
                         continue;
                     }
                     chosen = sample_residual_dist(&p_dist, prop, rng_state);
-                    if let Some(ref mut gd) = sim_gd {
-                        gd.commit_token(chosen, &self.tokenizer);
-                    }
                     break;
                 } else {
                     chosen = sample_from_dist(&p_dist, rng_state);
-                    if let Some(ref mut gd) = sim_gd {
-                        gd.commit_token(chosen, &self.tokenizer);
-                    }
                 }
             }
         }
@@ -3587,48 +3286,18 @@ impl GlimmerEngine {
             let tok = self.sample_next_with_state(params, rng_state, counts, guards, logit_bias)?;
             return Ok((tok, None));
         }
-        let has_pen = params.has_penalties() && !counts.is_empty();
-        if has_pen {
-            self.apply_penalties_gpu(&self.ws.logits, 1, counts, params)?;
-        }
         self.ws.logits.copy_to_f32(&mut self.host_logits_buf, &self.stream)?;
         self.stream.sync()?;
         self.unpermute_host_logits_buf();
-        if let Some(lb) = logit_bias {
-            apply_logit_bias_row(&mut self.host_logits_buf, lb);
-        }
-        let tok = if let Some(gd) = guards.filter(|g| g.is_masking_active()) {
-            if params.temperature <= 0.0 {
-                pick_best_guarded_token(&self.host_logits_buf, gd, &self.tokenizer)
-            } else {
-                let probs = build_target_dist_guarded(
-                    &self.host_logits_buf,
-                    params.temperature,
-                    params.top_k,
-                    params.min_p,
-                    params.top_p,
-                    gd,
-                    &self.tokenizer,
-                );
-                sample_from_dist(&probs, rng_state)
-            }
-        } else if params.temperature <= 0.0 {
-            self.host_logits_buf
-                .iter()
-                .enumerate()
-                .max_by(|a, b| a.1.total_cmp(b.1))
-                .map(|(i, _)| i as u32)
-                .unwrap_or(0)
-        } else {
-            sample_top_k_top_p(
-                &self.host_logits_buf,
-                params.temperature,
-                params.top_k,
-                params.min_p,
-                params.top_p,
-                rng_state,
-            )
-        };
+        let tok = sample_host_logits_row(
+            &mut self.host_logits_buf,
+            params,
+            rng_state,
+            counts,
+            guards,
+            logit_bias,
+            &self.tokenizer,
+        );
         let lp = compute_token_logprob(&self.host_logits_buf, tok, params.top_logprobs, &self.tokenizer);
         Ok((tok, Some(lp)))
     }
@@ -3850,17 +3519,23 @@ impl GlimmerEngine {
 
         let mut full_logits_copied = false;
 
-        // 4. Sample each sequence row independently (applying per-seq penalties + logit_bias + JSON/Tool FSM + min_p/top_k/top_p + optional logprobs!)
+        // 4. Sample each sequence row independently using unified exact semantics!
         let mut out = Vec::with_capacity(b);
         for i in 0..b {
             let p = &params_list[i];
             let counts = counts_list[i];
             let gd = guards_list[i];
             let lb = logit_biases[i];
+            let has_pen = p.has_penalties() && !counts.is_empty();
             let has_bias = lb.is_some_and(|m| !m.is_empty());
             let masking = gd.is_some_and(|g| g.is_masking_active());
+            let need_full = p.want_logprobs
+                || has_bias
+                || masking
+                || has_pen
+                || (p.temperature > 0.0 && (p.top_k == 0 || p.top_k > 64));
 
-            if has_bias || p.top_k > 64 || p.want_logprobs {
+            if need_full {
                 if !full_logits_copied {
                     self.ws.logits_m16.copy_to_f32(&mut self.host_logits_m16[..b * vocab], &self.stream)?;
                     self.stream.sync()?;
@@ -3868,30 +3543,7 @@ impl GlimmerEngine {
                     full_logits_copied = true;
                 }
                 let row = &mut self.host_logits_m16[i * vocab..(i + 1) * vocab];
-                if p.has_penalties() {
-                    apply_penalties_row(row, counts, p);
-                }
-                if let Some(bias_map) = lb {
-                    apply_logit_bias_row(row, bias_map);
-                }
-                let tok = if masking {
-                    if p.temperature <= 0.0 {
-                        pick_best_guarded_token(row, gd.unwrap(), &self.tokenizer)
-                    } else {
-                        let probs = build_target_dist_guarded(
-                            row, p.temperature, p.top_k, p.min_p, p.top_p, gd.unwrap(), &self.tokenizer,
-                        );
-                        sample_from_dist(&probs, &mut rng_states[i])
-                    }
-                } else if p.temperature <= 0.0 {
-                    row.iter()
-                        .enumerate()
-                        .max_by(|a, b| a.1.total_cmp(b.1))
-                        .map(|(idx, _)| idx as u32)
-                        .unwrap_or(0)
-                } else {
-                    sample_top_k_top_p(row, p.temperature, p.top_k, p.min_p, p.top_p, &mut rng_states[i])
-                };
+                let tok = sample_host_logits_row(row, p, &mut rng_states[i], counts, gd, lb, &self.tokenizer);
                 let lp = if p.want_logprobs {
                     Some(compute_token_logprob(row, tok, p.top_logprobs, &self.tokenizer))
                 } else {
@@ -3901,40 +3553,17 @@ impl GlimmerEngine {
                 continue;
             }
 
-            let mut cands: Vec<(u32, f32)> = Vec::with_capacity(64);
-            for j in 0..64 {
-                let tid = self.host_top64_ids[i * 64 + j];
-                if masking && !gd.unwrap().allows_token(tid, &self.tokenizer) {
-                    continue;
-                }
-                let mut v = self.host_top64_vals[i * 64 + j];
-                if p.has_penalties() {
-                    if let Some(&cnt) = counts.get(&tid) {
-                        if p.repetition_penalty != 1.0 && p.repetition_penalty > 0.0 {
-                            v = if v > 0.0 { v / p.repetition_penalty } else { v * p.repetition_penalty };
-                        }
-                        v -= p.presence_penalty + p.frequency_penalty * (cnt as f32);
-                    }
-                }
-                cands.push((tid, v));
-            }
-            if p.has_penalties() {
-                cands.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
-            }
-            let tok = if cands.is_empty() && masking {
-                if !full_logits_copied {
-                    self.ws.logits_m16.copy_to_f32(&mut self.host_logits_m16[..b * vocab], &self.stream)?;
-                    self.stream.sync()?;
-                    self.unpermute_host_logits_m16(b);
-                    full_logits_copied = true;
-                }
-                pick_best_guarded_token(&self.host_logits_m16[i * vocab..(i + 1) * vocab], gd.unwrap(), &self.tokenizer)
-            } else if p.temperature <= 0.0 {
-                cands[0].0
+            let tok = if p.temperature <= 0.0 {
+                self.host_top64_ids[i * 64]
             } else {
-                let ids: Vec<u32> = cands.iter().map(|(id, _)| *id).collect();
-                let vals: Vec<f32> = cands.iter().map(|(_, v)| *v).collect();
-                let probs = build_target_dist_from_topk(&ids, &vals, p.temperature, p.top_k, p.min_p, p.top_p);
+                let probs = build_target_dist_from_topk(
+                    &self.host_top64_ids[i * 64..(i + 1) * 64],
+                    &self.host_top64_vals[i * 64..(i + 1) * 64],
+                    p.temperature,
+                    p.top_k,
+                    p.min_p,
+                    p.top_p,
+                );
                 sample_from_dist(&probs, &mut rng_states[i])
             };
             out.push((tok, None));
@@ -3961,7 +3590,7 @@ impl GlimmerEngine {
         &mut self,
         slot_id: &str,
         prompt_tokens: &[u32],
-        vision_map: Option<&HashMap<u32, Vec<f32>>>,
+        vision_map: Option<&VisionEmbeddingMap>,
         params: &SampleParams,
         on_token: F,
     ) -> Result<(Vec<u32>, GenerationStats)>
@@ -3976,7 +3605,7 @@ impl GlimmerEngine {
         &mut self,
         slot_id: &str,
         prompt_tokens: &[u32],
-        vision_map: Option<&HashMap<u32, Vec<f32>>>,
+        vision_map: Option<&VisionEmbeddingMap>,
         params: &SampleParams,
         cancel: Option<&AtomicBool>,
         mut on_token: F,
@@ -4118,16 +3747,12 @@ impl GlimmerEngine {
                 let m = batch.len();
                 self.verify_batch(&batch, abl_active)?;
 
-                let has_pen = params.has_penalties() && !token_counts.is_empty();
-                if has_pen {
-                    self.apply_penalties_gpu(&self.ws.logits_m16, m, &token_counts, params)?;
-                }
-                let need_json = json_guard.is_some();
+                let need_full_host = needs_full_host_logits_multi(params, json_guard.as_ref(), None);
 
-                // 3. Exact lossless verification!
+                // 3. Exact lossless verification (shared with paged verify path)!
                 let mut accept = 0usize;
                 let bonus: u32;
-                if params.temperature <= 0.0 && !has_pen && !need_json {
+                if params.temperature <= 0.0 && !need_full_host {
                     self.ws.d_argmax_m16.copy_to_host(&mut argmax_bytes[..m * 4], &self.stream)?;
                     self.stream.sync()?;
                     let mut chosen = 0u32;
@@ -4143,7 +3768,7 @@ impl GlimmerEngine {
                     }
                     bonus = chosen;
                 } else {
-                    let use_gpu_top64 = params.top_k <= 64;
+                    let use_gpu_top64 = !need_full_host;
                     if use_gpu_top64 {
                         rt_batch_top64(
                             &self.stream,
@@ -4169,130 +3794,19 @@ impl GlimmerEngine {
                         self.stream.sync()?;
                         self.unpermute_host_logits_m16(m);
                     }
-
-                    let mut sim_jg = json_guard.clone();
-                    let mut chosen = 0u32;
-                    for i in 0..m {
-                        let masking = sim_jg.as_ref().is_some_and(|g| g.is_masking_active());
-                        if params.temperature <= 0.0 {
-                            // Greedy with penalties and/or JSON FSM masking
-                            let tid = if masking {
-                                let jg = sim_jg.as_ref().unwrap();
-                                let mut best = None;
-                                if use_gpu_top64 {
-                                    for j in 0..64 {
-                                        let cand = self.host_top64_ids[i * 64 + j];
-                                        if jg.allows_token(cand, &self.tokenizer) {
-                                            best = Some(cand);
-                                            break;
-                                        }
-                                    }
-                                }
-                                match best {
-                                    Some(c) => c,
-                                    None => {
-                                        self.ws.logits_m16.copy_to_f32(&mut self.host_logits_m16[..m * vocab], &self.stream)?;
-                                        self.stream.sync()?;
-                                        pick_best_guarded_token(
-                                            &self.host_logits_m16[i * vocab..(i + 1) * vocab],
-                                            jg,
-                                            &self.tokenizer,
-                                        )
-                                    }
-                                }
-                            } else if use_gpu_top64 {
-                                self.host_top64_ids[i * 64]
-                            } else {
-                                let row = &self.host_logits_m16[i * vocab..(i + 1) * vocab];
-                                row.iter()
-                                    .enumerate()
-                                    .max_by(|a, b| a.1.total_cmp(b.1))
-                                    .map(|(idx, _)| idx as u32)
-                                    .unwrap_or(0)
-                            };
-                            chosen = tid;
-                            if let Some(ref mut jg) = sim_jg {
-                                jg.commit_token(tid, &self.tokenizer);
-                            }
-                            if i < proposals.len() && tid == proposals[i].token {
-                                accept += 1;
-                            } else {
-                                break;
-                            }
-                        } else {
-                            // Stochastic temp > 0 with lossless speculative rejection sampling (+ optional JSON FSM!)
-                            let p_dist = if use_gpu_top64 {
-                                if masking {
-                                    let jg = sim_jg.as_ref().unwrap();
-                                    let mut f_ids = Vec::with_capacity(64);
-                                    let mut f_vals = Vec::with_capacity(64);
-                                    for j in 0..64 {
-                                        let cand = self.host_top64_ids[i * 64 + j];
-                                        if jg.allows_token(cand, &self.tokenizer) {
-                                            f_ids.push(cand);
-                                            f_vals.push(self.host_top64_vals[i * 64 + j]);
-                                        }
-                                    }
-                                    if f_ids.is_empty() {
-                                        self.ws.logits_m16.copy_to_f32(&mut self.host_logits_m16[..m * vocab], &self.stream)?;
-                                        self.stream.sync()?;
-                                        let best = pick_best_guarded_token(
-                                            &self.host_logits_m16[i * vocab..(i + 1) * vocab],
-                                            jg,
-                                            &self.tokenizer,
-                                        );
-                                        vec![(best, 1.0)]
-                                    } else {
-                                        build_target_dist_from_topk(
-                                            &f_ids, &f_vals, params.temperature, params.top_k, params.min_p, params.top_p,
-                                        )
-                                    }
-                                } else {
-                                    build_target_dist_from_topk(
-                                        &self.host_top64_ids[i * 64..(i + 1) * 64],
-                                        &self.host_top64_vals[i * 64..(i + 1) * 64],
-                                        params.temperature,
-                                        params.top_k,
-                                        params.min_p,
-                                        params.top_p,
-                                    )
-                                }
-                            } else {
-                                let row = &self.host_logits_m16[i * vocab..(i + 1) * vocab];
-                                build_target_dist(row, params.temperature, params.top_k, params.min_p, params.top_p)
-                            };
-
-                            if i < proposals.len() {
-                                let prop = &proposals[i];
-                                let d_tok = prop.token;
-                                let p_d = p_dist
-                                    .iter()
-                                    .find(|(id, _)| *id == d_tok)
-                                    .map(|(_, p)| *p)
-                                    .unwrap_or(0.0);
-                                let q_d = prop.q_prob(d_tok);
-                                let accept_prob = if q_d > 0.0 { (p_d / q_d).min(1.0) } else { 0.0 };
-                                if (xorshift64(&mut rng_state) as f32) < accept_prob {
-                                    if let Some(ref mut jg) = sim_jg {
-                                        jg.commit_token(d_tok, &self.tokenizer);
-                                    }
-                                    accept += 1;
-                                    continue;
-                                }
-                                chosen = sample_residual_dist(&p_dist, prop, &mut rng_state);
-                                if let Some(ref mut jg) = sim_jg {
-                                    jg.commit_token(chosen, &self.tokenizer);
-                                }
-                                break;
-                            } else {
-                                chosen = sample_from_dist(&p_dist, &mut rng_state);
-                                if let Some(ref mut jg) = sim_jg {
-                                    jg.commit_token(chosen, &self.tokenizer);
-                                }
-                            }
-                        }
-                    }
-                    bonus = chosen;
+                    let (acc, bon) = self.verify_sequence_rows(
+                        0,
+                        m,
+                        &proposals,
+                        params,
+                        &mut rng_state,
+                        &token_counts,
+                        json_guard.as_ref(),
+                        None,
+                        use_gpu_top64,
+                    )?;
+                    accept = acc;
+                    bonus = bon;
                 }
 
                 // 4. Commit [next_tok, drafts[0..accept]] to target KV + inject their residual taps into DFlash 2!
@@ -4701,6 +4215,342 @@ fn compute_token_logprob(
     }
 }
 
+#[inline]
+fn cmp_logit_desc_id_asc(a: &(u32, f32), b: &(u32, f32)) -> std::cmp::Ordering {
+    b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+}
+
+#[inline]
+fn argmax_smallest_idx(logits: &[f32]) -> u32 {
+    let mut best_id = 0u32;
+    let mut best_v = f32::NEG_INFINITY;
+    for (i, &v) in logits.iter().enumerate() {
+        if v > best_v {
+            best_v = v;
+            best_id = i as u32;
+        }
+    }
+    best_id
+}
+
+/// True when multi-token verification MUST copy full unpermuted host logits (so guards, penalties,
+/// intra-step branch-local penalty updates, bias, `top_k == 0 / > 64`, or logprobs are 100% exact).
+#[inline]
+fn needs_full_host_logits_multi(
+    params: &SampleParams,
+    guards: Option<&SamplingGuards>,
+    logit_bias: Option<&HashMap<u32, f32>>,
+) -> bool {
+    params.want_logprobs
+        || params.has_penalties()
+        || guards.is_some_and(|g| g.has_any())
+        || logit_bias.is_some_and(|b| !b.is_empty())
+        || (params.temperature > 0.0 && (params.top_k == 0 || params.top_k > 64))
+}
+
+fn sample_host_logits_row(
+    row: &mut [f32],
+    params: &SampleParams,
+    rng_state: &mut u64,
+    counts: &HashMap<u32, u32>,
+    guards: Option<&SamplingGuards>,
+    logit_bias: Option<&HashMap<u32, f32>>,
+    tok: &GlimmerTokenizer,
+) -> u32 {
+    if params.has_penalties() && !counts.is_empty() {
+        apply_penalties_row(row, counts, params);
+    }
+    if let Some(lb) = logit_bias {
+        apply_logit_bias_row(row, lb);
+    }
+    if let Some(gd) = guards.filter(|g| g.is_masking_active()) {
+        if params.temperature <= 0.0 {
+            pick_best_guarded_token(row, gd, tok)
+        } else {
+            let probs = build_target_dist_guarded(
+                row,
+                params.temperature,
+                params.top_k,
+                params.min_p,
+                params.top_p,
+                gd,
+                tok,
+            );
+            sample_from_dist(&probs, rng_state)
+        }
+    } else if params.temperature <= 0.0 {
+        argmax_smallest_idx(row)
+    } else {
+        sample_top_k_top_p(
+            row,
+            params.temperature,
+            params.top_k,
+            params.min_p,
+            params.top_p,
+            rng_state,
+        )
+    }
+}
+
+fn verify_tree_step_stochastic(
+    p_dist: &[(u32, f32)],
+    tree: &DraftTree,
+    cur: usize,
+    rng_state: &mut u64,
+) -> (u32, Option<usize>) {
+    let children = &tree.nodes[cur].children;
+    if children.is_empty() {
+        return (sample_from_dist(p_dist, rng_state), None);
+    }
+
+    // Exact TVD=0 Multi-Child Max-Coupling:
+    // Accept distinct child x_j with exact target probability p(x_j); on miss sample from p restricted to V \ C.
+    let mut child_ps = [0.0f32; 16];
+    let mut sum_c = 0.0f32;
+    let mut last_pos_child: Option<usize> = None;
+    for (ci, &c_idx) in children.iter().enumerate() {
+        let c_tok = tree.nodes[c_idx].token;
+        let p_c = p_dist.iter().find(|(id, _)| *id == c_tok).map(|(_, p)| *p).unwrap_or(0.0);
+        child_ps[ci] = p_c;
+        sum_c += p_c;
+        if p_c > 0.0 {
+            last_pos_child = Some(c_idx);
+        }
+    }
+    let u = xorshift64(rng_state) as f32;
+    if u < sum_c {
+        let mut rem_u = u;
+        let mut picked = last_pos_child.unwrap_or(children[0]);
+        for (ci, &c_idx) in children.iter().enumerate() {
+            rem_u -= child_ps[ci];
+            if rem_u < 0.0 {
+                picked = c_idx;
+                break;
+            }
+        }
+        return (tree.nodes[picked].token, Some(picked));
+    }
+
+    let mut rem_dist: Vec<(u32, f32)> = Vec::with_capacity(p_dist.len());
+    let mut rem_sum = 0.0f32;
+    for &(id, p) in p_dist {
+        if !children.iter().any(|&c| tree.nodes[c].token == id) {
+            rem_dist.push((id, p));
+            rem_sum += p;
+        }
+    }
+    if rem_sum > 1e-12 && !rem_dist.is_empty() {
+        let mut r_u = (xorshift64(rng_state) as f32) * rem_sum;
+        let mut bonus = rem_dist[0].0;
+        for &(id, w) in &rem_dist {
+            r_u -= w;
+            if r_u <= 0.0 {
+                bonus = id;
+                break;
+            }
+        }
+        (bonus, None)
+    } else if let Some(c_idx) = last_pos_child {
+        (tree.nodes[c_idx].token, Some(c_idx))
+    } else {
+        (sample_from_dist(p_dist, rng_state), None)
+    }
+}
+
+/// Pure exact host-logits DDTree verifier with intra-step branch-local penalty updates & guard transitions.
+/// Mutates visited rows in `logits_flat` in-place with the exact penalties + bias active at that depth.
+#[allow(clippy::too_many_arguments)]
+fn verify_tree_logits_exact(
+    logits_flat: &mut [f32],
+    vocab: usize,
+    tree: &DraftTree,
+    params: &SampleParams,
+    rng_state: &mut u64,
+    token_counts: &HashMap<u32, u32>,
+    guards: Option<&SamplingGuards>,
+    logit_bias: Option<&HashMap<u32, f32>>,
+    tok: &GlimmerTokenizer,
+) -> (Vec<usize>, Vec<u32>) {
+    let mut sim_gd = guards.cloned();
+    let mut local_counts: Option<HashMap<u32, u32>> = if params.has_penalties() {
+        Some(token_counts.clone())
+    } else {
+        None
+    };
+    let mut path = Vec::with_capacity(tree.nodes.len());
+    let mut emitted = Vec::with_capacity(tree.nodes.len());
+    let mut cur = 0usize;
+
+    loop {
+        path.push(cur);
+        let row = &mut logits_flat[cur * vocab..(cur + 1) * vocab];
+        if let Some(ref lc) = local_counts {
+            if !lc.is_empty() {
+                apply_penalties_row(row, lc, params);
+            }
+        }
+        if let Some(lb) = logit_bias {
+            apply_logit_bias_row(row, lb);
+        }
+        let masking = sim_gd.as_ref().is_some_and(|g| g.is_masking_active());
+
+        if params.temperature <= 0.0 {
+            let tid = if masking {
+                pick_best_guarded_token(row, sim_gd.as_ref().unwrap(), tok)
+            } else {
+                argmax_smallest_idx(row)
+            };
+            if let Some(ref mut gd) = sim_gd {
+                gd.commit_token(tid, tok);
+            }
+            if let Some(ref mut lc) = local_counts {
+                *lc.entry(tid).or_insert(0) += 1;
+            }
+            emitted.push(tid);
+            if let Some(&child) = tree.nodes[cur].children.iter().find(|&&c| tree.nodes[c].token == tid) {
+                cur = child;
+            } else {
+                break;
+            }
+        } else {
+            let p_dist = if masking {
+                build_target_dist_guarded(
+                    row,
+                    params.temperature,
+                    params.top_k,
+                    params.min_p,
+                    params.top_p,
+                    sim_gd.as_ref().unwrap(),
+                    tok,
+                )
+            } else {
+                build_target_dist(row, params.temperature, params.top_k, params.min_p, params.top_p)
+            };
+            let (tid, next_child) = verify_tree_step_stochastic(&p_dist, tree, cur, rng_state);
+            if let Some(ref mut gd) = sim_gd {
+                gd.commit_token(tid, tok);
+            }
+            if let Some(ref mut lc) = local_counts {
+                *lc.entry(tid).or_insert(0) += 1;
+            }
+            emitted.push(tid);
+            if let Some(child) = next_child {
+                cur = child;
+            } else {
+                break;
+            }
+        }
+    }
+    (path, emitted)
+}
+
+/// Pure exact host-logits linear-sequence verifier with intra-step penalty updates & guard transitions.
+/// Mutates visited rows in `logits_flat` in-place with the exact penalties + bias active at that step.
+#[allow(clippy::too_many_arguments)]
+fn verify_sequence_logits_exact(
+    logits_flat: &mut [f32],
+    vocab: usize,
+    m: usize,
+    proposals: &[crate::dflash::DraftProposal],
+    params: &SampleParams,
+    rng_state: &mut u64,
+    token_counts: &HashMap<u32, u32>,
+    guards: Option<&SamplingGuards>,
+    logit_bias: Option<&HashMap<u32, f32>>,
+    tok: &GlimmerTokenizer,
+) -> (usize, u32) {
+    let mut sim_gd = guards.cloned();
+    let mut local_counts: Option<HashMap<u32, u32>> = if params.has_penalties() {
+        Some(token_counts.clone())
+    } else {
+        None
+    };
+    let mut accept = 0usize;
+    let mut chosen = 0u32;
+
+    for i in 0..m {
+        let row = &mut logits_flat[i * vocab..(i + 1) * vocab];
+        if let Some(ref lc) = local_counts {
+            if !lc.is_empty() {
+                apply_penalties_row(row, lc, params);
+            }
+        }
+        if let Some(lb) = logit_bias {
+            apply_logit_bias_row(row, lb);
+        }
+        let masking = sim_gd.as_ref().is_some_and(|g| g.is_masking_active());
+
+        if params.temperature <= 0.0 {
+            let tid = if masking {
+                pick_best_guarded_token(row, sim_gd.as_ref().unwrap(), tok)
+            } else {
+                argmax_smallest_idx(row)
+            };
+            chosen = tid;
+            if let Some(ref mut gd) = sim_gd {
+                gd.commit_token(tid, tok);
+            }
+            if let Some(ref mut lc) = local_counts {
+                *lc.entry(tid).or_insert(0) += 1;
+            }
+            if i < proposals.len() && tid == proposals[i].token {
+                accept += 1;
+            } else {
+                break;
+            }
+        } else {
+            let p_dist = if masking {
+                build_target_dist_guarded(
+                    row,
+                    params.temperature,
+                    params.top_k,
+                    params.min_p,
+                    params.top_p,
+                    sim_gd.as_ref().unwrap(),
+                    tok,
+                )
+            } else {
+                build_target_dist(row, params.temperature, params.top_k, params.min_p, params.top_p)
+            };
+
+            if i < proposals.len() {
+                let prop = &proposals[i];
+                let d_tok = prop.token;
+                let p_d = p_dist.iter().find(|(id, _)| *id == d_tok).map(|(_, p)| *p).unwrap_or(0.0);
+                let q_d = prop.q_prob(d_tok);
+                let accept_prob = if q_d > 0.0 { (p_d / q_d).min(1.0) } else { 0.0 };
+                if (xorshift64(rng_state) as f32) < accept_prob {
+                    if let Some(ref mut gd) = sim_gd {
+                        gd.commit_token(d_tok, tok);
+                    }
+                    if let Some(ref mut lc) = local_counts {
+                        *lc.entry(d_tok).or_insert(0) += 1;
+                    }
+                    accept += 1;
+                    continue;
+                }
+                chosen = sample_residual_dist(&p_dist, prop, rng_state);
+                if let Some(ref mut gd) = sim_gd {
+                    gd.commit_token(chosen, tok);
+                }
+                if let Some(ref mut lc) = local_counts {
+                    *lc.entry(chosen).or_insert(0) += 1;
+                }
+                break;
+            } else {
+                chosen = sample_from_dist(&p_dist, rng_state);
+                if let Some(ref mut gd) = sim_gd {
+                    gd.commit_token(chosen, tok);
+                }
+                if let Some(ref mut lc) = local_counts {
+                    *lc.entry(chosen).or_insert(0) += 1;
+                }
+            }
+        }
+    }
+    (accept, chosen)
+}
+
 fn apply_logit_bias_row(row: &mut [f32], bias: &HashMap<u32, f32>) {
     for (&tid, &delta) in bias {
         if let Some(slot) = row.get_mut(tid as usize) {
@@ -4725,18 +4575,15 @@ fn apply_penalties_row(row: &mut [f32], counts: &HashMap<u32, u32>, p: &SamplePa
 }
 
 fn pick_best_guarded_token(logits: &[f32], gd: &SamplingGuards, tok: &GlimmerTokenizer) -> u32 {
-    let mut best_id = EOT_ID;
+    let mut best_id: Option<u32> = None;
     let mut best_v = f32::NEG_INFINITY;
-    if gd.allows_token(EOT_ID, tok) && (EOT_ID as usize) < logits.len() {
-        best_v = logits[EOT_ID as usize];
-    }
     for (i, &v) in logits.iter().enumerate() {
         if v > best_v && gd.allows_token(i as u32, tok) {
             best_v = v;
-            best_id = i as u32;
+            best_id = Some(i as u32);
         }
     }
-    best_id
+    best_id.unwrap_or(EOT_ID)
 }
 
 fn build_target_dist_guarded(
@@ -4748,27 +4595,41 @@ fn build_target_dist_guarded(
     gd: &SamplingGuards,
     tok: &GlimmerTokenizer,
 ) -> Vec<(u32, f32)> {
-    let k = if top_k == 0 || top_k > logits.len() { 64 } else { top_k };
-    let mut top: Vec<(u32, f32)> = Vec::with_capacity(k + 1);
-    let mut min_val = f32::NEG_INFINITY;
-    for (i, &v) in logits.iter().enumerate() {
-        if (top.len() < k || v > min_val) && gd.allows_token(i as u32, tok) {
-            top.push((i as u32, v));
-            if top.len() > k * 2 {
-                top.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
-                top.truncate(k);
-                min_val = top.last().unwrap().1;
+    let full_vocab = top_k == 0 || top_k >= logits.len();
+    let mut top: Vec<(u32, f32)> = if full_vocab {
+        let mut all = Vec::new();
+        for (i, &v) in logits.iter().enumerate() {
+            if gd.allows_token(i as u32, tok) {
+                all.push((i as u32, v));
             }
         }
-    }
+        all
+    } else {
+        let k = top_k;
+        let mut heap: Vec<(u32, f32)> = Vec::with_capacity(k * 2 + 1);
+        let mut min_val = f32::NEG_INFINITY;
+        for (i, &v) in logits.iter().enumerate() {
+            if (heap.len() < k || v >= min_val) && gd.allows_token(i as u32, tok) {
+                heap.push((i as u32, v));
+                if heap.len() > k * 2 {
+                    heap.sort_unstable_by(cmp_logit_desc_id_asc);
+                    heap.truncate(k);
+                    min_val = heap.last().unwrap().1;
+                }
+            }
+        }
+        heap
+    };
     if top.is_empty() {
         return vec![(pick_best_guarded_token(logits, gd, tok), 1.0)];
     }
-    top.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
-    top.truncate(k);
+    top.sort_unstable_by(cmp_logit_desc_id_asc);
+    if !full_vocab {
+        top.truncate(top_k);
+    }
     let ids: Vec<u32> = top.iter().map(|(id, _)| *id).collect();
     let vals: Vec<f32> = top.iter().map(|(_, v)| *v).collect();
-    build_target_dist_from_topk(&ids, &vals, temperature, k, min_p, top_p)
+    build_target_dist_from_topk(&ids, &vals, temperature, ids.len(), min_p, top_p)
 }
 
 fn xorshift64(state: &mut u64) -> f64 {
@@ -4788,6 +4649,9 @@ fn build_target_dist_from_topk(
     min_p: f32,
     top_p: f32,
 ) -> Vec<(u32, f32)> {
+    if ids.is_empty() {
+        return vec![(0, 1.0)];
+    }
     let inv_t = 1.0 / temperature.max(1e-5);
     let k = if top_k == 0 || top_k > ids.len() { ids.len() } else { top_k };
     let max_l = vals[0];
@@ -4817,46 +4681,58 @@ fn build_target_dist_from_topk(
             }
         }
     }
-    let mut cum = 0.0f32;
-    let mut cutoff = probs.len();
-    for (i, (_, p)) in probs.iter().enumerate() {
-        cum += *p;
-        if cum >= top_p {
-            cutoff = i + 1;
-            break;
+    if top_p < 1.0 {
+        let mut cum = 0.0f32;
+        let mut cutoff = probs.len();
+        for (i, (_, p)) in probs.iter().enumerate() {
+            cum += *p;
+            if cum >= top_p {
+                cutoff = i + 1;
+                break;
+            }
         }
-    }
-    probs.truncate(cutoff);
-    let norm: f32 = probs.iter().map(|(_, p)| *p).sum();
-    if norm > 0.0 {
-        for (_, p) in &mut probs {
-            *p /= norm;
+        probs.truncate(cutoff);
+        let norm: f32 = probs.iter().map(|(_, p)| *p).sum();
+        if norm > 0.0 {
+            for (_, p) in &mut probs {
+                *p /= norm;
+            }
         }
     }
     probs
 }
 
 fn build_target_dist(logits: &[f32], temperature: f32, top_k: usize, min_p: f32, top_p: f32) -> Vec<(u32, f32)> {
-    let k = if top_k == 0 || top_k > logits.len() { 64 } else { top_k };
-    let mut top: Vec<(u32, f32)> = Vec::with_capacity(k + 1);
-    let mut min_val = f32::NEG_INFINITY;
-
-    for (i, &v) in logits.iter().enumerate() {
-        if top.len() < k || v > min_val {
-            top.push((i as u32, v));
-            if top.len() > k * 2 {
-                top.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
-                top.truncate(k);
-                min_val = top.last().unwrap().1;
+    let full_vocab = top_k == 0 || top_k >= logits.len();
+    let mut top: Vec<(u32, f32)> = if full_vocab {
+        logits
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| (i as u32, v))
+            .collect()
+    } else {
+        let k = top_k;
+        let mut heap: Vec<(u32, f32)> = Vec::with_capacity(k * 2 + 1);
+        let mut min_val = f32::NEG_INFINITY;
+        for (i, &v) in logits.iter().enumerate() {
+            if heap.len() < k || v >= min_val {
+                heap.push((i as u32, v));
+                if heap.len() > k * 2 {
+                    heap.sort_unstable_by(cmp_logit_desc_id_asc);
+                    heap.truncate(k);
+                    min_val = heap.last().unwrap().1;
+                }
             }
         }
+        heap
+    };
+    top.sort_unstable_by(cmp_logit_desc_id_asc);
+    if !full_vocab {
+        top.truncate(top_k);
     }
-    top.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
-    top.truncate(k);
-
     let ids: Vec<u32> = top.iter().map(|(id, _)| *id).collect();
     let vals: Vec<f32> = top.iter().map(|(_, v)| *v).collect();
-    build_target_dist_from_topk(&ids, &vals, temperature, k, min_p, top_p)
+    build_target_dist_from_topk(&ids, &vals, temperature, ids.len(), min_p, top_p)
 }
 
 fn sample_from_dist(probs: &[(u32, f32)], rng_state: &mut u64) -> u32 {
@@ -4907,4 +4783,196 @@ fn sample_top_k_top_p(
 ) -> u32 {
     let probs = build_target_dist(logits, temperature, top_k, min_p, top_p);
     sample_from_dist(&probs, rng_state)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dflash::{DraftProposal, DraftTreeNode};
+
+    fn make_test_tokenizer(n_disallowed: usize) -> GlimmerTokenizer {
+        let mut toks: Vec<Vec<u8>> = Vec::with_capacity(n_disallowed + 4);
+        for _ in 0..n_disallowed {
+            toks.push(b"bad".to_vec());
+        }
+        toks.push(b"{".to_vec());
+        toks.push(b"{}".to_vec());
+        let slices: Vec<&[u8]> = toks.iter().map(|v| v.as_slice()).collect();
+        GlimmerTokenizer::from_test_vocab(&slices)
+    }
+
+    #[test]
+    fn guarded_sampling_filters_before_topk_parity() {
+        // 64 disallowed tokens with logit 10.0, followed by allowed `{` (0.01) and `{}` (0.00).
+        // Exact guarded distribution MUST include both `{` (~50.25%) and `{}` (~49.75%)!
+        let tok = make_test_tokenizer(64);
+        let gd = SamplingGuards {
+            json: Some(JsonChannelGuard::new(true, true)),
+            tool: None,
+        };
+        let mut logits = vec![10.0f32; 66];
+        logits[64] = 0.01;
+        logits[65] = 0.00;
+        let dist = build_target_dist_guarded(&logits, 1.0, 20, 0.0, 1.0, &gd, &tok);
+        assert_eq!(dist.len(), 2, "both allowed JSON tokens must survive filtering");
+        assert_eq!(dist[0].0, 64);
+        assert_eq!(dist[1].0, 65);
+        assert!((dist[0].1 - 0.5025).abs() < 0.002, "expected ~0.5025, got {}", dist[0].1);
+        assert!((dist[1].1 - 0.4975).abs() < 0.002, "expected ~0.4975, got {}", dist[1].1);
+    }
+
+    #[test]
+    fn penalties_applied_before_topk_promote_rank_65() {
+        // Top 64 tokens have logit 5.0 with count 1; presence_penalty 6.0 drops them to -1.0.
+        // Rank-65 token (id 64) has logit 0.0 and count 0 -> MUST win!
+        let tok = make_test_tokenizer(65);
+        let mut logits = vec![-10.0f32; 67];
+        let mut counts = HashMap::new();
+        for i in 0..64 {
+            logits[i] = 5.0;
+            counts.insert(i as u32, 1);
+        }
+        logits[64] = 0.0;
+        let params = SampleParams {
+            temperature: 0.0,
+            top_k: 20,
+            presence_penalty: 6.0,
+            ..Default::default()
+        };
+        let mut rng = 42u64;
+        let picked = sample_host_logits_row(&mut logits, &params, &mut rng, &counts, None, None, &tok);
+        assert_eq!(picked, 64, "unpenalized rank-65 token must beat penalized top-64 tokens");
+    }
+
+    #[test]
+    fn verify_tree_and_sequence_update_penalties_intra_step() {
+        // Empty initial counts, presence_penalty = 5.0, greedy:
+        // Row 0 prefers token 0 (1.0 vs 0.5) -> emits 0.
+        // Row 1 has same raw logits (1.0 vs 0.5), but intra-step penalty drops token 0 to -4.0 -> MUST emit 1!
+        let tok = make_test_tokenizer(4);
+        let params = SampleParams {
+            temperature: 0.0,
+            presence_penalty: 5.0,
+            ..Default::default()
+        };
+        let empty_counts = HashMap::new();
+
+        let tree = DraftTree {
+            nodes: vec![
+                DraftTreeNode { token: 2, parent: -1, depth: 0, anc_mask: 1, children: vec![1], score: 1.0 },
+                DraftTreeNode { token: 0, parent: 0, depth: 1, anc_mask: 3, children: vec![2], score: 0.9 },
+                DraftTreeNode { token: 0, parent: 1, depth: 2, anc_mask: 7, children: vec![], score: 0.8 },
+            ],
+            depths: [0; 16],
+            masks: [1; 16],
+        };
+        let vocab = 6;
+        let mut logits_tree = vec![-10.0f32; 3 * vocab];
+        for r in 0..3 {
+            logits_tree[r * vocab + 0] = 1.0;
+            logits_tree[r * vocab + 1] = 0.5;
+        }
+        let mut rng = 1u64;
+        let (path, emitted) = verify_tree_logits_exact(
+            &mut logits_tree,
+            vocab,
+            &tree,
+            &params,
+            &mut rng,
+            &empty_counts,
+            None,
+            None,
+            &tok,
+        );
+        assert_eq!(emitted, vec![0, 1], "tree verification must apply intra-step presence penalty");
+        assert_eq!(path, vec![0, 1]);
+
+        let props = vec![
+            DraftProposal { token: 0, cand_ids: [0; 16], q_probs: [0.0; 16] },
+            DraftProposal { token: 0, cand_ids: [0; 16], q_probs: [0.0; 16] },
+        ];
+        let mut logits_seq = vec![-10.0f32; 3 * vocab];
+        for r in 0..3 {
+            logits_seq[r * vocab + 0] = 1.0;
+            logits_seq[r * vocab + 1] = 0.5;
+        }
+        let (acc, bonus) = verify_sequence_logits_exact(
+            &mut logits_seq,
+            vocab,
+            3,
+            &props,
+            &params,
+            &mut rng,
+            &empty_counts,
+            None,
+            None,
+            &tok,
+        );
+        assert_eq!(acc, 1, "sequence verification must accept first 0 and reject repeated second 0");
+        assert_eq!(bonus, 1);
+    }
+
+    #[test]
+    fn argmax_tie_breaks_smallest_id_and_topk_zero_is_full_vocab() {
+        let mut logits = vec![0.0f32; 100];
+        logits[5] = 3.0;
+        logits[95] = 3.0;
+        assert_eq!(argmax_smallest_idx(&logits), 5);
+
+        let flat = vec![1.0f32; 100];
+        let dist = build_target_dist(&flat, 1.0, 0, 0.0, 1.0);
+        assert_eq!(dist.len(), 100, "top_k == 0 must keep full vocabulary, not truncate at 64");
+        assert_eq!(dist[0].0, 0);
+        assert_eq!(dist[99].0, 99);
+        assert!((dist[0].1 - 0.01).abs() < 1e-5);
+    }
+
+    #[test]
+    fn temporal_pair_media_identity_and_zero_copy_expand_work() {
+        let frame_a = vec![10u8; 32 * 32 * 3];
+        let frame_b = vec![20u8; 32 * 32 * 3];
+        let frame_c = vec![30u8; 32 * 32 * 3];
+        let id_ab = compute_media_identity(
+            true,
+            hash_bytes_128(&frame_a),
+            hash_bytes_128(&frame_b),
+            32,
+            32,
+            2,
+            2,
+            512,
+            4,
+        );
+        let id_cb = compute_media_identity(
+            true,
+            hash_bytes_128(&frame_c),
+            hash_bytes_128(&frame_b),
+            32,
+            32,
+            2,
+            2,
+            512,
+            4,
+        );
+        assert_ne!(id_ab, id_cb, "temporal pair A->B must have distinct identity from C->B");
+
+        let emb = Arc::new(vec![1.5f32; 4 * 8]);
+        let chunk = EncodedMediaChunk {
+            n_tokens: 4,
+            embeddings: Arc::clone(&emb),
+            time_s: 1.0,
+            content_hash: id_ab as u64,
+            identity: id_ab,
+        };
+        let raw = vec![1u32, VIDEO_PATCH_ID, 2u32];
+        let (exp, vmap, spans) = GlimmerEngine::expand_multimodal_tokens_ex(&raw, &[chunk]).unwrap();
+        assert_eq!(exp.len(), 6);
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].start_pos, 1);
+        assert_eq!(spans[0].n_tokens, 4);
+        assert_eq!(spans[0].identity, id_ab);
+        let (mapped_arc, off) = vmap.get(&exp[1]).unwrap();
+        assert!(Arc::ptr_eq(mapped_arc, &emb), "vision_map must share Arc without cloning f32 buffer");
+        assert_eq!(*off, 0);
+    }
 }

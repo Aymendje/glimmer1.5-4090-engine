@@ -13,9 +13,13 @@ pub use engine::{
     SampleParams, SamplingGuards, TokenLogprob, ToolCallChannelGuard, TopLogprobItem,
 };
 pub use kv_cache::{HybridKvCache, SwaStorage};
-pub use paged_kv::{compute_page_hashes, OffloadedBuf, PagedKvPool, PAGE_SIZE};
-pub use vision::{
-    extract_and_transcribe_video_audio, extract_office_document_text, transcribe_audio_bytes,
-    EncodedMediaChunk, GlimmerVisionEncoder, PdfPageContent,
+pub use paged_kv::{
+    compute_page_hashes, compute_page_hashes_ex, MediaSpanIdentity, OffloadedBuf, PagedKvPool,
+    PAGE_SIZE,
 };
-pub use weights::ModelWeights;
+pub use vision::{
+    compute_media_identity, extract_and_transcribe_video_audio, extract_office_document_text,
+    hash_bytes_128, transcribe_audio_bytes, EncodedMediaChunk, GlimmerVisionEncoder,
+    PdfPageContent, VISION_ENCODER_REV,
+};
+pub use weights::{ModelWeights, VisionEmbeddingMap};

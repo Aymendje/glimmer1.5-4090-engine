@@ -65,8 +65,13 @@ struct Args {
     #[arg(long, default_value_t = 16)]
     max_batch: usize,
 
+    /// Keep exact FP16 cuBLAS FFN prefill enabled (default ON; accepted for compatibility)
     #[arg(long)]
     exact_prefill: bool,
+
+    /// Opt in to INT8 cuBLAS FFN prefill (lower precision, faster long prefill; or set GLIMMER_EXACT_PREFILL=0)
+    #[arg(long)]
+    int8_ffn_prefill: bool,
 
     #[arg(long)]
     no_cuda_graph: bool,
@@ -769,7 +774,7 @@ async fn chat_completions(
         let _cancel_guard = CancelOnDrop(cancel);
         while let Some(ev) = event_rx.recv().await {
             match ev {
-                JobEvent::Delta { delta, logprob } => {
+                JobEvent::Delta { delta, logprobs } => {
                     let delta_json = match delta {
                         StreamDelta::Reasoning(s) => serde_json::json!({ "reasoning_content": s }),
                         StreamDelta::Content(s) => serde_json::json!({ "content": s }),
@@ -800,8 +805,8 @@ async fn chat_completions(
                         "delta": delta_json,
                         "finish_reason": null
                     });
-                    if let Some(lp) = logprob {
-                        choice["logprobs"] = serde_json::json!({ "content": [lp] });
+                    if !logprobs.is_empty() {
+                        choice["logprobs"] = serde_json::json!({ "content": logprobs });
                     }
                     let chunk = serde_json::json!({
                         "id": req_id,
@@ -935,6 +940,21 @@ async fn shutdown_signal() {
     }
 }
 
+/// Resolve exact FP16 FFN prefill mode: default ON unless explicitly disabled via
+/// `--int8-ffn-prefill` or `GLIMMER_EXACT_PREFILL=0|false`.
+fn resolve_exact_prefill(exact_flag: bool, int8_flag: bool, env_val: Option<&str>) -> bool {
+    if exact_flag {
+        return true;
+    }
+    if int8_flag {
+        return false;
+    }
+    match env_val {
+        Some(v) => !(v.trim() == "0" || v.trim().eq_ignore_ascii_case("false")),
+        None => true,
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
@@ -942,9 +962,12 @@ async fn main() -> Result<()> {
     let swa_q8 = args.swa_q8
         || std::env::var("GLIMMER_SWA_Q8")
             .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-    let exact_prefill = args.exact_prefill
-        || std::env::var("GLIMMER_EXACT_PREFILL")
-            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let env_exact = std::env::var("GLIMMER_EXACT_PREFILL").ok();
+    let exact_prefill = resolve_exact_prefill(
+        args.exact_prefill,
+        args.int8_ffn_prefill,
+        env_exact.as_deref(),
+    );
     let paused_ddr4_budget_bytes = std::env::var("GLIMMER_PAUSED_DDR4_MAX_MB")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
@@ -1077,4 +1100,19 @@ async fn main() -> Result<()> {
     let _ = state.scheduler.cmd_tx.send(SchedulerCmd::Shutdown(ack_tx));
     let _ = ack_rx.await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bare_server_defaults_to_exact_prefill_enabled() {
+        assert!(resolve_exact_prefill(false, false, None));
+        assert!(!resolve_exact_prefill(false, true, None));
+        assert!(!resolve_exact_prefill(false, false, Some("0")));
+        assert!(!resolve_exact_prefill(false, false, Some("false")));
+        assert!(resolve_exact_prefill(false, false, Some("1")));
+        assert!(resolve_exact_prefill(true, true, Some("0")));
+    }
 }

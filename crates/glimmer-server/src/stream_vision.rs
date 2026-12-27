@@ -170,24 +170,67 @@ pub struct StreamConfigPatch {
     pub keep_alive_secs: Option<u64>,
 }
 
+/// Validate and sanitize normalized ROI `[x, y, w, h]` without ever panicking on `min > max`.
+pub fn validate_and_sanitize_roi(roi: [f32; 4]) -> Result<[f32; 4]> {
+    let [x, y, w, h] = roi;
+    ensure!(
+        x.is_finite() && y.is_finite() && w.is_finite() && h.is_finite(),
+        "roi values must be finite numbers"
+    );
+    ensure!(
+        (0.0..1.0).contains(&x) && (0.0..1.0).contains(&y),
+        "roi origin (x={x}, y={y}) must satisfy 0.0 <= x,y < 1.0"
+    );
+    ensure!(
+        w > 0.0 && h > 0.0,
+        "roi dimensions (w={w}, h={h}) must be strictly positive"
+    );
+    let max_w = 1.0 - x;
+    let max_h = 1.0 - y;
+    let cw = w.min(max_w);
+    let ch = h.min(max_h);
+    ensure!(
+        cw >= 1e-4 && ch >= 1e-4,
+        "roi crop area ({cw}x{ch}) is empty"
+    );
+    Ok([x, y, cw, ch])
+}
+
 impl StreamConfig {
     pub fn sanitize(&mut self) {
         self.max_vision_tokens = self.max_vision_tokens.clamp(64, 4096);
         self.max_history_frames = self.max_history_frames.clamp(1, 24);
-        self.change_threshold = self.change_threshold.clamp(0.0, 1.0);
+        self.change_threshold = if self.change_threshold.is_finite() {
+            self.change_threshold.clamp(0.0, 1.0)
+        } else {
+            default_change_threshold()
+        };
         self.min_interval_ms = self.min_interval_ms.min(60_000);
         self.max_tokens = self.max_tokens.clamp(16, 2048);
-        self.temperature = self.temperature.clamp(0.0, 2.0);
+        self.temperature = if self.temperature.is_finite() {
+            self.temperature.clamp(0.0, 2.0)
+        } else {
+            0.0
+        };
         self.keep_alive_secs = self.keep_alive_secs.min(3600);
-        if let Some(ref mut r) = self.roi {
-            r[0] = r[0].clamp(0.0, 0.99);
-            r[1] = r[1].clamp(0.0, 0.99);
-            r[2] = r[2].clamp(0.01, 1.0 - r[0]);
-            r[3] = r[3].clamp(0.01, 1.0 - r[1]);
+        if let Some(r) = self.roi {
+            self.roi = validate_and_sanitize_roi(r).ok();
         }
     }
 
-    pub fn apply_patch(&mut self, p: StreamConfigPatch) {
+    pub fn apply_patch(&mut self, p: StreamConfigPatch) -> Result<()> {
+        // Validate fallible inputs BEFORE mutating existing config!
+        let validated_roi = match p.roi {
+            Some(Some(r)) => Some(Some(validate_and_sanitize_roi(r)?)),
+            Some(None) => Some(None),
+            None => None,
+        };
+        if let Some(v) = p.change_threshold {
+            ensure!(v.is_finite(), "change_threshold must be finite");
+        }
+        if let Some(v) = p.temperature {
+            ensure!(v.is_finite(), "temperature must be finite");
+        }
         if let Some(v) = p.mode {
             self.mode = v;
         }
@@ -221,7 +264,7 @@ impl StreamConfig {
         if let Some(v) = p.heartbeat_ms {
             self.heartbeat_ms = v;
         }
-        if let Some(v) = p.roi {
+        if let Some(v) = validated_roi {
             self.roi = v;
         }
         if let Some(v) = p.max_tokens {
@@ -240,6 +283,7 @@ impl StreamConfig {
             self.keep_alive_secs = v;
         }
         self.sanitize();
+        Ok(())
     }
 }
 
@@ -260,6 +304,8 @@ struct RawFrame {
     content_hash: u64,
     ts_s: f64,
     force: bool,
+    seq: u64,
+    clear_gen: u64,
 }
 
 struct SessionInner {
@@ -268,6 +314,8 @@ struct SessionInner {
     last_activity: Instant,
     last_encode_at: Option<Instant>,
     last_watch_at: Option<Instant>,
+    clear_gen: u64,
+    next_frame_seq: u64,
     history: VecDeque<EncodedFrameEntry>,
     last_encoded_thumb: Option<Vec<u8>>,
     last_encoded_rgb: Option<(Vec<u8>, u32, u32)>,
@@ -285,12 +333,34 @@ struct SessionInner {
 pub struct StreamSession {
     pub id: String,
     inner: Mutex<SessionInner>,
-    /// Latest-frame-wins single pending slot (never queues stale frames under backpressure!).
-    pending_raw: Mutex<Option<(Vec<u8>, Option<f64>, bool)>>,
+    /// Latest-frame-wins single pending slot: `(bytes, ts_ov, force, clear_gen)`.
+    pending_raw: Mutex<Option<(Vec<u8>, Option<f64>, bool, u64)>>,
     pending_notify: Notify,
     /// Serializes GPU encode / watch / query operations on this session cleanly.
     op_lock: Semaphore,
     cancel_flag: Arc<AtomicBool>,
+}
+
+impl StreamSession {
+    /// Atomically clear session history + pending frame and bump `clear_gen` so any in-flight
+    /// frame decode/encode/watch from before `clear` is discarded cleanly on completion.
+    pub fn clear_history(&self) {
+        let mut st = self.inner.lock().unwrap();
+        st.clear_gen = st.clear_gen.wrapping_add(1);
+        st.history.clear();
+        st.last_encoded_thumb = None;
+        st.last_encoded_rgb = None;
+        st.latest_unencoded = None;
+        st.last_event = None;
+        st.last_activity = Instant::now();
+        *self.pending_raw.lock().unwrap() = None;
+    }
+
+    fn set_pending_raw(&self, bytes: Vec<u8>, ts_ov: Option<f64>, force: bool) {
+        let gen = self.inner.lock().unwrap().clear_gen;
+        *self.pending_raw.lock().unwrap() = Some((bytes, ts_ov, force, gen));
+        self.pending_notify.notify_one();
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -431,6 +501,8 @@ impl StreamRegistry {
                 last_activity: now,
                 last_encode_at: None,
                 last_watch_at: None,
+                clear_gen: 0,
+                next_frame_seq: 1,
                 history: VecDeque::with_capacity(16),
                 last_encoded_thumb: None,
                 last_encoded_rgb: None,
@@ -537,6 +609,8 @@ fn decode_frame_blocking(
     roi: Option<[f32; 4]>,
     ts_s: f64,
     force: bool,
+    seq: u64,
+    clear_gen: u64,
 ) -> Result<RawFrame> {
     ensure!(
         !bytes.is_empty() && bytes.len() <= MAX_FRAME_BYTES,
@@ -544,13 +618,22 @@ fn decode_frame_blocking(
         bytes.len()
     );
     let mut img = image::load_from_memory(&bytes).context("failed to decode pushed frame image")?;
+    ensure!(
+        img.width() >= 16 && img.height() >= 16,
+        "frame dimensions {}x{} too small",
+        img.width(),
+        img.height()
+    );
     if let Some([rx, ry, rw, rh]) = roi {
+        let [rx, ry, rw, rh] = validate_and_sanitize_roi([rx, ry, rw, rh])?;
         let w = img.width();
         let h = img.height();
         let cx = ((rx * w as f32).round() as u32).min(w.saturating_sub(16));
         let cy = ((ry * h as f32).round() as u32).min(h.saturating_sub(16));
-        let cw = ((rw * w as f32).round() as u32).clamp(16, w - cx);
-        let ch = ((rh * h as f32).round() as u32).clamp(16, h - cy);
+        let max_cw = (w - cx).max(16);
+        let max_ch = (h - cy).max(16);
+        let cw = ((rw * w as f32).round() as u32).clamp(16, max_cw);
+        let ch = ((rh * h as f32).round() as u32).clamp(16, max_ch);
         img = img.crop_imm(cx, cy, cw, ch);
     }
     let rgb_img = img.to_rgb8();
@@ -590,6 +673,8 @@ fn decode_frame_blocking(
         content_hash,
         ts_s,
         force,
+        seq,
+        clear_gen,
     })
 }
 
@@ -773,15 +858,19 @@ pub struct StreamInferOutput {
 
 /// Encode a decoded `RawFrame` through the GPU scheduler and append it to the session's rolling
 /// DDR4 memory using 2-tier hysteresis trimming so the prefix hits the Radix KV cache cleanly.
+/// Returns `Ok(None)` if a `clear` occurred while encoding so stale frames never repopulate cleared state!
 async fn encode_and_store_frame(
     session: &Arc<StreamSession>,
     scheduler: &SchedulerHandle,
     registry: &StreamRegistry,
     raw: RawFrame,
     max_tokens_override: Option<usize>,
-) -> Result<(EncodedFrameEntry, f64)> {
+) -> Result<Option<(EncodedFrameEntry, f64)>> {
     let (prev_rgb, max_toks, temporal_pair, max_hist, next_idx) = {
         let st = session.inner.lock().unwrap();
+        if st.clear_gen != raw.clear_gen {
+            return Ok(None);
+        }
         let prev = if st.config.temporal_pair {
             st.last_encoded_rgb
                 .as_ref()
@@ -833,12 +922,18 @@ async fn encode_and_store_frame(
 
     {
         let mut st = session.inner.lock().unwrap();
+        if st.clear_gen != raw.clear_gen {
+            return Ok(None);
+        }
         st.frames_encoded += 1;
         st.last_encode_at = Some(Instant::now());
         st.last_activity = Instant::now();
         st.last_encoded_thumb = Some(raw.thumb);
         st.last_encoded_rgb = Some((raw.rgb, raw.width, raw.height));
-        st.latest_unencoded = None;
+        // Only clear `latest_unencoded` if it is no newer than the frame we just encoded!
+        if st.latest_unencoded.as_ref().is_some_and(|cur| cur.seq <= raw.seq) {
+            st.latest_unencoded = None;
+        }
         st.history.push_back(entry.clone());
         // 2-tier hysteresis trim: grow cleanly to `max_hist`, then drop oldest half once so
         // consecutive steps reuse the exact same Radix KV prefix instead of shifting every frame!
@@ -854,7 +949,7 @@ async fn encode_and_store_frame(
         .frames_encoded_total
         .fetch_add(1, Ordering::Relaxed);
 
-    Ok((entry, encode_ms))
+    Ok(Some((entry, encode_ms)))
 }
 
 /// Run an inference pass (proactive watch OR live query) on the session's rolling DDR4 frames.
@@ -1003,23 +1098,33 @@ async fn process_pushed_frame(
     raw_bytes: Vec<u8>,
     ts_override: Option<f64>,
     force: bool,
+    captured_clear_gen: Option<u64>,
 ) -> Result<Vec<serde_json::Value>> {
     registry
         .metrics
         .frames_received_total
         .fetch_add(1, Ordering::Relaxed);
 
-    let (roi, ts_s) = {
+    let (roi, ts_s, frame_seq, clear_gen) = {
         let mut st = session.inner.lock().unwrap();
+        if let Some(cg) = captured_clear_gen {
+            if st.clear_gen != cg {
+                return Ok(Vec::new());
+            }
+        }
         st.frames_received += 1;
         st.last_activity = Instant::now();
+        let seq = st.next_frame_seq;
+        st.next_frame_seq = st.next_frame_seq.wrapping_add(1);
         let ts = ts_override.unwrap_or_else(|| st.created_at.elapsed().as_secs_f64());
-        (st.config.roi, ts)
+        (st.config.roi, ts, seq, st.clear_gen)
     };
 
-    let raw = tokio::task::spawn_blocking(move || decode_frame_blocking(raw_bytes, roi, ts_s, force))
-        .await
-        .context("frame decode task panicked")??;
+    let raw = tokio::task::spawn_blocking(move || {
+        decode_frame_blocking(raw_bytes, roi, ts_s, force, frame_seq, clear_gen)
+    })
+    .await
+    .context("frame decode task panicked")??;
 
     // Acquire per-session op lock cleanly
     let _permit = session
@@ -1030,6 +1135,9 @@ async fn process_pushed_frame(
 
     let (mode, threshold, min_int, heartbeat, emit_skipped, prev_thumb, last_enc_at, last_watch_at, has_hist) = {
         let st = session.inner.lock().unwrap();
+        if st.clear_gen != raw.clear_gen {
+            return Ok(Vec::new());
+        }
         (
             st.config.mode,
             st.config.change_threshold,
@@ -1046,7 +1154,11 @@ async fn process_pushed_frame(
     // OnDemand mode: keep only latest raw frame in RAM (0% GPU!) until queried
     if mode == StreamMode::OnDemand && !raw.force {
         let mut st = session.inner.lock().unwrap();
-        st.latest_unencoded = Some(raw);
+        if st.clear_gen == raw.clear_gen
+            && st.latest_unencoded.as_ref().is_none_or(|cur| raw.seq >= cur.seq)
+        {
+            st.latest_unencoded = Some(raw);
+        }
         return Ok(Vec::new());
     }
 
@@ -1072,8 +1184,13 @@ async fn process_pushed_frame(
     if !should_encode {
         {
             let mut st = session.inner.lock().unwrap();
+            if st.clear_gen != raw.clear_gen {
+                return Ok(Vec::new());
+            }
             st.frames_skipped += 1;
-            st.latest_unencoded = Some(raw);
+            if st.latest_unencoded.as_ref().is_none_or(|cur| raw.seq >= cur.seq) {
+                st.latest_unencoded = Some(raw);
+            }
         }
         registry
             .metrics
@@ -1091,9 +1208,14 @@ async fn process_pushed_frame(
         return Ok(Vec::new());
     }
 
-    let (entry, encode_ms) = encode_and_store_frame(session, scheduler, registry, raw, None).await?;
+    let Some((entry, encode_ms)) = encode_and_store_frame(session, scheduler, registry, raw, None).await? else {
+        return Ok(Vec::new());
+    };
     let (hist_len, cfg_snapshot, frames_vec) = {
         let st = session.inner.lock().unwrap();
+        if st.clear_gen != clear_gen {
+            return Ok(Vec::new());
+        }
         (
             st.history.len(),
             st.config.clone(),
@@ -1150,6 +1272,9 @@ async fn process_pushed_frame(
         });
         {
             let mut st = session.inner.lock().unwrap();
+            if st.clear_gen != clear_gen {
+                return Ok(Vec::new());
+            }
             st.events_emitted += 1;
             st.last_watch_at = Some(Instant::now());
             st.last_event = Some(ev_msg.clone());
@@ -1182,27 +1307,43 @@ async fn execute_stream_query(
     // 1. If a newer unencoded frame is sitting in `pending_raw` or `latest_unencoded`, encode it first!
     let mut encode_ms = 0.0;
     let pending_bytes = session.pending_raw.lock().unwrap().take();
-    if let Some((raw_bytes, ts_ov, _)) = pending_bytes {
-        let (roi, ts_s) = {
-            let st = session.inner.lock().unwrap();
-            (
-                st.config.roi,
-                ts_ov.unwrap_or_else(|| st.created_at.elapsed().as_secs_f64()),
-            )
+    if let Some((raw_bytes, ts_ov, _, p_gen)) = pending_bytes {
+        let maybe_meta = {
+            let mut st = session.inner.lock().unwrap();
+            if st.clear_gen != p_gen {
+                None
+            } else {
+                let seq = st.next_frame_seq;
+                st.next_frame_seq = st.next_frame_seq.wrapping_add(1);
+                Some((
+                    st.config.roi,
+                    ts_ov.unwrap_or_else(|| st.created_at.elapsed().as_secs_f64()),
+                    seq,
+                    p_gen,
+                ))
+            }
         };
-        let raw = tokio::task::spawn_blocking(move || decode_frame_blocking(raw_bytes, roi, ts_s, true))
+        if let Some((roi, ts_s, seq, cg)) = maybe_meta {
+            let raw = tokio::task::spawn_blocking(move || {
+                decode_frame_blocking(raw_bytes, roi, ts_s, true, seq, cg)
+            })
             .await
             .context("query frame decode panicked")??;
-        let (_, ms) =
-            encode_and_store_frame(session, scheduler, registry, raw, q.max_vision_tokens).await?;
-        encode_ms = ms;
+            if let Some((_, ms)) =
+                encode_and_store_frame(session, scheduler, registry, raw, q.max_vision_tokens).await?
+            {
+                encode_ms = ms;
+            }
+        }
     } else {
         let unenc = session.inner.lock().unwrap().latest_unencoded.take();
         if let Some(raw) = unenc {
             // Only encode unencoded frame if history is empty OR it differs slightly OR caller asked higher resolution
             let need_enc = {
                 let st = session.inner.lock().unwrap();
-                if st.history.is_empty() || q.max_vision_tokens.is_some() {
+                if st.clear_gen != raw.clear_gen {
+                    false
+                } else if st.history.is_empty() || q.max_vision_tokens.is_some() {
                     true
                 } else if let Some(ref pt) = st.last_encoded_thumb {
                     let (eff, _, _) = compute_change_scores(pt, &raw.thumb);
@@ -1212,10 +1353,12 @@ async fn execute_stream_query(
                 }
             };
             if need_enc {
-                let (_, ms) =
+                if let Some((_, ms)) =
                     encode_and_store_frame(session, scheduler, registry, raw, q.max_vision_tokens)
-                        .await?;
-                encode_ms = ms;
+                        .await?
+                {
+                    encode_ms = ms;
+                }
             }
         }
     }
@@ -1377,7 +1520,7 @@ async fn handle_ws_socket(
             }
             loop {
                 let next = worker_sess.pending_raw.lock().unwrap().take();
-                let Some((bytes, ts_ov, force)) = next else {
+                let Some((bytes, ts_ov, force, p_gen)) = next else {
                     break;
                 };
                 if worker_stop_bg.load(Ordering::Relaxed) {
@@ -1390,6 +1533,7 @@ async fn handle_ws_socket(
                     bytes,
                     ts_ov,
                     force,
+                    Some(p_gen),
                 )
                 .await
                 {
@@ -1421,23 +1565,37 @@ async fn handle_ws_socket(
                     }));
                     continue;
                 }
-                *session.pending_raw.lock().unwrap() = Some((bin.to_vec(), None, false));
-                session.pending_notify.notify_one();
+                session.set_pending_raw(bin.to_vec(), None, false);
             }
             Message::Text(txt) => {
                 match serde_json::from_str::<WsClientMsg>(&txt) {
                     Ok(WsClientMsg::Config(patch)) => {
-                        let cfg = {
+                        let res = {
                             let mut st = session.inner.lock().unwrap();
-                            st.config.apply_patch(patch);
-                            st.last_activity = Instant::now();
-                            st.config.clone()
+                            match st.config.apply_patch(patch) {
+                                Ok(()) => {
+                                    st.last_activity = Instant::now();
+                                    Ok(st.config.clone())
+                                }
+                                Err(e) => Err(e),
+                            }
                         };
-                        let _ = out_tx.send(serde_json::json!({
-                            "type": "config_ack",
-                            "session_id": session.id,
-                            "config": cfg
-                        }));
+                        match res {
+                            Ok(cfg) => {
+                                let _ = out_tx.send(serde_json::json!({
+                                    "type": "config_ack",
+                                    "session_id": session.id,
+                                    "config": cfg
+                                }));
+                            }
+                            Err(e) => {
+                                let _ = out_tx.send(serde_json::json!({
+                                    "type": "error",
+                                    "session_id": session.id,
+                                    "message": e.to_string()
+                                }));
+                            }
+                        }
                     }
                     Ok(WsClientMsg::Frame {
                         image_base64,
@@ -1452,8 +1610,7 @@ async fn handle_ws_socket(
                             stripped.chars().filter(|c| !c.is_whitespace()).collect();
                         match base64::engine::general_purpose::STANDARD.decode(cleaned) {
                             Ok(bytes) if bytes.len() <= MAX_FRAME_BYTES => {
-                                *session.pending_raw.lock().unwrap() = Some((bytes, ts_s, force));
-                                session.pending_notify.notify_one();
+                                session.set_pending_raw(bytes, ts_s, force);
                             }
                             Ok(_) => {
                                 let _ = out_tx.send(serde_json::json!({
@@ -1539,12 +1696,7 @@ async fn handle_ws_socket(
                         });
                     }
                     Ok(WsClientMsg::Clear) => {
-                        let mut st = session.inner.lock().unwrap();
-                        st.history.clear();
-                        st.last_encoded_thumb = None;
-                        st.last_encoded_rgb = None;
-                        st.latest_unencoded = None;
-                        st.last_activity = Instant::now();
+                        session.clear_history();
                         let _ = out_tx.send(serde_json::json!({
                             "type": "cleared",
                             "session_id": session.id
@@ -1656,7 +1808,13 @@ pub async fn http_push_vision_frame(
             }
         };
         if let Some(patch) = parsed.config {
-            session.inner.lock().unwrap().config.apply_patch(patch);
+            if let Err(e) = session.inner.lock().unwrap().config.apply_patch(patch) {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({"error": e.to_string()})),
+                )
+                    .into_response();
+            }
         }
         let stripped = parsed
             .image_base64
@@ -1690,6 +1848,7 @@ pub async fn http_push_vision_frame(
         raw_bytes,
         ts_ov,
         force,
+        None,
     )
     .await
     {
@@ -1770,7 +1929,13 @@ pub async fn http_config_vision_stream(
     };
     let cfg = {
         let mut st = session.inner.lock().unwrap();
-        st.config.apply_patch(patch);
+        if let Err(e) = st.config.apply_patch(patch) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"error": e.to_string()})),
+            )
+                .into_response();
+        }
         st.last_activity = Instant::now();
         st.config.clone()
     };
@@ -1799,4 +1964,59 @@ pub async fn http_delete_vision_stream(
         "deleted": removed
     }))
     .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roi_validation_handles_boundary_and_rejects_invalid_without_panic() {
+        // Boundary [0.99, 0.0, 0.01, 1.0] previously panicked due to f32 1.0 - 0.99 < 0.01!
+        let ok = validate_and_sanitize_roi([0.99, 0.0, 0.01, 1.0]).expect("boundary ROI must not panic");
+        assert!(ok[2] > 0.0 && ok[2] <= 1.0 - ok[0]);
+        assert!((ok[3] - 1.0).abs() < 1e-6);
+
+        let mut cfg = StreamConfig::default();
+        cfg.apply_patch(StreamConfigPatch {
+            roi: Some(Some([0.1, 0.2, 0.5, 0.5])),
+            ..Default::default()
+        })
+        .unwrap();
+        let prev_roi = cfg.roi;
+
+        // Invalid ROIs must error cleanly AND leave existing valid config untouched!
+        for bad in [
+            [1.0, 0.0, 0.5, 0.5],
+            [-0.1, 0.0, 0.5, 0.5],
+            [0.0, 0.0, 0.0, 0.5],
+            [f32::NAN, 0.0, 0.5, 0.5],
+            [0.0, 0.0, f32::INFINITY, 0.5],
+        ] {
+            assert!(
+                cfg.apply_patch(StreamConfigPatch {
+                    roi: Some(Some(bad)),
+                    ..Default::default()
+                })
+                .is_err(),
+                "invalid ROI {bad:?} must be rejected"
+            );
+            assert_eq!(cfg.roi, prev_roi, "failed patch must not mutate existing config");
+        }
+    }
+
+    #[test]
+    fn clear_history_bumps_generation_and_clears_pending() {
+        let reg = StreamRegistry::new(4, None);
+        let sess = reg.get_or_create(Some("cam1"), true).unwrap();
+        let gen0 = sess.inner.lock().unwrap().clear_gen;
+        sess.set_pending_raw(vec![1, 2, 3], Some(1.0), true);
+        assert!(sess.pending_raw.lock().unwrap().is_some());
+
+        sess.clear_history();
+        assert_eq!(sess.inner.lock().unwrap().clear_gen, gen0 + 1);
+        assert!(sess.pending_raw.lock().unwrap().is_none());
+        assert!(sess.inner.lock().unwrap().history.is_empty());
+        assert!(sess.inner.lock().unwrap().latest_unencoded.is_none());
+    }
 }

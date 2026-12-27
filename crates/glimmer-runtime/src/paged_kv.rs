@@ -7,6 +7,17 @@ use std::time::Instant;
 
 pub const PAGE_SIZE: usize = 64;
 
+fn fnv1a_bytes(mut h: u64, bytes: &[u8]) -> u64 {
+    if h == 0 {
+        h = 0xcbf2_9ce4_8422_2325;
+    }
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
 fn fnv1a_page(seed: u64, tokens: &[u32]) -> u64 {
     let mut h = if seed == 0 { 0xcbf2_9ce4_8422_2325 } else { seed };
     for &t in tokens {
@@ -18,13 +29,61 @@ fn fnv1a_page(seed: u64, tokens: &[u32]) -> u64 {
     h
 }
 
-/// Compute chained 64-token page hashes for all full pages in `tokens`.
+/// Ordered per-chunk media identity placed into a prompt sequence.
+/// Ensures two different frames, temporal pairs (`A->B` vs `C->B`), resolutions, or token budgets
+/// can NEVER alias in the Radix prefix cache even if 31-bit synthetic token IDs collide!
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct MediaSpanIdentity {
+    /// Start token index in the expanded prompt token sequence.
+    pub start_pos: usize,
+    /// Number of synthetic vision tokens in this chunk.
+    pub n_tokens: usize,
+    /// Full 128-bit content + preprocessing + prev-frame + geometry + encoder-revision fingerprint.
+    pub identity: u128,
+}
+
+fn page_media_spans(page_idx: usize, media_spans: &[MediaSpanIdentity]) -> Vec<MediaSpanIdentity> {
+    let p_start = page_idx * PAGE_SIZE;
+    let p_end = p_start + PAGE_SIZE;
+    media_spans
+        .iter()
+        .copied()
+        .filter(|m| m.start_pos < p_end && m.start_pos + m.n_tokens > p_start)
+        .collect()
+}
+
+/// Compute chained 64-token page hashes for all full pages in `tokens` (text-only, `abl_on=false`).
 pub fn compute_page_hashes(tokens: &[u32]) -> Vec<u64> {
+    compute_page_hashes_ex(tokens, &[], false)
+}
+
+/// Compute chained 64-token page hashes incorporating `abl_on` execution mode and full 128-bit
+/// `MediaSpanIdentity` metadata for every overlapping media chunk on each page.
+pub fn compute_page_hashes_ex(
+    tokens: &[u32],
+    media_spans: &[MediaSpanIdentity],
+    abl_on: bool,
+) -> Vec<u64> {
     let n_pages = tokens.len() / PAGE_SIZE;
     let mut hashes = Vec::with_capacity(n_pages);
-    let mut h = 0u64;
+    let mut h = if abl_on {
+        fnv1a_bytes(0, b"abl:on")
+    } else {
+        0u64
+    };
     for p in 0..n_pages {
         h = fnv1a_page(h, &tokens[p * PAGE_SIZE..(p + 1) * PAGE_SIZE]);
+        if !media_spans.is_empty() {
+            let p_start = p * PAGE_SIZE;
+            let p_end = p_start + PAGE_SIZE;
+            for m in media_spans {
+                if m.start_pos < p_end && m.start_pos + m.n_tokens > p_start {
+                    h = fnv1a_bytes(h, &(m.start_pos as u64).to_le_bytes());
+                    h = fnv1a_bytes(h, &(m.n_tokens as u64).to_le_bytes());
+                    h = fnv1a_bytes(h, &m.identity.to_le_bytes());
+                }
+            }
+        }
         hashes.push(h);
     }
     hashes
@@ -108,11 +167,18 @@ struct PageMeta {
 struct RadixEntry {
     phys_page: i32,
     tokens: [u32; PAGE_SIZE],
+    abl_on: bool,
+    media_spans: Vec<MediaSpanIdentity>,
 }
 
 pub struct SwaPrefixSnapshot {
     pub prefix_hash: u64,
     pub prefix_len: usize,
+    /// Smallest logical token position whose SWA K/V entry is still intact inside `swa_pinned`
+    /// (advanced on EVERY physical ring write, including rejected speculative verify rows!).
+    pub earliest_valid_pos: usize,
+    pub abl_on: bool,
+    pub media_spans: Vec<MediaSpanIdentity>,
     pub tokens: Vec<u32>,
     pub page_hashes: Vec<u64>,
     pub swa_pinned: PinnedHostBuf,
@@ -291,10 +357,22 @@ impl PagedKvPool {
         swa_pinned: PinnedHostBuf,
         live_gpu_slot: Option<usize>,
     ) {
-        self.register_prefix_full(tokens, block_table, swa_pinned, live_gpu_slot, None);
+        let default_earliest = tokens.len().saturating_sub(2560);
+        self.register_prefix_full(
+            tokens,
+            block_table,
+            swa_pinned,
+            live_gpu_slot,
+            None,
+            default_earliest,
+            false,
+            &[],
+        );
     }
 
-    /// Full registration with optional `live_gpu_slot` + optional `dflash_pinned` (13.1 MiB) for Turn 2+ DFlash 2!
+    /// Full registration with explicit `earliest_valid_pos` (accounting for ALL physical SWA writes
+    /// including rejected speculative rows!), `abl_on` execution mode, and ordered `media_spans`!
+    #[allow(clippy::too_many_arguments)]
     pub fn register_prefix_full(
         &mut self,
         tokens: &[u32],
@@ -302,26 +380,43 @@ impl PagedKvPool {
         swa_pinned: PinnedHostBuf,
         live_gpu_slot: Option<usize>,
         dflash_pinned: Option<PinnedHostBuf>,
+        earliest_valid_pos: usize,
+        abl_on: bool,
+        media_spans: &[MediaSpanIdentity],
     ) {
         let n_full = (tokens.len() / PAGE_SIZE).min(block_table.len());
         if n_full == 0 {
             return;
         }
         let prefix_len = n_full * PAGE_SIZE;
-        let hashes = compute_page_hashes(&tokens[..prefix_len]);
+        let clamped_media: Vec<MediaSpanIdentity> = media_spans
+            .iter()
+            .copied()
+            .filter(|m| m.start_pos < prefix_len)
+            .collect();
+        let hashes = compute_page_hashes_ex(&tokens[..prefix_len], &clamped_media, abl_on);
         let now = Instant::now();
         for p in 0..n_full {
             let h = hashes[p];
             let pid = block_table[p];
             let mut arr = [0u32; PAGE_SIZE];
             arr.copy_from_slice(&tokens[p * PAGE_SIZE..(p + 1) * PAGE_SIZE]);
+            let p_media = page_media_spans(p, &clamped_media);
 
             if !self.radix.contains_key(&h) {
                 let meta = &mut self.pages[pid as usize];
                 if meta.prefix_hash.is_none() {
                     meta.prefix_hash = Some(h);
                     meta.last_used = now;
-                    self.radix.insert(h, RadixEntry { phys_page: pid, tokens: arr });
+                    self.radix.insert(
+                        h,
+                        RadixEntry {
+                            phys_page: pid,
+                            tokens: arr,
+                            abl_on,
+                            media_spans: p_media,
+                        },
+                    );
                 }
             }
         }
@@ -348,6 +443,9 @@ impl PagedKvPool {
             SwaPrefixSnapshot {
                 prefix_hash: end_hash,
                 prefix_len,
+                earliest_valid_pos,
+                abl_on,
+                media_spans: clamped_media,
                 tokens: tokens[..prefix_len].to_vec(),
                 page_hashes: hashes,
                 swa_pinned,
@@ -358,39 +456,79 @@ impl PagedKvPool {
         );
     }
 
-    /// Find the longest cached prefix of `prompt_tokens` (leaving at least 1 token to run forward!)
-    /// that has BOTH all Global Radix pages intact AND an exact or non-overwritten SWA ring snapshot!
-    /// Pins matched Global pages (`ref_count += 1`) and returns `(matched_len, pinned_pages, swa_key, live_gpu_slot)`.
+    /// Backwards-compatible text-only (`abl_on=false`, no media) prefix matcher.
     pub fn match_and_pin_prefix(
         &mut self,
         prompt_tokens: &[u32],
         swa_ring: usize,
         swa_window: usize,
     ) -> Option<(usize, Vec<i32>, (u64, usize), Option<usize>)> {
+        let (n, pages, key, live, _) =
+            self.match_and_pin_prefix_ex(prompt_tokens, &[], false, swa_ring, swa_window)?;
+        Some((n, pages, key, live))
+    }
+
+    /// Find the longest cached prefix of `prompt_tokens` (leaving at least 1 token to run forward!)
+    /// that has:
+    /// 1. All Global Radix pages intact with matching tokens, `abl_on`, and full 128-bit `media_spans`;
+    /// 2. An SWA ring snapshot whose `earliest_valid_pos <= first_needed` (guaranteeing NO position
+    ///    in the next query's sliding window `[(p_len + 1 - swa_window) .. p_len)` was overwritten,
+    ///    even after rejected speculative rows or repeated branches-of-branches!).
+    ///
+    /// Pins matched Global pages (`ref_count += 1`) and returns
+    /// `(matched_len, pinned_pages, swa_key, live_gpu_slot, inherited_earliest_valid_pos)`.
+    pub fn match_and_pin_prefix_ex(
+        &mut self,
+        prompt_tokens: &[u32],
+        media_spans: &[MediaSpanIdentity],
+        abl_on: bool,
+        _swa_ring: usize,
+        swa_window: usize,
+    ) -> Option<(usize, Vec<i32>, (u64, usize), Option<usize>, usize)> {
         let usable = prompt_tokens.len().saturating_sub(1);
         let max_pages = usable / PAGE_SIZE;
         if max_pages == 0 || self.swa_snapshots.is_empty() {
             return None;
         }
-        let hashes = compute_page_hashes(&prompt_tokens[..max_pages * PAGE_SIZE]);
+        let hashes = compute_page_hashes_ex(&prompt_tokens[..max_pages * PAGE_SIZE], media_spans, abl_on);
 
         for n_p in (1..=max_pages).rev() {
             let end_h = hashes[n_p - 1];
             let p_len = n_p * PAGE_SIZE;
-            // Exact snapshot match OR any longer snapshot whose SWA ring (`swa_ring`) has NOT
-            // overwritten any position in `[p_len - swa_window .. p_len)` (with +PAGE_SIZE margin
-            // for up to 63 trailing decoded tokens written before snapshot capture!).
-            let swa_key = if self.swa_snapshots.contains_key(&(end_h, p_len)) {
-                (end_h, p_len)
+            // The next token prefilled at position `p_len` attends over `[first_needed .. p_len]`.
+            let first_needed = (p_len + 1).saturating_sub(swa_window);
+
+            // Check BOTH exact-length AND longer snapshots against `earliest_valid_pos <= first_needed`
+            // and matching `abl_on`!
+            let swa_key = if let Some(s) = self.swa_snapshots.get(&(end_h, p_len)) {
+                if s.abl_on == abl_on && s.earliest_valid_pos <= first_needed {
+                    (end_h, p_len)
+                } else {
+                    let Some(sub_key) = self
+                        .swa_snapshots
+                        .iter()
+                        .filter(|(_, s)| {
+                            s.abl_on == abl_on
+                                && s.page_hashes.len() >= n_p
+                                && s.page_hashes[n_p - 1] == end_h
+                                && s.earliest_valid_pos <= first_needed
+                        })
+                        .max_by_key(|(_, s)| (s.live_gpu_slot.is_some(), s.last_used))
+                        .map(|(k, _)| *k)
+                    else {
+                        continue;
+                    };
+                    sub_key
+                }
             } else {
-                let needed_floor = p_len.saturating_sub(swa_window);
                 let Some(sub_key) = self
                     .swa_snapshots
                     .iter()
                     .filter(|(_, s)| {
-                        s.page_hashes.len() >= n_p
+                        s.abl_on == abl_on
+                            && s.page_hashes.len() >= n_p
                             && s.page_hashes[n_p - 1] == end_h
-                            && (s.prefix_len + PAGE_SIZE).saturating_sub(swa_ring) <= needed_floor
+                            && s.earliest_valid_pos <= first_needed
                     })
                     .max_by_key(|(_, s)| (s.live_gpu_slot.is_some(), s.last_used))
                     .map(|(k, _)| *k)
@@ -405,8 +543,13 @@ impl PagedKvPool {
             for p in 0..n_p {
                 let h = hashes[p];
                 let slice = &prompt_tokens[p * PAGE_SIZE..(p + 1) * PAGE_SIZE];
+                let expected_media = page_media_spans(p, media_spans);
                 match self.radix.get(&h) {
-                    Some(entry) if entry.tokens == slice => {
+                    Some(entry)
+                        if entry.tokens == slice
+                            && entry.abl_on == abl_on
+                            && entry.media_spans == expected_media =>
+                    {
                         matched_pages.push(entry.phys_page);
                     }
                     _ => {
@@ -422,13 +565,14 @@ impl PagedKvPool {
                     meta.ref_count += 1;
                     meta.last_used = now;
                 }
-                let live_slot = if let Some(snap) = self.swa_snapshots.get_mut(&swa_key) {
-                    snap.last_used = now;
-                    snap.live_gpu_slot
-                } else {
-                    None
-                };
-                return Some((p_len, matched_pages, swa_key, live_slot));
+                let (live_slot, inherited_earliest) =
+                    if let Some(snap) = self.swa_snapshots.get_mut(&swa_key) {
+                        snap.last_used = now;
+                        (snap.live_gpu_slot, snap.earliest_valid_pos)
+                    } else {
+                        (None, 0)
+                    };
+                return Some((p_len, matched_pages, swa_key, live_slot, inherited_earliest));
             }
         }
         None
@@ -443,24 +587,51 @@ impl PagedKvPool {
     }
 
     /// Ensure `block_table` has enough allocated physical pages to cover `total_tokens` positions.
+    /// Atomic: rolls back any newly allocated pages on failure so zero pages leak!
     pub fn ensure_pages(&mut self, block_table: &mut Vec<i32>, total_tokens: usize) -> Result<()> {
         let needed = (total_tokens + PAGE_SIZE - 1) / PAGE_SIZE;
         ensure!(needed <= self.total_pages, "sequence length {total_tokens} exceeds max_ctx");
-        while block_table.len() < needed {
-            let pid = self.alloc_page()?;
-            block_table.push(pid);
+        if block_table.len() >= needed {
+            return Ok(());
         }
+        let add = needed - block_table.len();
+        if !self.can_alloc_pages(add) {
+            bail!(
+                "PagedKvPool exhausted: need {add} more pages ({} available out of {})",
+                self.unpinned_page_count(),
+                self.total_pages
+            );
+        }
+        let mut newly_alloc = Vec::with_capacity(add);
+        for _ in 0..add {
+            match self.alloc_page() {
+                Ok(pid) => newly_alloc.push(pid),
+                Err(e) => {
+                    self.release_pages(&newly_alloc);
+                    return Err(e);
+                }
+            }
+        }
+        block_table.extend_from_slice(&newly_alloc);
         Ok(())
     }
 
-    /// Export up to `max_entries` most-recently-used intact Radix+SWA snapshots for graceful SIGTERM persistence!
-    pub fn export_intact_snapshots(&self, max_entries: usize) -> Vec<(Vec<u32>, Vec<i32>, &PinnedHostBuf)> {
+    /// Export up to `max_entries` most-recently-used intact text-only Radix+SWA snapshots for graceful SIGTERM persistence!
+    /// Returns `(tokens, pages, swa_buf, earliest_valid_pos, abl_on)`.
+    pub fn export_intact_snapshots(
+        &self,
+        max_entries: usize,
+    ) -> Vec<(Vec<u32>, Vec<i32>, &PinnedHostBuf, usize, bool)> {
         let mut snaps: Vec<&SwaPrefixSnapshot> = self.swa_snapshots.values().collect();
         snaps.sort_by(|a, b| b.last_used.cmp(&a.last_used));
         let mut out = Vec::new();
         for s in snaps {
             if out.len() >= max_entries {
                 break;
+            }
+            // Do not persist multimodal snapshots to disk since synthetic media embeddings are ephemeral.
+            if !s.media_spans.is_empty() {
+                continue;
             }
             let mut pages = Vec::with_capacity(s.page_hashes.len());
             let mut all_ok = true;
@@ -473,7 +644,13 @@ impl PagedKvPool {
                 }
             }
             if all_ok && !pages.is_empty() {
-                out.push((s.tokens.clone(), pages, &s.swa_pinned));
+                out.push((
+                    s.tokens.clone(),
+                    pages,
+                    &s.swa_pinned,
+                    s.earliest_valid_pos,
+                    s.abl_on,
+                ));
             }
         }
         out
@@ -496,5 +673,107 @@ mod tests {
         assert_eq!(ha[1], hb[1]);
         assert_ne!(ha[2], hb[2]);
         assert_ne!(ha[3], hb[3]);
+    }
+
+    #[test]
+    fn ensure_pages_oom_rollback_leaks_zero_pages() {
+        let mut pool = PagedKvPool::new(128, 1); // 2 physical pages total
+        let mut bt = Vec::new();
+        assert!(pool.ensure_pages(&mut bt, 192).is_err());
+        assert!(bt.is_empty(), "block_table must stay empty on OOM");
+        assert!(pool.can_alloc_pages(2), "zero pages may be leaked on ensure_pages failure");
+        assert!(pool.ensure_pages(&mut bt, 128).is_ok());
+        assert_eq!(bt.len(), 2);
+        pool.release_pages(&bt);
+        assert!(pool.can_alloc_pages(2));
+    }
+
+    #[test]
+    fn swa_validity_rejects_overwritten_ring_on_subprefix_and_exact_match() {
+        // Reproduces exact SWA ring overwrite boundary:
+        // swa_ring = 2560, swa_window = 2048, committed length = 4606,
+        // 16 rejected verify rows wrote through pos 4622 -> earliest_valid_pos = 4622 - 2560 = 2062.
+        let mut pool = PagedKvPool::new(16_384, 2);
+        let tokens: Vec<u32> = (0..4606u32).collect();
+        let mut bt = Vec::new();
+        pool.ensure_pages(&mut bt, tokens.len()).unwrap();
+        pool.register_prefix_full(
+            &tokens,
+            &bt,
+            PinnedHostBuf::empty_for_test(),
+            None,
+            None,
+            2062, // earliest_valid_pos after 16 rejected verify rows
+            false,
+            &[],
+        );
+        pool.release_pages(&bt);
+
+        // Sub-prefix query at 4097 tokens (matches 4096): needs SWA back to 4097 - 2048 = 2049 < 2062 -> MUST MISS!
+        let mut q_sub = tokens[..4096].to_vec();
+        q_sub.push(999_999);
+        assert!(
+            pool.match_and_pin_prefix_ex(&q_sub, &[], false, 2560, 2048).is_none(),
+            "sub-prefix needing overwritten SWA position 2049 must be rejected when earliest_valid_pos=2062"
+        );
+
+        // Full query at 4607 tokens (matches page-aligned 4544 = 71*64): needs SWA back to 4545 - 2048 = 2497 >= 2062 -> MUST HIT!
+        let mut q_full = tokens.clone();
+        q_full.push(999_999);
+        let hit = pool
+            .match_and_pin_prefix_ex(&q_full, &[], false, 2560, 2048)
+            .expect("query whose SWA window starts at 2497 >= 2062 must hit");
+        assert_eq!(hit.0, 4544);
+        assert_eq!(hit.4, 2062);
+        pool.release_pages(&hit.1);
+    }
+
+    #[test]
+    fn media_span_identity_and_abl_flag_prevent_prefix_aliasing() {
+        let mut pool = PagedKvPool::new(4096, 2);
+        let tokens: Vec<u32> = (0..256u32).collect();
+        let span_a = vec![MediaSpanIdentity {
+            start_pos: 10,
+            n_tokens: 64,
+            identity: 0x1111_2222_3333_4444_5555_6666_7777_8888u128,
+        }];
+        let span_b = vec![MediaSpanIdentity {
+            start_pos: 10,
+            n_tokens: 64,
+            identity: 0xAAAA_BBBB_CCCC_DDDD_EEEE_FFFF_0000_1111u128,
+        }];
+        let mut bt = Vec::new();
+        pool.ensure_pages(&mut bt, tokens.len()).unwrap();
+        pool.register_prefix_full(
+            &tokens,
+            &bt,
+            PinnedHostBuf::empty_for_test(),
+            None,
+            None,
+            0,
+            false,
+            &span_a,
+        );
+        pool.release_pages(&bt);
+
+        let mut query = tokens.clone();
+        query.push(777);
+
+        // Different 128-bit media identity with identical token IDs -> MUST MISS!
+        assert!(
+            pool.match_and_pin_prefix_ex(&query, &span_b, false, 2560, 2048).is_none(),
+            "distinct 128-bit media identities must never alias even with identical synthetic token IDs"
+        );
+        // Same media identity, wrong abl_on -> MUST MISS!
+        assert!(
+            pool.match_and_pin_prefix_ex(&query, &span_a, true, 2560, 2048).is_none(),
+            "abl_on=true query must not reuse abl_on=false KV prefix"
+        );
+        // Same media identity + same abl_on -> MUST HIT!
+        let hit = pool
+            .match_and_pin_prefix_ex(&query, &span_a, false, 2560, 2048)
+            .expect("matching media identity and abl_on must hit");
+        assert_eq!(hit.0, 256);
+        pool.release_pages(&hit.1);
     }
 }

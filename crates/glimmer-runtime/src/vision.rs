@@ -10,8 +10,58 @@ use glimmer_cuda::runtime::{
 };
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
+
+/// Bump whenever vision preprocessing or ViT math changes to invalidate cached embeddings & prefixes.
+pub const VISION_ENCODER_REV: u32 = 2;
+
+/// Fast deterministic 128-bit hash (two independent 64-bit FNV/SplitMix lanes) for media identity.
+pub fn hash_bytes_128(bytes: &[u8]) -> u128 {
+    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h2: u64 = 0x8422_2325_cbf2_9ce4;
+    for (idx, &b) in bytes.iter().enumerate() {
+        h1 ^= b as u64;
+        h1 = h1.wrapping_mul(0x0000_0100_0000_01b3);
+        h2 ^= (b as u64).wrapping_add((idx as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        h2 = h2.rotate_left(13).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    }
+    // Final SplitMix64 avalanche on both lanes
+    let mix = |mut z: u64| -> u64 {
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    };
+    ((mix(h1) as u128) << 64) | (mix(h2) as u128)
+}
+
+/// Ordered 128-bit identity covering encoder rev, pair mode, both frames, source dimensions,
+/// target grid, token budget, and output token count.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_media_identity(
+    is_video_pair: bool,
+    prev_hash: u128,
+    cur_hash: u128,
+    orig_w: u32,
+    orig_h: u32,
+    tw: usize,
+    th: usize,
+    max_tokens: usize,
+    n_tokens: usize,
+) -> u128 {
+    let mut buf = Vec::with_capacity(72);
+    buf.extend_from_slice(&VISION_ENCODER_REV.to_le_bytes());
+    buf.push(u8::from(is_video_pair));
+    buf.extend_from_slice(&prev_hash.to_le_bytes());
+    buf.extend_from_slice(&cur_hash.to_le_bytes());
+    buf.extend_from_slice(&orig_w.to_le_bytes());
+    buf.extend_from_slice(&orig_h.to_le_bytes());
+    buf.extend_from_slice(&(tw as u64).to_le_bytes());
+    buf.extend_from_slice(&(th as u64).to_le_bytes());
+    buf.extend_from_slice(&(max_tokens as u64).to_le_bytes());
+    buf.extend_from_slice(&(n_tokens as u64).to_le_bytes());
+    hash_bytes_128(&buf)
+}
 
 /// One encoded image or 2-frame video chunk, ready to splice into target prefill embeddings.
 #[derive(Debug, Clone)]
@@ -20,10 +70,12 @@ pub struct EncodedMediaChunk {
     pub time_s: f64,
     /// Number of projected vision tokens (`n_out`).
     pub n_tokens: usize,
-    /// Row-major `[n_tokens, 6656]` F32 embeddings in target LLM space (pre-unweighted-RMSNorm).
-    pub embeddings: Vec<f32>,
-    /// Deterministic 64-bit content hash for KV prefix caching across turns.
+    /// Shared immutable row-major `[n_tokens, 6656]` F32 embeddings in target LLM space (zero-copy across caches!).
+    pub embeddings: Arc<Vec<f32>>,
+    /// Deterministic 64-bit content hash (for logging/diagnostics).
     pub content_hash: u64,
+    /// Full ordered 128-bit media identity (prev+cur frame, preprocess, grid, budget, pair mode, rev).
+    pub identity: u128,
 }
 
 /// Reusable double-buffered pinned host staging + async DMA stream for 25 GB/s PCIe 4.0 x16 layer streaming.
@@ -870,6 +922,11 @@ impl GlimmerVisionEncoder {
         )?;
         let embeddings = embs.pop().unwrap();
         let n_tokens = embeddings.len() / self.proj_dim;
+        let prev_h128 = if use_video { hash_bytes_128(f0) } else { 0u128 };
+        let cur_h128 = hash_bytes_128(raw_rgb);
+        let identity = compute_media_identity(
+            use_video, prev_h128, cur_h128, orig_w, orig_h, tw, th, cap_tokens, n_tokens,
+        );
         let ms = t0.elapsed().as_secs_f64() * 1000.0;
         eprintln!(
             "[glimmer-vision] Encoded {} {orig_w}x{orig_h} -> {tw}x{th} ({n_tokens} tokens) in {ms:.1} ms",
@@ -878,8 +935,9 @@ impl GlimmerVisionEncoder {
         Ok(EncodedMediaChunk {
             time_s,
             n_tokens,
-            embeddings,
+            embeddings: Arc::new(embeddings),
             content_hash,
+            identity,
         })
     }
 
@@ -1359,13 +1417,27 @@ impl GlimmerVisionEncoder {
             let embs = self.encode_frame_pairs_gpu(&slice_pairs, None, tw, th, true, stream, cublas, ws_wtmp)?;
             for (k, emb) in embs.into_iter().enumerate() {
                 let n_tokens = emb.len() / self.proj_dim;
-                let time_s = frame_pairs[idx + k].2;
+                let (f0, f1, time_s) = frame_pairs[idx + k];
+                let r0 = &raw_frames[f0 * frame_bytes..(f0 + 1) * frame_bytes];
+                let r1 = &raw_frames[f1 * frame_bytes..(f1 + 1) * frame_bytes];
+                let identity = compute_media_identity(
+                    true,
+                    hash_bytes_128(r0),
+                    hash_bytes_128(r1),
+                    orig_w,
+                    orig_h,
+                    tw,
+                    th,
+                    self.image_max_tokens,
+                    n_tokens,
+                );
                 let c_hash = hash_base.wrapping_add(((idx + k) as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
                 chunks.push(EncodedMediaChunk {
                     time_s,
                     n_tokens,
-                    embeddings: emb,
+                    embeddings: Arc::new(emb),
                     content_hash: c_hash,
+                    identity,
                 });
             }
             idx += cur_b;

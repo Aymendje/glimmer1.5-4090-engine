@@ -53,6 +53,9 @@ pub struct HybridKvCache {
     pub swa_ring: usize,
     pub max_batch: usize,
     pub swa_q8: bool,
+    /// Fingerprint of model weights, tokenizer, prefill mode, and ABL configuration so
+    /// incompatible disk snapshots are automatically ignored on startup.
+    pub config_fingerprint: u64,
     pub layers: Vec<LayerKv>,
     pub n_global: usize,
     pub n_swa: usize,
@@ -151,6 +154,7 @@ impl HybridKvCache {
             swa_ring,
             max_batch,
             swa_q8,
+            config_fingerprint: 0,
             layers,
             n_global,
             n_swa,
@@ -474,7 +478,11 @@ impl HybridKvCache {
     }
 
     fn snapshot_magic(&self) -> &'static [u8; 4] {
-        if self.swa_q8 { b"GKV2" } else { b"GKV1" }
+        if self.swa_q8 { b"GKV4" } else { b"GKV3" }
+    }
+
+    fn paged_snapshot_magic(&self) -> &'static [u8; 4] {
+        if self.swa_q8 { b"GKP4" } else { b"GKP3" }
     }
 
     /// Park the currently active GPU KV cache (slot 0 + optional DFlash 2 ring) into pinned DDR4 RAM over PCIe 4.0 x16!
@@ -632,52 +640,74 @@ impl HybridKvCache {
             let _ = self.park_active(&active_id, dflash, stream);
         }
         std::fs::create_dir_all(dir)?;
-        if let Ok(entries) = std::fs::read_dir(dir) {
-            for e in entries.flatten() {
-                if e.path().extension().and_then(|s| s.to_str()) == Some("kvslot") {
-                    let _ = std::fs::remove_file(e.path());
-                }
-            }
-        }
         let mut saved = 0usize;
         let t0 = Instant::now();
         let magic = self.snapshot_magic();
+        let mut written_files = std::collections::HashSet::new();
         for (slot_id, slot) in &self.parked {
             let safe_name: String = slot_id
                 .chars()
                 .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
                 .collect();
-            let path = dir.join(format!("{safe_name}.kvslot"));
-            let mut f = std::fs::File::create(&path)?;
-            let g_bytes = slot.global_pinned.len_bytes() as u64;
-            let s_bytes = slot.swa_pinned.len_bytes() as u64;
-            let d_bytes = slot.dflash_pinned.as_ref().map(|b| b.len_bytes() as u64).unwrap_or(0);
-            f.write_all(magic)?;
-            f.write_all(&(self.max_ctx as u64).to_le_bytes())?;
-            f.write_all(&(self.swa_ring as u64).to_le_bytes())?;
-            f.write_all(&(self.n_global as u64).to_le_bytes())?;
-            f.write_all(&(self.n_swa as u64).to_le_bytes())?;
-            f.write_all(&(slot.seq_len as u64).to_le_bytes())?;
-            f.write_all(&g_bytes.to_le_bytes())?;
-            f.write_all(&s_bytes.to_le_bytes())?;
-            f.write_all(&d_bytes.to_le_bytes())?;
-            let id_bytes = slot_id.as_bytes();
-            f.write_all(&(id_bytes.len() as u32).to_le_bytes())?;
-            f.write_all(id_bytes)?;
-            for &tok in &slot.tokens {
-                f.write_all(&tok.to_le_bytes())?;
-            }
-            unsafe {
-                let gs = std::slice::from_raw_parts(slot.global_pinned.as_ptr() as *const u8, g_bytes as usize);
-                f.write_all(gs)?;
-                let ss = std::slice::from_raw_parts(slot.swa_pinned.as_ptr() as *const u8, s_bytes as usize);
-                f.write_all(ss)?;
-                if let Some(ref df) = slot.dflash_pinned {
-                    let ds = std::slice::from_raw_parts(df.as_ptr() as *const u8, d_bytes as usize);
-                    f.write_all(ds)?;
+            let final_name = format!("{safe_name}.kvslot");
+            let final_path = dir.join(&final_name);
+            let tmp_path = dir.join(format!("{safe_name}.kvslot.tmp"));
+            let write_res: Result<()> = (|| {
+                let mut f = std::fs::File::create(&tmp_path)?;
+                let g_bytes = slot.global_pinned.len_bytes() as u64;
+                let s_bytes = slot.swa_pinned.len_bytes() as u64;
+                let d_bytes = slot.dflash_pinned.as_ref().map(|b| b.len_bytes() as u64).unwrap_or(0);
+                f.write_all(magic)?;
+                f.write_all(&self.config_fingerprint.to_le_bytes())?;
+                f.write_all(&(self.max_ctx as u64).to_le_bytes())?;
+                f.write_all(&(self.swa_ring as u64).to_le_bytes())?;
+                f.write_all(&(self.n_global as u64).to_le_bytes())?;
+                f.write_all(&(self.n_swa as u64).to_le_bytes())?;
+                f.write_all(&(slot.seq_len as u64).to_le_bytes())?;
+                f.write_all(&g_bytes.to_le_bytes())?;
+                f.write_all(&s_bytes.to_le_bytes())?;
+                f.write_all(&d_bytes.to_le_bytes())?;
+                let id_bytes = slot_id.as_bytes();
+                f.write_all(&(id_bytes.len() as u32).to_le_bytes())?;
+                f.write_all(id_bytes)?;
+                for &tok in &slot.tokens {
+                    f.write_all(&tok.to_le_bytes())?;
+                }
+                unsafe {
+                    let gs = std::slice::from_raw_parts(slot.global_pinned.as_ptr() as *const u8, g_bytes as usize);
+                    f.write_all(gs)?;
+                    let ss = std::slice::from_raw_parts(slot.swa_pinned.as_ptr() as *const u8, s_bytes as usize);
+                    f.write_all(ss)?;
+                    if let Some(ref df) = slot.dflash_pinned {
+                        let ds = std::slice::from_raw_parts(df.as_ptr() as *const u8, d_bytes as usize);
+                        f.write_all(ds)?;
+                    }
+                }
+                f.sync_all()?;
+                std::fs::rename(&tmp_path, &final_path)?;
+                Ok(())
+            })();
+            match write_res {
+                Ok(()) => {
+                    written_files.insert(final_name);
+                    saved += 1;
+                }
+                Err(e) => {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    eprintln!("[glimmer-kv] Warning: failed to persist slot '{slot_id}': {e}");
                 }
             }
-            saved += 1;
+        }
+        // Retire stale `.kvslot` and stray `.kvslot.tmp` files only after new snapshots are published.
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for e in entries.flatten() {
+                let name = e.file_name().to_string_lossy().into_owned();
+                if (name.ends_with(".kvslot") && !written_files.contains(&name))
+                    || name.ends_with(".kvslot.tmp")
+                {
+                    let _ = std::fs::remove_file(e.path());
+                }
+            }
         }
         eprintln!(
             "[glimmer-kv] Saved {saved} KV slot snapshot(s) to {} in {:.1} ms",
@@ -708,6 +738,10 @@ impl HybridKvCache {
             let Ok(mut f) = std::fs::File::open(&path) else { continue };
             let mut magic = [0u8; 4];
             if f.read_exact(&mut magic).is_err() || &magic != expected_magic {
+                continue;
+            }
+            let Ok(f_fp) = read_u64(&mut f) else { continue };
+            if f_fp != self.config_fingerprint {
                 continue;
             }
             let Ok(f_max_ctx) = read_u64(&mut f) else { continue };
@@ -782,6 +816,8 @@ impl HybridKvCache {
 
     /// Persist up to `max_entries` warm Radix+SWA snapshots from `PagedKvPool` to `dir` as `.kvpaged`
     /// files on graceful SIGTERM so warm prefixes survive container restarts in Unified Paged Mode!
+    /// Uses versioned magic (`GKP3`/`GKP4`), model/config fingerprint, `earliest_valid_pos`, `abl_on`,
+    /// checked writes, and atomic rename publication.
     pub fn save_paged_radix_to_dir(
         &self,
         pool: &crate::paged_kv::PagedKvPool,
@@ -790,45 +826,66 @@ impl HybridKvCache {
         stream: &CudaStream,
     ) -> Result<usize> {
         std::fs::create_dir_all(dir)?;
-        if let Ok(entries) = std::fs::read_dir(dir) {
-            for e in entries.flatten() {
-                if e.path().extension().and_then(|s| s.to_str()) == Some("kvpaged") {
-                    let _ = std::fs::remove_file(e.path());
+        let snaps = pool.export_intact_snapshots(max_entries);
+        let magic = self.paged_snapshot_magic();
+        let t0 = Instant::now();
+        let mut saved = 0usize;
+        let mut written_files = std::collections::HashSet::new();
+        for (idx, (tokens, pages, swa_buf, earliest_valid_pos, abl_on)) in snaps.into_iter().enumerate() {
+            let Ok(global_buf) = self.park_global_pages(&pages, stream) else { continue };
+            let final_name = format!("radix_{idx:02}.kvpaged");
+            let final_path = dir.join(&final_name);
+            let tmp_path = dir.join(format!("radix_{idx:02}.kvpaged.tmp"));
+            let write_res: Result<()> = (|| {
+                let mut f = std::fs::File::create(&tmp_path)?;
+                let g_bytes = global_buf.len_bytes() as u64;
+                let s_bytes = swa_buf.len_bytes() as u64;
+                f.write_all(magic)?;
+                f.write_all(&self.config_fingerprint.to_le_bytes())?;
+                f.write_all(&(self.max_ctx as u64).to_le_bytes())?;
+                f.write_all(&(self.swa_ring as u64).to_le_bytes())?;
+                f.write_all(&(self.n_global as u64).to_le_bytes())?;
+                f.write_all(&(self.n_swa as u64).to_le_bytes())?;
+                f.write_all(&(earliest_valid_pos as u64).to_le_bytes())?;
+                f.write_all(&[u8::from(abl_on)])?;
+                f.write_all(&(tokens.len() as u64).to_le_bytes())?;
+                f.write_all(&(pages.len() as u64).to_le_bytes())?;
+                f.write_all(&g_bytes.to_le_bytes())?;
+                f.write_all(&s_bytes.to_le_bytes())?;
+                for &tok in &tokens {
+                    f.write_all(&tok.to_le_bytes())?;
+                }
+                unsafe {
+                    let gs = std::slice::from_raw_parts(global_buf.as_ptr() as *const u8, g_bytes as usize);
+                    f.write_all(gs)?;
+                    let ss = std::slice::from_raw_parts(swa_buf.as_ptr() as *const u8, s_bytes as usize);
+                    f.write_all(ss)?;
+                }
+                f.sync_all()?;
+                std::fs::rename(&tmp_path, &final_path)?;
+                Ok(())
+            })();
+            match write_res {
+                Ok(()) => {
+                    written_files.insert(final_name);
+                    saved += 1;
+                }
+                Err(e) => {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    eprintln!("[glimmer-kv] Warning: failed to persist paged snapshot #{idx}: {e}");
                 }
             }
         }
-        let snaps = pool.export_intact_snapshots(max_entries);
-        if snaps.is_empty() {
-            return Ok(0);
-        }
-        let magic = if self.swa_q8 { b"GKP2" } else { b"GKP1" };
-        let t0 = Instant::now();
-        let mut saved = 0usize;
-        for (idx, (tokens, pages, swa_buf)) in snaps.into_iter().enumerate() {
-            let Ok(global_buf) = self.park_global_pages(&pages, stream) else { continue };
-            let path = dir.join(format!("radix_{idx:02}.kvpaged"));
-            let Ok(mut f) = std::fs::File::create(&path) else { continue };
-            let g_bytes = global_buf.len_bytes() as u64;
-            let s_bytes = swa_buf.len_bytes() as u64;
-            let _ = f.write_all(magic);
-            let _ = f.write_all(&(self.max_ctx as u64).to_le_bytes());
-            let _ = f.write_all(&(self.swa_ring as u64).to_le_bytes());
-            let _ = f.write_all(&(self.n_global as u64).to_le_bytes());
-            let _ = f.write_all(&(self.n_swa as u64).to_le_bytes());
-            let _ = f.write_all(&(tokens.len() as u64).to_le_bytes());
-            let _ = f.write_all(&(pages.len() as u64).to_le_bytes());
-            let _ = f.write_all(&g_bytes.to_le_bytes());
-            let _ = f.write_all(&s_bytes.to_le_bytes());
-            for &tok in &tokens {
-                let _ = f.write_all(&tok.to_le_bytes());
+        // Retire stale generation files only after new snapshots are published cleanly.
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for e in entries.flatten() {
+                let name = e.file_name().to_string_lossy().into_owned();
+                if (name.ends_with(".kvpaged") && !written_files.contains(&name))
+                    || name.ends_with(".kvpaged.tmp")
+                {
+                    let _ = std::fs::remove_file(e.path());
+                }
             }
-            unsafe {
-                let gs = std::slice::from_raw_parts(global_buf.as_ptr() as *const u8, g_bytes as usize);
-                let _ = f.write_all(gs);
-                let ss = std::slice::from_raw_parts(swa_buf.as_ptr() as *const u8, s_bytes as usize);
-                let _ = f.write_all(ss);
-            }
-            saved += 1;
         }
         if saved > 0 {
             eprintln!(
@@ -841,6 +898,7 @@ impl HybridKvCache {
     }
 
     /// Reload persisted `.kvpaged` Radix+SWA snapshots directly into `PagedKvPool` on startup!
+    /// Rejects legacy snapshots without `GKP3`/`GKP4` magic or mismatched `config_fingerprint`.
     pub fn load_paged_radix_from_dir(
         &self,
         pool: &mut crate::paged_kv::PagedKvPool,
@@ -850,7 +908,7 @@ impl HybridKvCache {
         if !dir.is_dir() {
             return Ok(0);
         }
-        let expected_magic = if self.swa_q8 { b"GKP2" } else { b"GKP1" };
+        let expected_magic = self.paged_snapshot_magic();
         let t0 = Instant::now();
         let mut loaded = 0usize;
         let read_u64 = |f: &mut std::fs::File| -> Result<u64> {
@@ -868,6 +926,10 @@ impl HybridKvCache {
             if f.read_exact(&mut magic).is_err() || &magic != expected_magic {
                 continue;
             }
+            let Ok(f_fp) = read_u64(&mut f) else { continue };
+            if f_fp != self.config_fingerprint {
+                continue;
+            }
             let Ok(f_max_ctx) = read_u64(&mut f) else { continue };
             let Ok(f_swa_ring) = read_u64(&mut f) else { continue };
             let Ok(f_ng) = read_u64(&mut f) else { continue };
@@ -879,6 +941,10 @@ impl HybridKvCache {
             {
                 continue;
             }
+            let Ok(f_earliest_valid) = read_u64(&mut f) else { continue };
+            let mut abl_b = [0u8; 1];
+            if f.read_exact(&mut abl_b).is_err() { continue; }
+            let f_abl_on = abl_b[0] != 0;
             let Ok(tok_len) = read_u64(&mut f) else { continue };
             let Ok(n_pages) = read_u64(&mut f) else { continue };
             let Ok(g_bytes) = read_u64(&mut f) else { continue };
@@ -910,7 +976,16 @@ impl HybridKvCache {
                 continue;
             }
             if self.restore_global_pages(&pages, &g_buf, stream).is_ok() {
-                pool.register_prefix_with_swa_and_slot(&tokens, &pages, s_buf, None);
+                pool.register_prefix_full(
+                    &tokens,
+                    &pages,
+                    s_buf,
+                    None,
+                    None,
+                    f_earliest_valid as usize,
+                    f_abl_on,
+                    &[],
+                );
                 pool.release_pages(&pages); // ref_count=0 so cached & evictable!
                 loaded += 1;
             } else {

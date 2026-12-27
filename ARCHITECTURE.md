@@ -163,7 +163,7 @@ Instead of drafting only a single linear 15-token chain, DDTree builds a **topol
 2. **Single-pass target verification**: All 16 tree nodes are verified in **one** captured `M=16` target CUDA Graph execution using `depths[16]` (passed to `rt_qk_norm_rope_tree` so RoPE positions match tree depth) and `anc_mask[16]` (16-bit ancestor mask inside SWA & Global verify kernels so every node attends strictly to its ancestors + KV history).
 3. **Exact Lossless Verification**:
    - **Greedy (`temp == 0`)**: Walks the tree matching exact target `argmax` at each depth; appends 1 exact bonus token from the final matched node.
-   - **Sampled (`temp > 0`)**: Performs proven **TVD = 0 multi-child max-coupling** rejection sampling across sibling branches at each tree node (`residual = normalize(max(0, p_target - q_siblings))`), guaranteeing the exact same output distribution as plain target sampling.
+   - **Sampled (`temp > 0`)**: Performs proven **TVD = 0 multi-child max-coupling** across distinct sibling branches at each tree node — accepting each distinct child $x_j$ with exact target probability $p(x_j)$ and, on a miss, drawing from the target distribution restricted to the complement $V \setminus C$ — guaranteeing the exact same output distribution as plain target sampling.
 4. **Batched `B=2..4` Mini-DDTree**: Active concurrent slots share the 4 DFlash tap slots and run batched tree drafting + verification.
 5. **Race-free KV & Tap Compaction**: After selecting the winning path of length `L`, `rt_swa_compact_f16_kernel`, `rt_global_compact_q4_paged_kernel`, and `df_compact_taps_kernel` compact the non-contiguous tree node indices into `[pos .. pos + L)` via register staging (safe even when source and destination ranges overlap).
 6. **Adaptive Cooldown (`GLIMMER_ADAPTIVE_SPEC=1`)**: Tracks per-job rolling EMA `spec_ema_tok_per_step`; temporarily skips drafting when `room_gen <= 1` or on uncompressible stretches where speculation yield drops near `1.0`, avoiding wasted draft latency and tap resyncs.
@@ -177,9 +177,15 @@ Instead of drafting only a single linear 15-token chain, DDTree builds a **topol
 - Each full 64-token page is indexed by a chained FNV-1a prefix hash (`compute_page_hashes`) with reference counting (`ref_count`) and LRU eviction when free pages run low.
 
 ### Mathematically Exact Sub-Prefix SWA Ring Reuse (`paged_kv.rs`)
-Because `swa_ring = 2560` is strictly larger than `swa_window = 2048` (leaving `512` extra positions of non-overwritten ring history), any 64-token-aligned sub-prefix `p_len` of a cached sequence of length `S` can safely reuse its SWA ring **if and only if**:
-$$S - (p_{\text{len}} - 2048) \le 2560 - 64 \iff S - p_{\text{len}} \le 448$$
-(with a `+64`-token safety margin). This enables exact Radix + SWA prefix hits for branched queries (e.g., Push Vision Streaming queries against a warm rolling frame buffer, dropping prefill from `429 ms → 54 ms`, and multi-turn document Q&A!).
+Because `swa_ring = 2560` is strictly larger than `swa_window = 2048` (leaving `512` extra positions of non-overwritten ring history), each cached prefix entry explicitly tracks `earliest_valid_pos` (advanced across every prefill chunk, decode step, and **all** `n_written_kv` rows written during speculative verify — including rejected draft rows!). Any 64-token-aligned sub-prefix `p_len` can safely reuse its SWA ring **if and only if** the earliest position still intact in the ring covers the entire needed SWA window:
+$$\text{earliest\_valid\_pos} \le \max\bigl(0,\; (p_{\text{len}} + 1) - 2048\bigr)$$
+Furthermore, every Radix page hash chains both token IDs, 128-bit `MediaSpanIdentity` spans (covering image/video pixels, temporal previous frame, token budget, and encoder revision), and `abl_on` state so distinct media inputs or ABL modes can never alias in KV cache.
+
+### Hardened Sampling, Verification & Persistence (`v2.12.0`)
+- **Unified Exact Sampler & Verifier**: Penalties (unbounded host counts), `logit_bias`, and JSON/ATEM FSM guards always apply across the full unpermuted vocabulary *before* `top_k` / `min_p` / `top_p` truncation; `top_k == 0` evaluates the full vocabulary; ties break deterministically by smallest token ID; and DFlash tree/sequence verifiers update branch-local penalty counts immediately on each emitted token within a step. Fast GPU argmax / Top-64 paths still trigger automatically when no penalties, bias, guards, logprobs, or `top_k == 0 / > 64` are active.
+- **Zero-Copy Vision Embeddings & Combined Cache Budget**: `EncodedMediaChunk.embeddings` is `Arc<Vec<f32>>` shared zero-copy across caches, streaming history, and `VisionEmbeddingMap`; `vision_cache` and `pdf_doc_cache` share one deduplicated byte budget and skip oversized entries without evicting warm entries.
+- **Versioned Fingerprinted Atomic Snapshots (`GKV3`/`GKV4`, `GKP3`/`GKP4`)**: Persisted `.kvslot` and `.kvpaged` snapshots validate a model/layout `config_fingerprint` (`n_layers`, `d_model`, `d_ff`, `vocab_size`, `swa_pattern`, `swa_window`, `max_ctx`, `swa_ring`, `swa_q8`) and write atomically via `.tmp` + `fsync` + `rename`.
+- **DFlash Slot Isolation**: Newly acquired or resynced DFlash 2 drafter slots clear their ring and pass `d_min_pos` / `d_seq_min_pos` into non-causal drafter attention kernels so stale K/V from prior sessions can never be read.
 
 ### Multi-Tier Transfer Paths
 1. **Live GPU-to-GPU D2D SWA Fork (`~0.11 ms`)**: If a matching prefix snapshot still resides cleanly in an idle GPU SWA slot (`live_gpu_slot`), `cudaMemcpyAsync` D2D forks it without touching PCIe.
@@ -240,7 +246,7 @@ Recording dead ends and subtle hardware findings prevents future sessions from r
 | **Hybrid `BM=64 + ks=2` for `M=33..64` (`GLIMMER_EXL3_BM32=2`)** | Slower than pure `BM=32` by **`+3.3 ms`** (`M=33..64`) and `+1.3 ms` on `B=16 avg_pf`. | **REJECTED (`BM32=1` locked).** `BM=32` keeps fused Hadamard-128 in smem without `ws_Z` DRAM traffic. |
 | **SWA `Q8_0` KV (`GLIMMER_SWA_Q8=1`)** | Saves `~731 MiB` VRAM at `B=16`, slight quality risk on edge-case long/needle prompts. | **DEFAULT OFF (`0`).** Quality over VRAM; `22,950 MiB` already leaves `1.6 GiB` headroom in FP16. |
 | **Further tuning `SWA M=16 Verify` or `Softcap+Top64`** | Already **`0.565 ms`** across 39L and **`0.039 ms`** respectively. | **AT SILICON ROOFLINE.** No meaningful wall-clock gain remains. |
-| **Further tuning `Q6_K lm_head` or `EXL3 M=16`** | `Q6_K`: **`905.0 GB/s`** (90.5% of 1,008 GB/s); `EXL3 M=16`: **`865–874 GB/s`** (91–92% practical); solo verify (`21.08 ms`) within `< 1.5%` of physical GDDR6X wall (`~19.6 ms`). | **AT SILICON ROOFLINE.** Future speedups must come from higher acceptance per step (algorithmic / drafter quality), not memory-bound single-step kernel tweaks. |
+| **Further tuning `Q6_K lm_head` or `EXL3 M=16`** | `Q6_K`: **`905.0 GB/s`** (90.5% of 1,008 GB/s); `EXL3 M=16`: **`865–874 GB/s`** (91–92% practical); solo verify (`21.08 ms`) is `7.55%` above the idealized GDDR6X weight-read floor (`~19.6 ms`). | **NEAR SILICON ROOFLINE.** Future speedups must come from higher acceptance per step, batched global KV sharing, or launch/ingest overhead reduction rather than single-step weight-bandwidth micro-tweaks. |
 
 ### Subtle Bugs Already Squashed (Regression Watchlist)
 1. **Multi-token UTF-8 splitting (`v2.11.1`)**: Never call `tokenizer.decode_token(tok)` per token on streaming, `raw_full`, CLI, or FSM paths — always use `Utf8TokenDecoder` / `GlimmerStreamParser::push_token_id` / `tokenizer.token_bytes(tok)`.
@@ -263,12 +269,13 @@ Recording dead ends and subtle hardware findings prevents future sessions from r
 | `v2.10.0` (Cycle 5) | DFlash 2 **DDTree** (`K=4`, exact greedy & TVD=0 sampled, solo + batched Mini-DDTree), `BM=32` short prefill, exact Top-8+refill, adaptive spec, 2 GiB PDF/vision cache | Rust greedy **`+43.1%`** (`187.6 tok/s`), 101K decode **`+64.2%`** (`269.2 tok/s`), short prefill **`-39.1%`** (`28.4 ms`) |
 | `v2.11.0` | **Push Vision Streaming** (`WS /v1/stream/vision` + HTTP MCP API), CPU `8×6` tile-diff (`1.6 ms`), `temporal_pair`, **Sub-Prefix SWA Ring Reuse** | Live WS query prefill `429 → 54 ms` (`86 ms` total latency), 4p PDF `3.48 → 2.08 s` |
 | `v2.11.1` | Flat O(1) `token_bytes` + stateful `Utf8TokenDecoder` across streaming, `finalize()`, JSON/ATEM FSMs, logprobs, and CLI | Zero `U+FFFD` on multi-token checkboxes & 4-byte emoji (`17/17` unit tests + live 5/5 pass) |
+| `v2.12.0` | Phase 1 Correctness & Safety Hardening: unified exact sampler/verifier (intra-step penalties, guards-before-top-k, `top_k=0`, tie-breaking), `earliest_valid_pos` SWA invariant, 128-bit `MediaSpanIdentity`, zero-copy `Arc` vision embeddings, homogeneous ABL batching, DFlash `d_min_pos` slot isolation, nullable/union/`$ref` JSON Schema FSM, byte-aligned multi-token logprobs, non-panicking ROI + `clear_gen`, `GKP3`/`GKP4` fingerprinted atomic snapshots, exact prefill default ON | Full workspace unit test suite (including all 11 regression probes) green + zero precision or VRAM regression |
 
 ---
 
 ## 11. Concrete Next Avenues (If Resuming Later)
 
-Since single-step RTX 4090 memory kernels are within `< 1.5%` of physical GDDR6X peak, highest-leverage future work is architectural/feature-level:
+Since single-step RTX 4090 weight-read kernels are near physical GDDR6X peak (`7.55%` above idealized floor), highest-leverage future work is architectural/algorithmic:
 
 1. **Higher Speculative Acceptance (Beyond DDTree `K=4`)**:
    - Dynamic tree shape adaptation (deeper/narrower tree when top-1 confidence is high, wider/shallower on uncertain prose) using the already-tracked `dflash_depth_accepts[16]` telemetry.

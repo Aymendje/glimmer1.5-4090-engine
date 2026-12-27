@@ -5,7 +5,11 @@ use glimmer_core::gguf::{dequantize_slice, GgmlType, GgufFile, GgufValue};
 use glimmer_cuda::runtime::{rt_repack_kquant, rt_repack_q6k_permuted, CudaStream, GpuBuf};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Instant;
+
+/// Zero-copy mapping from synthetic vision token ID (`>= 0x8000_0000`) to `(shared_embeddings, start_offset)`.
+pub type VisionEmbeddingMap = HashMap<u32, (Arc<Vec<f32>>, usize)>;
 
 /// Clean backend-agnostic weight representation (EXL3 primary, Q6_K & FP16 for non-EXL3 tensors).
 pub enum LinearWeight {
@@ -483,7 +487,7 @@ impl ModelWeights {
     pub fn embed_tokens_batch_cpu(
         &self,
         tokens: &[u32],
-        vision_map: Option<&HashMap<u32, Vec<f32>>>,
+        vision_map: Option<&VisionEmbeddingMap>,
         dst: &mut [f32],
     ) -> Result<()> {
         let d_model = self.hparams.d_model;
@@ -496,10 +500,10 @@ impl ModelWeights {
             for (i, &tok) in toks.iter().enumerate() {
                 let row_out = &mut out_buf[i * d_model..(i + 1) * d_model];
                 if tok >= 0x8000_0000 {
-                    let vrow = vision_map
+                    let (arc_emb, off) = vision_map
                         .and_then(|vm| vm.get(&tok))
                         .with_context(|| format!("missing vision embedding for synthetic id {tok:#x}"))?;
-                    row_out.copy_from_slice(vrow);
+                    row_out.copy_from_slice(&arc_emb[*off..*off + d_model]);
                 } else {
                     let idx = tok as usize;
                     if idx >= rows {

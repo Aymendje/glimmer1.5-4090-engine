@@ -418,13 +418,14 @@ extern "C" {
         stream: *mut c_void, q: *const c_float, k_blk: *const c_float, v_blk: *const c_float,
         k_ring: *const c_void, v_ring: *const c_void,
         part_o: *mut c_float, part_m: *mut c_float, part_l: *mut c_float, o: *mut c_float,
-        base_pos: c_int, d_pos: *const c_int, b: c_int, ring_size: c_int, window: c_int,
+        base_pos: c_int, d_pos: *const c_int, d_min_pos: *const c_int,
+        b: c_int, ring_size: c_int, window: c_int,
     ) -> c_int;
     pub fn glimmer_rt_dflash_attn_noncausal_batched(
         stream: *mut c_void, q: *const c_float, k_blk: *const c_float, v_blk: *const c_float,
         k_ring_pool: *const c_void, v_ring_pool: *const c_void, slot_stride_halfs: usize,
         part_o: *mut c_float, part_m: *mut c_float, part_l: *mut c_float, o: *mut c_float,
-        d_seq_df_slots: *const c_int, d_seq_base_pos: *const c_int,
+        d_seq_df_slots: *const c_int, d_seq_base_pos: *const c_int, d_seq_min_pos: *const c_int,
         n_seqs: c_int, seq_len: c_int, ring_size: c_int, window: c_int,
     ) -> c_int;
     pub fn glimmer_rt_dflash_copy_tap(

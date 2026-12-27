@@ -53,7 +53,39 @@ impl GpuBuf {
         check(unsafe { ffi::glimmer_cuda_memset_zero(self.ptr, self.bytes, stream.ptr) }, "cudaMemsetAsync")
     }
 
+    pub fn zero_range(&self, dst_byte_off: usize, bytes: usize, stream: &CudaStream) -> Result<()> {
+        let end = dst_byte_off
+            .checked_add(bytes)
+            .ok_or_else(|| anyhow::anyhow!("GpuBuf::zero_range offset overflow"))?;
+        if end > self.bytes {
+            bail!(
+                "GpuBuf::zero_range OOB: off={} + len={} = {} > capacity={}",
+                dst_byte_off,
+                bytes,
+                end,
+                self.bytes
+            );
+        }
+        check(
+            unsafe {
+                ffi::glimmer_cuda_memset_zero(
+                    (self.ptr as *mut u8).add(dst_byte_off) as *mut c_void,
+                    bytes,
+                    stream.ptr,
+                )
+            },
+            "cudaMemsetAsync_range",
+        )
+    }
+
     pub fn copy_from_host(&self, data: &[u8], stream: &CudaStream) -> Result<()> {
+        if data.len() > self.bytes {
+            bail!(
+                "GpuBuf::copy_from_host OOB: len={} > capacity={}",
+                data.len(),
+                self.bytes
+            );
+        }
         check(
             unsafe { ffi::glimmer_cuda_memcpy_h2d(self.ptr, data.as_ptr() as *const c_void, data.len(), stream.ptr) },
             "cudaMemcpyH2D",
@@ -61,6 +93,18 @@ impl GpuBuf {
     }
 
     pub fn copy_from_host_at(&self, dst_byte_off: usize, data: &[u8], stream: &CudaStream) -> Result<()> {
+        let end = dst_byte_off
+            .checked_add(data.len())
+            .ok_or_else(|| anyhow::anyhow!("GpuBuf::copy_from_host_at offset overflow"))?;
+        if end > self.bytes {
+            bail!(
+                "GpuBuf::copy_from_host_at OOB: off={} + len={} = {} > capacity={}",
+                dst_byte_off,
+                data.len(),
+                end,
+                self.bytes
+            );
+        }
         check(
             unsafe {
                 ffi::glimmer_cuda_memcpy_h2d(
@@ -81,6 +125,18 @@ impl GpuBuf {
         bytes: usize,
         stream: &CudaStream,
     ) -> Result<()> {
+        let end = dst_byte_off
+            .checked_add(bytes)
+            .ok_or_else(|| anyhow::anyhow!("GpuBuf::copy_from_pinned_at offset overflow"))?;
+        if end > self.bytes || bytes > src.len_bytes() {
+            bail!(
+                "GpuBuf::copy_from_pinned_at OOB: dst_end={} (cap={}), src_bytes={} (cap={})",
+                end,
+                self.bytes,
+                bytes,
+                src.len_bytes()
+            );
+        }
         check(
             unsafe {
                 ffi::glimmer_cuda_memcpy_h2d(
@@ -100,6 +156,13 @@ impl GpuBuf {
     }
 
     pub fn copy_to_host(&self, dst: &mut [u8], stream: &CudaStream) -> Result<()> {
+        if dst.len() > self.bytes {
+            bail!(
+                "GpuBuf::copy_to_host OOB: len={} > capacity={}",
+                dst.len(),
+                self.bytes
+            );
+        }
         check(
             unsafe { ffi::glimmer_cuda_memcpy_d2h(dst.as_mut_ptr() as *mut c_void, self.ptr, dst.len(), stream.ptr) },
             "cudaMemcpyD2H",
@@ -112,6 +175,14 @@ impl GpuBuf {
     }
 
     pub fn copy_from_device(&self, src: &GpuBuf, bytes: usize, stream: &CudaStream) -> Result<()> {
+        if bytes > self.bytes || bytes > src.bytes {
+            bail!(
+                "GpuBuf::copy_from_device OOB: bytes={} (dst={}, src={})",
+                bytes,
+                self.bytes,
+                src.bytes
+            );
+        }
         check(
             unsafe { ffi::glimmer_cuda_memcpy_d2d(self.ptr, src.ptr, bytes, stream.ptr) },
             "cudaMemcpyD2D",
@@ -119,6 +190,18 @@ impl GpuBuf {
     }
 
     pub fn copy_from_device_offset(&self, src: &GpuBuf, src_byte_off: usize, bytes: usize, stream: &CudaStream) -> Result<()> {
+        let src_end = src_byte_off
+            .checked_add(bytes)
+            .ok_or_else(|| anyhow::anyhow!("GpuBuf::copy_from_device_offset overflow"))?;
+        if bytes > self.bytes || src_end > src.bytes {
+            bail!(
+                "GpuBuf::copy_from_device_offset OOB: dst_bytes={} (cap={}), src_end={} (cap={})",
+                bytes,
+                self.bytes,
+                src_end,
+                src.bytes
+            );
+        }
         check(
             unsafe {
                 ffi::glimmer_cuda_memcpy_d2d(
@@ -140,6 +223,21 @@ impl GpuBuf {
         bytes: usize,
         stream: &CudaStream,
     ) -> Result<()> {
+        let dst_end = dst_byte_off
+            .checked_add(bytes)
+            .ok_or_else(|| anyhow::anyhow!("GpuBuf::copy_d2d_offsets dst overflow"))?;
+        let src_end = src_byte_off
+            .checked_add(bytes)
+            .ok_or_else(|| anyhow::anyhow!("GpuBuf::copy_d2d_offsets src overflow"))?;
+        if dst_end > self.bytes || src_end > src.bytes {
+            bail!(
+                "GpuBuf::copy_d2d_offsets OOB: dst_end={} (cap={}), src_end={} (cap={})",
+                dst_end,
+                self.bytes,
+                src_end,
+                src.bytes
+            );
+        }
         check(
             unsafe {
                 ffi::glimmer_cuda_memcpy_d2d(
@@ -154,6 +252,16 @@ impl GpuBuf {
     }
 
     pub fn copy_to_host_from_offset(&self, src_byte_off: usize, dst: &mut [u8], stream: &CudaStream) -> Result<()> {
+        let src_end = src_byte_off
+            .checked_add(dst.len())
+            .ok_or_else(|| anyhow::anyhow!("GpuBuf::copy_to_host_from_offset overflow"))?;
+        if src_end > self.bytes {
+            bail!(
+                "GpuBuf::copy_to_host_from_offset OOB: src_end={} > cap={}",
+                src_end,
+                self.bytes
+            );
+        }
         check(
             unsafe {
                 ffi::glimmer_cuda_memcpy_d2h(
@@ -191,6 +299,15 @@ impl PinnedHostBuf {
         let mut ptr = ptr::null_mut();
         check(unsafe { ffi::glimmer_cuda_host_alloc_pinned(&mut ptr, bytes.max(16)) }, "cudaHostAlloc")?;
         Ok(Self { ptr, bytes })
+    }
+
+    /// Zero-byte non-owning stub for GPU-free unit tests of metadata pools (`Drop` skips `cudaFreeHost`).
+    #[doc(hidden)]
+    pub fn empty_for_test() -> Self {
+        Self {
+            ptr: ptr::null_mut(),
+            bytes: 0,
+        }
     }
     pub fn as_ptr(&self) -> *const c_void { self.ptr }
     pub fn as_mut_ptr(&self) -> *mut c_void { self.ptr }
@@ -1388,9 +1505,10 @@ pub fn rt_dflash_attn_noncausal_batched(
     stream: &CudaStream, q: &GpuBuf, k_blk: &GpuBuf, v_blk: &GpuBuf,
     k_ring_pool: &GpuBuf, v_ring_pool: &GpuBuf, slot_stride_halfs: usize,
     part_o: &GpuBuf, part_m: &GpuBuf, part_l: &GpuBuf, o: &GpuBuf,
-    d_seq_df_slots: &GpuBuf, d_seq_base_pos: &GpuBuf,
+    d_seq_df_slots: &GpuBuf, d_seq_base_pos: &GpuBuf, d_seq_min_pos: Option<&GpuBuf>,
     n_seqs: i32, seq_len: i32, ring_size: i32, window: i32,
 ) -> Result<()> {
+    let dmin_ptr = d_seq_min_pos.map(|b| b.as_ptr() as *const i32).unwrap_or(ptr::null());
     check(
         unsafe {
             ffi::glimmer_rt_dflash_attn_noncausal_batched(
@@ -1399,6 +1517,7 @@ pub fn rt_dflash_attn_noncausal_batched(
                 part_o.as_f32_mut_ptr(), part_m.as_f32_mut_ptr(), part_l.as_f32_mut_ptr(),
                 o.as_f32_mut_ptr(),
                 d_seq_df_slots.as_ptr() as *const i32, d_seq_base_pos.as_ptr() as *const i32,
+                dmin_ptr,
                 n_seqs, seq_len, ring_size, window,
             )
         },
@@ -1442,10 +1561,10 @@ pub fn rt_dflash_ring_append_slot(
 pub fn rt_dflash_attn_noncausal(
     stream: &CudaStream, q: &GpuBuf, k_blk: &GpuBuf, v_blk: &GpuBuf,
     k_ring: &GpuBuf, v_ring: &GpuBuf, part_o: &GpuBuf, part_m: &GpuBuf, part_l: &GpuBuf, o: &GpuBuf,
-    base_pos: i32, d_pos: Option<&GpuBuf>, b: i32, ring_size: i32, window: i32,
+    base_pos: i32, d_pos: Option<&GpuBuf>, d_min_pos: Option<&GpuBuf>, b: i32, ring_size: i32, window: i32,
 ) -> Result<()> {
     rt_dflash_attn_noncausal_slot(
-        stream, q, k_blk, v_blk, k_ring, v_ring, 0, part_o, part_m, part_l, o, base_pos, d_pos, b, ring_size, window,
+        stream, q, k_blk, v_blk, k_ring, v_ring, 0, part_o, part_m, part_l, o, base_pos, d_pos, d_min_pos, b, ring_size, window,
     )
 }
 
@@ -1454,9 +1573,10 @@ pub fn rt_dflash_attn_noncausal_slot(
     stream: &CudaStream, q: &GpuBuf, k_blk: &GpuBuf, v_blk: &GpuBuf,
     k_ring: &GpuBuf, v_ring: &GpuBuf, slot_byte_off: usize,
     part_o: &GpuBuf, part_m: &GpuBuf, part_l: &GpuBuf, o: &GpuBuf,
-    base_pos: i32, d_pos: Option<&GpuBuf>, b: i32, ring_size: i32, window: i32,
+    base_pos: i32, d_pos: Option<&GpuBuf>, d_min_pos: Option<&GpuBuf>, b: i32, ring_size: i32, window: i32,
 ) -> Result<()> {
     let dp_ptr = d_pos.map(|b| b.as_ptr() as *const i32).unwrap_or(ptr::null());
+    let dmin_ptr = d_min_pos.map(|b| b.as_ptr() as *const i32).unwrap_or(ptr::null());
     check(
         unsafe {
             ffi::glimmer_rt_dflash_attn_noncausal(
@@ -1472,6 +1592,7 @@ pub fn rt_dflash_attn_noncausal_slot(
                 o.as_f32_mut_ptr(),
                 base_pos,
                 dp_ptr,
+                dmin_ptr,
                 b,
                 ring_size,
                 window,
