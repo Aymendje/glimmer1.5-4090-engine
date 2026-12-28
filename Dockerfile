@@ -42,6 +42,7 @@ COPY --from=builder /src/target/release/glimmer-cli /usr/local/bin/glimmer-cli
 COPY --from=builder /src/target/release/glimmer-bench /usr/local/bin/glimmer-bench
 
 COPY scripts/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
+COPY LICENSE THIRD_PARTY_NOTICES.txt /usr/share/doc/glimmer/
 
 # The entrypoint starts as root only to make /slots writable, then runs the server as UID 1000.
 EXPOSE 8080

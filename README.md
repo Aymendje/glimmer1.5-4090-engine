@@ -260,3 +260,5 @@ See [CONTRIBUTING.md](CONTRIBUTING.md). To report a vulnerability, see [SECURITY
 ## License
 
 [MIT](LICENSE)
+
+Parts of the code are translated from, or closely follow, [llama.cpp](https://github.com/ggml-org/llama.cpp), [ExLlamaV3](https://github.com/turboderp-org/exllamav3) and [GPT-2](https://github.com/openai/gpt-2). See [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt) for what was used and their licenses.
