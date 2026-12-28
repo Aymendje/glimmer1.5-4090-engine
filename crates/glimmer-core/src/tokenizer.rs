@@ -1130,6 +1130,7 @@ pub enum StreamDelta {
     },
 }
 
+const CALLS_CLOSE: &str = "</atem:function_calls>";
 const INVOKE_OPEN: &str = "<atem:invoke name=\"";
 const INVOKE_CLOSE: &str = "</atem:invoke>";
 const PARAM_OPEN: &str = "<atem:parameter name=\"";
@@ -1464,10 +1465,12 @@ impl GlimmerStreamParser {
     /// Release everything still held back. Call once, when generation ends and before `finalize`.
     pub fn flush_all(&mut self) -> Vec<StreamDelta> {
         let mut out = Vec::new();
-        // Still inside a tool message without a call: it was cut off, not finished. The client must not
-        // take the empty call below for one that is ready to run.
-        if matches!(self.state, StreamState::Body(Channel::Tool(_))) && !self.message_has_call {
-            self.reply.truncated_tool_call = true;
+        // Still inside a tool message: it was cut off, not finished. The client must not take what is
+        // there for a call that is ready to run, unless all of its tags are closed.
+        if matches!(self.state, StreamState::Body(Channel::Tool(_))) {
+            let rest = self.tool_buf.trim();
+            let closed = (rest.is_empty() || rest == CALLS_CLOSE) && self.utf8_decoder.pending_len() == 0;
+            self.reply.truncated_tool_call |= !(self.message_has_call && closed);
         }
         self.finish_message(&mut out);
         self.state = StreamState::Header(String::new());
@@ -2129,6 +2132,14 @@ mod tests {
         assert_eq!(cut.tool_calls[0].function.arguments, "{\"a\":1}");
         assert!(!parse_glimmer_reply(&format!("{start}</atem:invoke><|eot|>"), false).truncated_tool_call);
         assert!(parse_glimmer_reply(" to=t<|message|><atem:invo", false).truncated_tool_call);
+        // Cut off after a complete call: whether another tag had begun decides.
+        for (rest, cut_off) in [
+            ("", false), ("\n", false), ("\n</atem:function_calls>\n", false),
+            ("</atem:func", true), ("\n<", true), ("<atem:invoke name=\"t", true),
+        ] {
+            let reply = parse_glimmer_reply(&format!("{start}</atem:invoke>{rest}"), false);
+            assert_eq!((reply.truncated_tool_call, reply.tool_calls.len()), (cut_off, 1), "{rest:?}");
+        }
         // An unfinished header is not something to show the user.
         assert_eq!(parse_glimmer_reply(" to=us", false).content, "");
     }

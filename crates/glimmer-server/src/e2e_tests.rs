@@ -1,8 +1,8 @@
 //! Runs the real router over real sockets, with a scripted stand-in for the GPU scheduler.
 
 use crate::scheduler::{
-    HealthSnapshot, IngestConfig, JobEvent, JobRequest, MetricsSnapshot, SchedulerCmd, SchedulerHandle,
-    SCHED_STATE_IDLE, SHUTDOWN_MESSAGE,
+    write_reply, HealthSnapshot, IngestConfig, JobEvent, JobRequest, MetricsSnapshot, SchedulerCmd,
+    SchedulerHandle, SCHED_STATE_IDLE, SHUTDOWN_MESSAGE,
 };
 use crate::stream_vision::StreamRegistry;
 use crate::{build_router, AppState};
@@ -213,8 +213,16 @@ async fn bad_requests_never_reach_the_scheduler() {
         r#","tools":[{"function":{"name":"a"}}],"tool_choice":"a"}"#,
         r#","tools":[{"function":{"name":"a"}}],"tool_choice":{"type":"function"}}"#,
         r#","tools":[{"function":{"name":"user"}}],"tool_choice":{"type":"function","function":{"name":"user"}}}"#,
+        // None of these can be called.
+        r#","tools":[{"function":{"name":"user"}}],"tool_choice":"required"}"#,
+        r#","tools":[{"function":{"name":"self"}}],"tool_choice":"required"}"#,
+        r#","tools":[{"function":{"name":"user"}},{"function":{"name":"commentary"}}],"tool_choice":"required"}"#,
+        r#","tools":[{"type":"function","function":{}}],"tool_choice":"required"}"#,
+        r#","tools":[{"function":{"name":""}}],"tool_choice":"required"}"#,
+        r#","tools":[{"function":{"name":"a"}},{"type":"web_search"}]}"#,
     ] {
-        let text = request(srv.addr, "POST", "/v1/chat/completions", "", &format!("{CHAT}{extra}")).await;
+        let body = format!("{CHAT}{extra}");
+        let text = within(extra, request(srv.addr, "POST", "/v1/chat/completions", "", &body)).await;
         assert!(text.starts_with("HTTP/1.1 400"), "{extra}\n{text}");
     }
     assert!(srv.jobs.try_recv().is_err());
@@ -494,85 +502,194 @@ async fn slow_media_does_not_hold_up_text() {
     assert!(job.pre_tokenized.is_some());
 }
 
-/// A reply as the scheduler reports it, from its text in the model's own format.
-fn finish_parsed(job: &JobRequest, text: &[(u32, &str)], finish_reason: &'static str) {
-    let mut p = glimmer_core::tokenizer::GlimmerStreamParser::new(job.started_in_user);
-    for &(id, piece) in text {
-        p.push_token_deltas(id, piece);
+const START: &str = "<|start|>";
+const MESSAGE: &str = "<|message|>";
+const EOM: &str = "<|eom|>";
+const EOT: &str = "<|eot|>";
+
+fn tool(name: &str) -> serde_json::Value {
+    serde_json::json!({"type": "function", "function": {"name": name, "parameters": {
+        "type": "object", "properties": {"a": {"type": "integer"}, "b": {"type": "integer"}}
+    }}})
+}
+
+/// Send a chat request with `extra` fields, and let `reply` be written for it.
+async fn chat(extra: serde_json::Value, stream: bool, reply: &[&str]) -> String {
+    let mut srv = start(None).await;
+    let mut body: serde_json::Value = serde_json::from_str(&format!("{CHAT}}}")).unwrap();
+    body["stream"] = stream.into();
+    body["reasoning_effort"] = "low".into();
+    body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+    let addr = srv.addr;
+    let http = tokio::spawn(async move { request(addr, "POST", "/v1/chat/completions", "", &body.to_string()).await });
+    write_reply(within("job", srv.jobs.recv()).await.unwrap(), reply);
+    within("reply", http).await.unwrap()
+}
+
+#[tokio::test]
+async fn a_stop_sequence_does_not_replace_a_required_call() {
+    use serde_json::json;
+    let note = [" to=commentary", MESSAGE, "taking a look"];
+    let call = [" to=t", MESSAGE, "<atem:invoke name=\"t\">", "</atem:invoke>"];
+    let answer = [EOM, START, " to=user", MESSAGE, "answer", "!"];
+    let required = json!({"tools": [tool("t"), tool("other")], "tool_choice": "required", "stop": "!"});
+    for stream in [false, true] {
+        let text = chat(required.clone(), stream, &[&note[..], &["!"]].concat()).await;
+        assert!(text.contains(r#""error":"#) && text.contains("the required tool call"), "{text}");
+        assert!(!text.contains(r#""finish_reason":"stop""#) && !text.contains("[DONE]"), "{text}");
+        assert!(!text.contains(r#""tool_calls":["#), "{text}");
+
+        // Running out of tokens is not the model's choice, and says so.
+        let mut short = required.clone();
+        short["max_tokens"] = 3.into();
+        let text = chat(short, stream, &note).await;
+        assert!(text.contains(r#""finish_reason":"length""#) && !text.contains(r#""error":"#), "{text}");
+
+        // After the call, a stop sequence is as good as anywhere else. The prompt opens the call itself if
+        // there is only one tool.
+        let mut single = required.clone();
+        single["tools"] = json!([tool("t")]);
+        for (request, call) in [(&required, &call[..]), (&single, &call[3..])] {
+            let text = chat(request.clone(), stream, &[call, &answer].concat()).await;
+            assert!(text.contains(r#""finish_reason":"tool_calls""#) && text.contains("answer"), "{text}");
+            assert_eq!(text.matches(r#""name":"t""#).count(), 1, "{text}");
+        }
+        let optional = json!({"tools": [tool("t")], "stop": "!"});
+        let text = chat(optional, stream, &answer[2..]).await;
+        assert!(text.contains(r#""finish_reason":"stop""#) && text.contains("answer"), "{text}");
     }
-    p.flush_all();
-    let _ = job.event_tx.send(JobEvent::Finished {
-        parsed: p.finalize(),
-        stats: GenerationStats::default(),
-        finish_reason,
-        logprobs: None,
-    });
+}
+
+#[tokio::test]
+async fn only_tools_that_can_be_called_count() {
+    use serde_json::json;
+    let mut srv = start(None).await;
+    for (names, choice, left, forced, must_call) in [
+        (&["t"][..], "required", 1, Some("t"), false),
+        (&["user", "t"], "required", 1, Some("t"), false),
+        (&["t", "other"], "required", 2, None, true),
+        (&["t", "self"], "auto", 1, None, false),
+        (&["user"], "auto", 0, None, false),
+        (&["t"], "none", 0, None, false),
+    ] {
+        let tools: Vec<_> = names.iter().map(|n| tool(n)).collect();
+        let extra = json!({"tools": tools, "tool_choice": choice}).to_string();
+        let _conn = send(srv.addr, "POST", "/v1/chat/completions", "", &format!("{CHAT},{}", &extra[1..])).await;
+        let job = within("job", srv.jobs.recv()).await.unwrap();
+        assert_eq!(job.tools.as_ref().map_or(0, Vec::len), left, "{extra}");
+        assert_eq!(job.forced_tool_name.as_deref(), forced, "{extra}");
+        assert_eq!((job.forced_tool_prefix.is_some(), job.require_tool_call), (forced.is_some(), must_call), "{extra}");
+    }
 }
 
 /// The same reply through all three ways to get one from a vision stream: a query over WebSocket or HTTP,
-/// and the watch prompt. A call that was cut off must not look like one that is ready to run.
+/// and the watch prompt. Nothing in a reply that was cut off may look ready to use.
 #[tokio::test]
 async fn vision_results_say_when_a_reply_was_cut_off() {
-    use glimmer_core::tokenizer::{EOT_ID, MESSAGE_ID};
     use serde_json::json;
-    let call = r#"<atem:function_calls><atem:invoke name="t"><atem:parameter name="a">1</atem:parameter>"#;
-    let done = format!(r#"{call}<atem:parameter name="b">2</atem:parameter></atem:invoke></atem:function_calls>"#);
-    let to_t = |body: String| vec![(0, " to=t".to_string()), (MESSAGE_ID, String::new()), (0, body)];
-    let to_user = |body: &str| vec![(0, " to=user".to_string()), (MESSAGE_ID, String::new()), (0, body.to_string())];
-    let ended = |mut r: Vec<(u32, String)>| { r.push((EOT_ID, String::new())); r };
-    // Reply, finish reason, then the expected `truncated_tool_call`, arguments, `json` and `content`.
+    const ONE: &str = r#"<atem:function_calls><atem:invoke name="t"><atem:parameter name="a">1</atem:parameter>"#;
+    const TWO: &str = r#"<atem:parameter name="b">2</atem:parameter></atem:invoke>"#;
+    const CLOSE: &str = "</atem:function_calls>";
+    let to_t = |rest: &[&'static str]| [&[" to=t", MESSAGE], rest].concat();
+    let to_user = |rest: &[&'static str]| [&[" to=user", MESSAGE], rest].concat();
+    let called_then = |rest: Vec<&'static str>| [to_t(&[ONE, TWO, CLOSE, EOM, START]), rest].concat();
+    // A number from 100 to 999, or no schema at all.
+    let (three_digits, free) = (true, false);
+    let args = Some(r#"{"a":1,"b":2}"#);
+    // Reply, schema, `finish_reason`, `truncated_tool_call`, arguments of the only call, `json`, `content`.
     let cases = [
-        (vec![(0, " to=t".to_string())], "length", false, None, json!(null), ""),
-        (to_t(String::new()), "length", true, None, json!(null), ""),
-        (to_t("<atem:function_calls><atem:invoke name=\"t".into()), "length", true, None, json!(null), ""),
-        (to_t(call.into()), "length", true, None, json!(null), ""),
-        (to_t(format!("{call}<atem:parameter name=\"b\">2")), "length", true, None, json!(null), ""),
-        (to_t(format!("{call}</atem:inv")), "length", true, None, json!(null), ""),
-        (ended(to_t(done)), "tool_calls", false, Some(r#"{"a":1,"b":2}"#), json!(null), ""),
-        (ended(to_user("a red car")), "stop", false, None, json!(null), "a red car"),
-        (ended(to_user(r#"{"n": 12}"#)), "stop", false, None, json!({"n": 12}), r#"{"n": 12}"#),
-        (to_user("12"), "length", false, None, json!(null), "12"), // could have become 123
-        (to_user(r#"{"n": 1"#), "length", false, None, json!(null), r#"{"n": 1"#),
+        (vec![" to=t"], free, "length", false, None, json!(null), ""),
+        (to_t(&[]), free, "length", true, None, json!(null), ""),
+        (to_t(&["<atem:function_calls><atem:invoke name=\"t"]), free, "length", true, None, json!(null), ""),
+        (to_t(&[ONE]), free, "length", true, None, json!(null), ""),
+        (to_t(&[ONE, "<atem:parameter name=\"b\">2"]), free, "length", true, None, json!(null), ""),
+        (to_t(&[ONE, "</atem:inv"]), free, "length", true, None, json!(null), ""),
+        (to_t(&[ONE, TWO, "</atem:func"]), free, "length", true, None, json!(null), ""),
+        // The call is complete here, but the reply isn't: more could have followed.
+        (to_t(&[ONE, TWO]), free, "length", false, None, json!(null), ""),
+        (to_t(&[ONE, TWO, CLOSE]), free, "length", false, None, json!(null), ""),
+        (called_then(vec![" to=t"]), free, "length", false, None, json!(null), ""),
+        (called_then(to_t(&[ONE])), free, "length", true, None, json!(null), ""),
+        (called_then(to_user(&["12"])), three_digits, "length", false, None, json!(null), "12"),
+        (to_user(&["12"]), three_digits, "length", false, None, json!(null), "12"),
+        (to_user(&[r#"{"n": 1"#]), free, "length", false, None, json!(null), r#"{"n": 1"#),
+        // Complete, also if the last allowed token is the one that ends the reply.
+        (to_t(&[ONE, TWO, CLOSE, EOT]), free, "tool_calls", false, args, json!(null), ""),
+        (called_then(to_user(&["123", EOT])), three_digits, "tool_calls", false, args, json!(123), "123"),
+        (to_user(&["a red car", EOT]), free, "stop", false, None, json!(null), "a red car"),
+        (to_user(&[r#"{"n": 12}"#, EOT]), free, "stop", false, None, json!({"n": 12}), r#"{"n": 12}"#),
     ];
-    let tools = json!([{"type": "function", "function": {"name": "t", "parameters": {
-        "type": "object", "properties": {"a": {"type": "integer"}, "b": {"type": "integer"}}, "required": ["a", "b"]
-    }}}]);
     let mut srv = start(None).await;
     let mut ws = Ws::open(srv.addr, "cam").await;
-    for (i, (reply, reason, truncated, arguments, parsed, content)) in cases.into_iter().enumerate() {
-        let reply: Vec<(u32, &str)> = reply.iter().map(|(id, s)| (*id, s.as_str())).collect();
-        ws.text(json!({
-            "type": "config", "mode": "watch", "min_interval_ms": 0, "tools": tools, "reasoning_effort": "low"
-        })).await;
-        ws.read_until("config_ack").await;
-        ws.frame(2, &png(if i % 2 == 0 { 0 } else { 250 })).await;
-        finish_parsed(&within("watch job", srv.jobs.recv()).await.unwrap(), &reply, reason);
-        let event = ws.read_until("event").await;
+    let mut shade = 0;
+    for (reply, schema, reason, truncated, arguments, parsed, content) in cases {
+        for at_max_tokens in [true, false] {
+            // 16 is the smallest limit a stream takes, so think until the reply ends exactly there.
+            let thoughts = 16 - 4 - reply.len();
+            let think = [&[" to=self", MESSAGE], &vec!["h"; thoughts][..], &[EOM, START]].concat();
+            let reply = if at_max_tokens { [&think[..], &reply].concat() } else { reply.clone() };
+            let write = |job: JobRequest| {
+                assert_eq!(job.params.max_tokens, if at_max_tokens { 16 } else { 2048 });
+                assert_eq!(job.params.json_constrained, schema);
+                assert_eq!(write_reply(job, &reply), at_max_tokens || reason != "length", "{reply:?}");
+            };
+            let format = if schema {
+                json!({"type": "json_schema", "json_schema": {"name": "n", "schema": {
+                    "type": "integer", "minimum": 100, "maximum": 999
+                }}})
+            } else {
+                json!(null)
+            };
+            ws.text(json!({
+                "type": "config", "mode": "watch", "min_interval_ms": 0, "reasoning_effort": "low",
+                "tools": [tool("t")], "response_format": format, "max_tokens": if at_max_tokens { 16 } else { 2048 }
+            })).await;
+            ws.read_until("config_ack").await;
+            shade = 250 - shade;
+            ws.frame(2, &png(shade)).await;
+            write(within("watch job", srv.jobs.recv()).await.unwrap());
+            let event = ws.read_until("event").await;
+            let mut stored = srv.state.streams.list_summaries()[0].last_event.clone().unwrap();
+            stored["timings"] = event["timings"].clone(); // printed and read back, they may be rounded
+            assert_eq!(stored, event);
 
-        let query = json!({"type": "query", "prompt": "call t", "tools": tools, "reasoning_effort": "low"});
-        ws.text(query.clone()).await;
-        finish_parsed(&within("query", srv.jobs.recv()).await.unwrap(), &reply, reason);
-        let over_ws = ws.read_until("query_result").await;
-
-        let (addr, body) = (srv.addr, query.to_string());
-        let http = tokio::spawn(async move { request(addr, "POST", "/v1/stream/vision/cam/query", "", &body).await });
-        finish_parsed(&within("query", srv.jobs.recv()).await.unwrap(), &reply, reason);
-        let http = within("http reply", http).await.unwrap();
-        let over_http: serde_json::Value = serde_json::from_str(&http[http.find("\r\n\r\n").unwrap() + 4..]).unwrap();
-
-        for (how, got) in [("watch", event), ("ws", over_ws), ("http", over_http)] {
-            let what = format!("case {i} over {how}: {got}");
-            assert_eq!(got["finish_reason"], reason, "{what}");
-            assert_eq!(got["truncated_tool_call"], truncated, "{what}");
-            assert_eq!(got["json"], parsed, "{what}");
-            assert_eq!(got["content"], content, "{what}");
-            match arguments {
-                None => assert!(got["tool_calls"].is_null(), "{what}"),
-                Some(a) => {
-                    assert_eq!(got["tool_calls"].as_array().unwrap().len(), 1, "{what}");
-                    assert_eq!(got["tool_calls"][0]["function"]["arguments"], a, "{what}");
+            let query = json!({"type": "query", "prompt": "call t", "stream": true, "response_format": format});
+            ws.text(query.clone()).await;
+            write(within("query", srv.jobs.recv()).await.unwrap());
+            let over_ws = loop {
+                let m = ws.read().await;
+                if m["type"] == "query_result" {
+                    break m;
                 }
+                assert!(m["type"] != "error" && m.get("tool_calls").is_none(), "calls only come with the result: {m}");
+            };
+
+            let (addr, body) = (srv.addr, query.to_string());
+            let http = tokio::spawn(async move { request(addr, "POST", "/v1/stream/vision/cam/query", "", &body).await });
+            write(within("query", srv.jobs.recv()).await.unwrap());
+            let http = within("http reply", http).await.unwrap();
+            let over_http: serde_json::Value = serde_json::from_str(&http[http.find("\r\n\r\n").unwrap() + 4..]).unwrap();
+
+            for (how, got) in [("watch", event), ("ws", over_ws), ("http", over_http)] {
+                let what = format!("{reply:?} over {how}: {got}");
+                assert_eq!(got["finish_reason"], reason, "{what}");
+                assert_eq!(got["truncated_tool_call"], truncated, "{what}");
+                assert_eq!(got.get("json"), Some(&parsed), "{what}");
+                assert_eq!(got["content"], content, "{what}");
+                let calls: Option<Vec<_>> = got["tool_calls"].as_array().map(|calls| {
+                    calls.iter().map(|c| c["function"]["arguments"].as_str().unwrap()).collect()
+                });
+                assert_eq!(calls, arguments.map(|a| vec![a]), "{what}");
             }
         }
     }
+
+    // Tools without a name are refused like in a chat request.
+    let nameless = json!([{"type": "function", "function": {}}]);
+    for body in [json!({"type": "config", "tools": nameless}), json!({"type": "query", "prompt": "x", "tools": nameless})] {
+        ws.text(body).await;
+        let m = ws.read().await;
+        assert!(m["type"] == "error" && m.to_string().contains("has no name"), "{m}");
+    }
+    assert!(srv.jobs.try_recv().is_err());
 }

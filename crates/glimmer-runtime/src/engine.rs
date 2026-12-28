@@ -4279,6 +4279,9 @@ impl ToolCallChannelGuard {
                 guard.emitted_tool_call = true;
             }
         }
+        // The call that was asked for can't be made. Any other reply would look like a success.
+        guard.failed |= (forced_tool_prefix.is_some() && guard.active_fsm.is_none())
+            || (require_tool_call && guard.schemas.is_empty());
         guard
     }
 

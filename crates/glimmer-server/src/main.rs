@@ -765,23 +765,35 @@ enum ToolChoice {
     Named(String),
 }
 
-/// Read `tool_choice`, and check that it can be satisfied. A mistake in it is reported, not guessed about:
-/// the client relies on it to know which calls it can get.
+/// Check the declared tools, and leave out those the model can't call because of their name. Everything
+/// else about tools (the prompt, `tool_choice`, the guards) goes by the list this returns.
+pub(crate) fn callable_tools(tools: Vec<serde_json::Value>) -> Result<Vec<serde_json::Value>, String> {
+    if let Some(at) = tools.iter().position(|t| tool_name(t).is_none()) {
+        return Err(format!("invalid tools: the function of tools[{at}] has no name"));
+    }
+    Ok(tools.into_iter().filter(|t| tool_name(t).is_some_and(Channel::is_tool_name)).collect())
+}
+
+/// Read `tool_choice`, and check that the `tools` the model can call satisfy it. A mistake in it is
+/// reported, not guessed about: the client relies on it to know which calls it can get.
 fn parse_tool_choice(choice: Option<&serde_json::Value>, tools: &[serde_json::Value]) -> Result<ToolChoice, String> {
     let Some(choice) = choice.filter(|c| !c.is_null()) else { return Ok(ToolChoice::Auto) };
     match choice.as_str().or_else(|| choice.get("type")?.as_str()) {
         Some("auto") => Ok(ToolChoice::Auto),
         Some("none") => Ok(ToolChoice::None),
-        Some("required") if tools.is_empty() => {
-            Err("invalid tool_choice: \"required\" needs at least one tool in `tools`".to_string())
-        }
-        Some("required") => Ok(ToolChoice::Required),
+        Some("required") => match tools {
+            [] => Err("invalid tool_choice: \"required\" needs at least one tool in `tools` that the model can call. \
+                       It can't call tools named self, user or commentary"
+                .to_string()),
+            [only] => Ok(ToolChoice::Named(tool_name(only).unwrap_or_default().to_string())),
+            _ => Ok(ToolChoice::Required),
+        },
         Some("function") if choice.is_object() => match tool_name(choice) {
-            Some(name) if !tools.iter().any(|t| tool_name(t) == Some(name)) => {
-                Err(format!("invalid tool_choice: \"{name}\" is not declared in `tools`"))
-            }
             Some(name) if !Channel::is_tool_name(name) => {
                 Err(format!("invalid tool_choice: the model can't call a tool named \"{name}\""))
+            }
+            Some(name) if !tools.iter().any(|t| tool_name(t) == Some(name)) => {
+                Err(format!("invalid tool_choice: \"{name}\" is not declared in `tools`"))
             }
             Some(name) => Ok(ToolChoice::Named(name.to_string())),
             None => Err("invalid tool_choice: the function has no name".to_string()),
@@ -793,7 +805,7 @@ fn parse_tool_choice(choice: Option<&serde_json::Value>, tools: &[serde_json::Va
 }
 
 fn tool_name(tool: &serde_json::Value) -> Option<&str> {
-    tool.get("function").unwrap_or(tool).get("name")?.as_str().filter(|n| !n.is_empty())
+    tool.get("function").unwrap_or(tool).get("name")?.as_str().filter(|n| !n.trim().is_empty())
 }
 
 async fn chat_completions(
@@ -836,27 +848,21 @@ async fn chat_completions(
         );
     }
 
-    let choice = match parse_tool_choice(req.tool_choice.as_ref(), req.tools.as_deref().unwrap_or_default()) {
-        Ok(choice) => choice,
+    let checked = callable_tools(req.tools.unwrap_or_default())
+        .and_then(|tools| Ok((parse_tool_choice(req.tool_choice.as_ref(), &tools)?, tools)));
+    let (choice, tools) = match checked {
+        Ok(checked) => checked,
         Err(msg) => return openai_error_response(StatusCode::BAD_REQUEST, "invalid_request_error", msg),
     };
-    let tools = req.tools.filter(|_| choice != ToolChoice::None);
-    let required = choice == ToolChoice::Required;
-    let mut forced_tool_name = if let ToolChoice::Named(name) = choice { Some(name) } else { None };
-    let mut require_tool_call = false;
-    if required {
-        if let Some(ref tlist) = tools {
-            if tlist.len() == 1 {
-                forced_tool_name = tool_name(&tlist[0]).map(str::to_string);
-            } else if tlist.len() > 1 {
-                require_tool_call = true;
-                let req_note = "TOOL USE REQUIREMENT: You MUST invoke one of the declared tools in this turn; do not reply directly to the user without calling a tool.";
-                rf_instruction = Some(match rf_instruction {
-                    Some(prev) => format!("{prev}\n\n{req_note}"),
-                    None => req_note.to_string(),
-                });
-            }
-        }
+    let tools = Some(tools).filter(|t| choice != ToolChoice::None && !t.is_empty());
+    let require_tool_call = choice == ToolChoice::Required;
+    let forced_tool_name = if let ToolChoice::Named(name) = choice { Some(name) } else { None };
+    if require_tool_call {
+        let req_note = "TOOL USE REQUIREMENT: You MUST invoke one of the declared tools in this turn; do not reply directly to the user without calling a tool.";
+        rf_instruction = Some(match rf_instruction {
+            Some(prev) => format!("{prev}\n\n{req_note}"),
+            None => req_note.to_string(),
+        });
     }
     let forced_tool_prefix = forced_tool_name.as_deref().map(|name| {
         format!(" to={name}<|message|><atem:function_calls>\n<atem:invoke name=\"{name}\">\n")
@@ -1465,9 +1471,10 @@ mod tests {
     #[test]
     fn tool_choice_is_understood_or_refused() {
         use serde_json::json;
-        let tools = [json!({"type": "function", "function": {"name": "read"}}), json!({"name": "user"})];
-        let parse = |c: serde_json::Value| parse_tool_choice(Some(&c), &tools);
         let named = |n: &str| json!({"type": "function", "function": {"name": n}});
+        let tools = callable_tools(vec![named("read"), json!({"name": "user"}), named("write")]).unwrap();
+        assert_eq!(tools, [named("read"), named("write")]);
+        let parse = |c: serde_json::Value| parse_tool_choice(Some(&c), &tools);
         assert_eq!(parse_tool_choice(None, &[]), Ok(ToolChoice::Auto));
         for (choice, want) in [
             (json!(null), ToolChoice::Auto),
@@ -1481,12 +1488,19 @@ mod tests {
             assert_eq!(parse(choice.clone()), Ok(want), "{choice}");
         }
         for bad in [
-            named("write"), named(""), named("user"), json!("read"), json!("function"), json!(""), json!(1),
+            named("open"), named(""), named("user"), json!("read"), json!("function"), json!(""), json!(1),
             json!({"type": "function"}), json!({"type": "allowed_tools"}), json!({}), json!(["auto"]),
         ] {
             assert!(parse(bad.clone()).is_err(), "{bad}");
         }
+        // With a single tool to choose from, "required" names it.
+        let only = callable_tools(vec![named("self"), named("read"), named("commentary")]).unwrap();
+        assert_eq!(parse_tool_choice(Some(&json!("required")), &only), Ok(ToolChoice::Named("read".into())));
         assert!(parse_tool_choice(Some(&json!("required")), &[]).is_err());
+        for nameless in [json!({"type": "function", "function": {}}), named(""), named(" "), json!({"type": "web_search"})] {
+            let why = callable_tools(vec![named("read"), nameless]).unwrap_err();
+            assert!(why.contains("tools[1]"), "{why}");
+        }
     }
 
     #[test]

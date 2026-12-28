@@ -250,6 +250,7 @@ impl StreamConfig {
         if let Some(rf) = &p.response_format {
             parse_stream_response_format(rf.as_ref())?;
         }
+        let tools = p.tools.map(checked_tools).transpose()?;
         if let Some(v) = p.change_threshold {
             ensure!(v.is_finite(), "change_threshold must be finite");
         }
@@ -268,7 +269,7 @@ impl StreamConfig {
         if let Some(v) = p.response_format {
             self.response_format = v;
         }
-        if let Some(v) = p.tools {
+        if let Some(v) = tools {
             self.tools = v;
         }
         if let Some(v) = p.max_vision_tokens {
@@ -1128,6 +1129,11 @@ async fn encode_and_store_frame(
     Ok(Some((entry, encode_ms)))
 }
 
+/// The tools of a query or a session, checked like those of a chat request.
+fn checked_tools(tools: Option<Vec<serde_json::Value>>) -> Result<Option<Vec<serde_json::Value>>> {
+    tools.map(crate::callable_tools).transpose().map_err(anyhow::Error::msg)
+}
+
 /// Run an inference pass (proactive watch OR live query) on the session's rolling DDR4 frames.
 #[allow(clippy::too_many_arguments)]
 async fn run_stream_inference(
@@ -1219,8 +1225,11 @@ async fn run_stream_inference(
             }
             JobEvent::Finished { parsed, stats, finish_reason, .. } => {
                 let content = parsed.content.trim().to_string();
-                let parsed_json = (finish_reason != "length").then(|| serde_json::from_str(&content).ok()).flatten();
-                let tool_calls = if parsed.tool_calls.is_empty() || parsed.truncated_tool_call {
+                // Nothing in a reply that was cut off is safe to act on: `12` may have been the start of
+                // `123`, and further calls may have been on their way.
+                let complete = finish_reason != "length";
+                let parsed_json = complete.then(|| serde_json::from_str(&content).ok()).flatten();
+                let tool_calls = if parsed.tool_calls.is_empty() || !complete {
                     None
                 } else {
                     Some(serde_json::Value::Array(
@@ -1495,6 +1504,7 @@ async fn execute_stream_query(
         .map_err(|_| anyhow::anyhow!("session closed"))?;
 
     ensure!(!cancel.load(Ordering::Relaxed), "query cancelled");
+    let tools = checked_tools(q.tools)?;
 
     // 1. If a newer unencoded frame is sitting in `pending_raw` or `latest_unencoded`, encode it first!
     let mut encode_ms = 0.0;
@@ -1584,7 +1594,7 @@ async fn execute_stream_query(
     );
 
     let rf = q.response_format.as_ref();
-    let tools = q.tools.or(cfg.tools);
+    let tools = tools.or(cfg.tools);
     let max_tokens = q.max_tokens.unwrap_or(cfg.max_tokens);
     let temperature = q.temperature.unwrap_or(cfg.temperature);
     let effort = q.reasoning_effort.unwrap_or(cfg.reasoning_effort);

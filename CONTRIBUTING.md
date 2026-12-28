@@ -44,3 +44,5 @@ This engine targets one model (Muse Glimmer 1.5 30B, EXL3) on one card (RTX 4090
 - Every row a step writes has a reserved cache page.
 
 The reasons are in [ARCHITECTURE.md](ARCHITECTURE.md).
+
+The library crates are parts of this server, not published libraries. Their Rust interfaces can change in any version; only the HTTP interface, the settings and the saved files get upgrade notes.

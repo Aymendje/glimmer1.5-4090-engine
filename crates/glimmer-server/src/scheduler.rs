@@ -1292,17 +1292,23 @@ fn build_parser(req: &JobRequest, guards: &SamplingGuards) -> GlimmerStreamParse
     .allow_only_tools(guards.tool.iter().flat_map(|t| t.tool_names()).map(str::to_string))
 }
 
-/// OpenAI `finish_reason`. A tool call that was cut off must not look like one that is ready to run.
+/// OpenAI `finish_reason`. `ended` means the model ended its reply or wrote a stop sequence. Otherwise
+/// `max_tokens` or the context limit cut the reply off, and calls made before that don't make it complete.
 fn finish_reason(ended: bool, parsed: &ParsedGlimmerReply) -> &'static str {
-    if parsed.truncated_tool_call {
+    if !ended || parsed.truncated_tool_call {
         "length"
     } else if !parsed.tool_calls.is_empty() {
         "tool_calls"
-    } else if ended {
-        "stop"
     } else {
-        "length" // `max_tokens` or the context limit
+        "stop"
     }
+}
+
+/// Whether the reply ended without the tool call that the request insists on. The guards keep the model
+/// from ending its turn too early, but not from writing a stop sequence in the note before the call.
+fn lacks_required_call(req: &JobRequest, ended: bool, parsed: &ParsedGlimmerReply) -> bool {
+    let required = req.require_tool_call || req.forced_tool_prefix.is_some();
+    required && ended && (parsed.tool_calls.is_empty() || parsed.truncated_tool_call)
 }
 
 /// Report a failed request to its client and count it.
@@ -1522,6 +1528,10 @@ fn send_result(job: &mut ActiveJob, metrics: &RwLock<MetricsSnapshot>) {
         }
         job.failure = job.parser.refused_tool().map(undeclared_tool);
     }
+    let parsed = job.parser.finalize();
+    if job.failure.is_none() && lacks_required_call(&job.req, job.ended, &parsed) {
+        job.failure = Some("the reply reached a stop sequence before it made the required tool call".to_string());
+    }
 
     if let Ok(mut m) = metrics.write() {
         // `report_error` counts the request itself if it failed.
@@ -1540,7 +1550,6 @@ fn send_result(job: &mut ActiveJob, metrics: &RwLock<MetricsSnapshot>) {
     match job.failure.take() {
         Some(msg) => report_error(&job.req, metrics, msg),
         None => {
-            let parsed = job.parser.finalize();
             let _ = job.req.event_tx.send(JobEvent::Finished {
                 finish_reason: finish_reason(job.ended, &parsed),
                 parsed,
@@ -3272,6 +3281,9 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
 }
 
 #[cfg(test)]
+pub(crate) use tests::write_reply;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use glimmer_core::tokenizer::GlimmerTokenizer;
@@ -3372,6 +3384,32 @@ mod tests {
             spec_cooldown: 0,
             logprobs: ContentLogprobs::default(),
         }
+    }
+
+    /// Write a reply the way the model would, from the sampler's rules to the result for the client. Each
+    /// token is given as its text, and has to be legal. Returns whether the last one ended the reply or
+    /// used up `max_tokens`. If not, the reply stops there, as it does at the context limit.
+    pub(crate) fn write_reply(req: JobRequest, reply: &[&str]) -> bool {
+        use glimmer_core::tokenizer::{EOM_ID, MESSAGE_ID, START_ID};
+        let control = |t: &str| match t {
+            "<|start|>" => Some(START_ID),
+            "<|message|>" => Some(MESSAGE_ID),
+            "<|eom|>" => Some(EOM_ID),
+            "<|eot|>" => Some(EOT_ID),
+            _ => None,
+        };
+        let vocab: Vec<&[u8]> = reply.iter().map(|t| t.as_bytes()).collect();
+        let tok = GlimmerTokenizer::from_test_vocab(&vocab);
+        let mut job = test_job(req);
+        let mut done = false;
+        for (i, t) in reply.iter().enumerate() {
+            assert!(!done, "the reply was over before {t:?}");
+            let id = control(t).unwrap_or(i as u32);
+            assert!(job.guards.allows_token(id, &tok), "{t:?} is not legal here");
+            done = push_and_check_finish(&mut job, id, None, &tok);
+        }
+        send_result(&mut job, &RwLock::new(MetricsSnapshot::default()));
+        done
     }
 
     /// What the client receives: the deltas as they were streamed, and the result or the error.
@@ -3520,6 +3558,17 @@ mod tests {
         // Another declared tool is no substitute for the one that was named.
         let got = deliver(forced(), &tok, &[0, EOM_ID, START_ID, 1, 2, MESSAGE_ID], true);
         assert!(got.end.is_err() && got.calls.len() == 1);
+
+        // A tool that isn't among the declared ones can't be forced either. Without a matcher for it, the
+        // reply would pass for an ordinary answer.
+        for (name, declared) in [("user", serde_json::json!([{"function": {"name": "user"}}])), ("c", tools.clone())] {
+            let (mut req, events) = test_request(Some(declared));
+            req.forced_tool_prefix = Some(format!(" to={name}<|message|>"));
+            assert!(deliver((req, events), &tok, &[4], false).end.is_err(), "{name}");
+        }
+        let (mut req, events) = test_request(None);
+        req.require_tool_call = true;
+        assert!(deliver((req, events), &tok, &[4], false).end.is_err());
 
         let (mut req, events) = test_request(Some(tools));
         req.require_tool_call = true;
@@ -3826,6 +3875,8 @@ mod tests {
         assert_eq!(finish_reason(false, &reply(0, false)), "length", "including the context limit");
         assert_eq!(finish_reason(true, &reply(1, false)), "tool_calls");
         assert_eq!(finish_reason(false, &reply(1, true)), "length", "half a call must not be executed");
+        assert_eq!(finish_reason(false, &reply(1, false)), "length", "a complete call doesn't complete the reply");
+        assert_eq!(finish_reason(true, &reply(1, true)), "length");
     }
 
     #[test]
