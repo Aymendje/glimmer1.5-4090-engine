@@ -765,11 +765,19 @@ enum ToolChoice {
     Named(String),
 }
 
-/// Check the declared tools, and leave out those the model can't call because of their name. Everything
+/// Check the declared tools, and leave out those whose name the model uses for its own messages. Everything
 /// else about tools (the prompt, `tool_choice`, the guards) goes by the list this returns.
 pub(crate) fn callable_tools(tools: Vec<serde_json::Value>) -> Result<Vec<serde_json::Value>, String> {
-    if let Some(at) = tools.iter().position(|t| tool_name(t).is_none()) {
-        return Err(format!("invalid tools: the function of tools[{at}] has no name"));
+    for (at, tool) in tools.iter().enumerate() {
+        let Some(name) = tool_name(tool) else {
+            return Err(format!("invalid tools: the function of tools[{at}] has no name"));
+        };
+        if !Channel::is_tool_name(name) && !Channel::is_reserved(name) {
+            return Err(format!(
+                "invalid tools: the model can't call tools[{at}]. The name {name:?} has spaces around it, or \
+                 contains `<|message|>` or `\">`"
+            ));
+        }
     }
     Ok(tools.into_iter().filter(|t| tool_name(t).is_some_and(Channel::is_tool_name)).collect())
 }

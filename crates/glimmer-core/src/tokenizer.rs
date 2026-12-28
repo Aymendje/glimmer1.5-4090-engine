@@ -1156,10 +1156,17 @@ impl Channel {
         }
     }
 
-    /// Whether the model can address a tool of this name. It can't if the name already means something
-    /// else in a message header, such as `user`.
+    /// Whether the name already means something else in a message header, such as `user`.
+    pub fn is_reserved(name: &str) -> bool {
+        !matches!(Self::from_header(&format!("to={name}")), Self::Tool(_))
+    }
+
+    /// Whether the model can call a tool of this name. The name has to come back unchanged both from the
+    /// message header, which `<|message|>` ends, and from `<atem:invoke name="...">`.
     pub fn is_tool_name(name: &str) -> bool {
         matches!(Self::from_header(&format!("to={name}")), Self::Tool(tool) if tool == name)
+            && !name.contains("<|message|>")
+            && !name.contains(NAME_CLOSE)
     }
 }
 
@@ -2122,6 +2129,38 @@ mod tests {
             assert_eq!((&a.id, &a.function.arguments), (&b.id, &b.function.arguments));
         }
         assert_ne!(fin.tool_calls[0].id, fin.tool_calls[1].id);
+    }
+
+    /// `is_tool_name` must say yes to exactly the names that survive the way there and back.
+    #[test]
+    fn a_callable_tool_name_reads_back_unchanged() {
+        let read_back = |forced: bool, name: &str| {
+            let open = format!("<atem:function_calls>\n<atem:invoke name=\"{name}\">\n");
+            let prefix = format!(" to={name}<|message|>{open}");
+            let mut p = GlimmerStreamParser::with_options(false, vec![], forced.then_some(prefix.as_str()));
+            if !forced {
+                p.push_token_deltas(0, &format!(" to={name}"));
+                p.push_token_deltas(MESSAGE_ID, "");
+                p.push_token_deltas(0, &open);
+            }
+            p.push_token_deltas(0, "</atem:invoke>");
+            p.push_token_deltas(EOT_ID, "");
+            let recipient = prefix.split_once("<|message|>").map(|(header, _)| Channel::from_header(header));
+            let calls: Vec<_> = p.finalize().tool_calls.into_iter().map(|c| c.function.name).collect();
+            calls == [name] && recipient == Some(Channel::Tool(name.to_string()))
+        };
+        for (name, callable, reserved) in [
+            ("t", true, false), ("lights.set", true, false), ("mcp__home/turn-on", true, false), ("my tool", true, false),
+            ("lumière 🚀", true, false), ("a\"b", true, false), ("a\"", true, false), ("a>b", true, false),
+            ("assistant", true, false), ("to=user", true, false), ("<|message|", true, false),
+            ("<atem:invoke name=\"", true, false), ("users", true, false),
+            ("t<|message|>x", false, false), ("<|message|>", false, false), ("t\">x", false, false),
+            ("\">", false, false), (" t", false, false), ("t\n", false, false),
+            ("user", false, true), ("self", false, true), ("commentary", false, true), (" user ", false, true),
+        ] {
+            assert_eq!((Channel::is_tool_name(name), Channel::is_reserved(name)), (callable, reserved), "{name:?}");
+            assert_eq!(read_back(true, name) && read_back(false, name), callable, "{name:?}");
+        }
     }
 
     #[test]

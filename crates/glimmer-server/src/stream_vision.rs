@@ -59,6 +59,25 @@ impl Default for StreamMode {
     }
 }
 
+/// Whether the model may call tools. A stream can't make it call one, so there are no other choices.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StreamToolChoice {
+    #[default]
+    Auto,
+    None,
+}
+
+impl StreamToolChoice {
+    fn read(choice: &serde_json::Value) -> Result<Self> {
+        match choice.as_str().or_else(|| choice.get("type")?.as_str()) {
+            Some("auto") => Ok(Self::Auto),
+            Some("none") => Ok(Self::None),
+            _ => bail!("invalid tool_choice: vision streams support \"auto\" and \"none\", not {choice}"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StreamConfig {
     #[serde(default)]
@@ -71,6 +90,9 @@ pub struct StreamConfig {
     pub response_format: Option<serde_json::Value>,
     #[serde(default)]
     pub tools: Option<Vec<serde_json::Value>>,
+    /// Applies to the watch prompt, and to every query that doesn't have its own.
+    #[serde(default)]
+    pub tool_choice: StreamToolChoice,
     /// Vision token budget per encoded frame (`64..=4096`; default `512` for fast camera/screen push).
     #[serde(default = "default_max_vision_tokens")]
     pub max_vision_tokens: usize,
@@ -141,6 +163,7 @@ impl Default for StreamConfig {
             watch_prompt: default_watch_prompt(),
             response_format: Some(serde_json::json!({"type": "json_object"})),
             tools: None,
+            tool_choice: StreamToolChoice::Auto,
             max_vision_tokens: default_max_vision_tokens(),
             temporal_pair: false,
             max_history_frames: default_max_history_frames(),
@@ -177,6 +200,8 @@ pub struct StreamConfigPatch {
     pub response_format: Option<Option<serde_json::Value>>,
     #[serde(default, deserialize_with = "present")]
     pub tools: Option<Option<Vec<serde_json::Value>>>,
+    #[serde(default, deserialize_with = "present")]
+    pub tool_choice: Option<Option<serde_json::Value>>,
     pub max_vision_tokens: Option<usize>,
     pub temporal_pair: Option<bool>,
     pub max_history_frames: Option<usize>,
@@ -251,6 +276,11 @@ impl StreamConfig {
             parse_stream_response_format(rf.as_ref())?;
         }
         let tools = p.tools.map(checked_tools).transpose()?;
+        let tool_choice = match p.tool_choice {
+            Some(Some(choice)) => Some(StreamToolChoice::read(&choice)?),
+            Some(None) => Some(StreamToolChoice::Auto),
+            None => None,
+        };
         if let Some(v) = p.change_threshold {
             ensure!(v.is_finite(), "change_threshold must be finite");
         }
@@ -271,6 +301,9 @@ impl StreamConfig {
         }
         if let Some(v) = tools {
             self.tools = v;
+        }
+        if let Some(v) = tool_choice {
+            self.tool_choice = v;
         }
         if let Some(v) = p.max_vision_tokens {
             self.max_vision_tokens = v;
@@ -1000,6 +1033,7 @@ pub struct StreamQueryRequest {
     pub reasoning_effort: Option<String>,
     pub response_format: Option<serde_json::Value>,
     pub tools: Option<Vec<serde_json::Value>>,
+    pub tool_choice: Option<serde_json::Value>,
     pub max_frames: Option<usize>,
     /// Optional per-query vision token override when encoding an unencoded fresh frame (e.g. 1536 for reading small text!).
     pub max_vision_tokens: Option<usize>,
@@ -1438,7 +1472,7 @@ async fn process_pushed_frame(
             frames_vec,
             entry.ts_s,
             cfg_snapshot.response_format.as_ref(),
-            cfg_snapshot.tools.clone(),
+            cfg_snapshot.tools.clone().filter(|_| cfg_snapshot.tool_choice == StreamToolChoice::Auto),
             cfg_snapshot.max_tokens,
             cfg_snapshot.temperature,
             &cfg_snapshot.reasoning_effort,
@@ -1505,6 +1539,7 @@ async fn execute_stream_query(
 
     ensure!(!cancel.load(Ordering::Relaxed), "query cancelled");
     let tools = checked_tools(q.tools)?;
+    let tool_choice = q.tool_choice.as_ref().map(StreamToolChoice::read).transpose()?;
 
     // 1. If a newer unencoded frame is sitting in `pending_raw` or `latest_unencoded`, encode it first!
     let mut encode_ms = 0.0;
@@ -1594,7 +1629,8 @@ async fn execute_stream_query(
     );
 
     let rf = q.response_format.as_ref();
-    let tools = tools.or(cfg.tools);
+    let tool_choice = tool_choice.unwrap_or(cfg.tool_choice);
+    let tools = tools.or(cfg.tools).filter(|_| tool_choice == StreamToolChoice::Auto);
     let max_tokens = q.max_tokens.unwrap_or(cfg.max_tokens);
     let temperature = q.temperature.unwrap_or(cfg.temperature);
     let effort = q.reasoning_effort.unwrap_or(cfg.reasoning_effort);

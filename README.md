@@ -237,11 +237,12 @@ Short interactive requests, such as a voice assistant's, go ahead of long ones:
 
 ### Tool Calls, Stop Sequences and Cut-Off Replies
 
-- **Tools**: the model can only call tools that the request declares, and with a named `tool_choice` only that one. Without `tools`, or with `tool_choice: "none"`, it can't call any. A `tool_choice` that isn't valid or can't be satisfied gets HTTP 400, and so does a tool without a name. Tools named `self`, `user` or `commentary` are left out: the model uses these names for its own messages and can't call them.
+- **Tools**: the model can only call tools that the request declares, and with a named `tool_choice` only that one. Without `tools`, or with `tool_choice: "none"`, it can't call any. A `tool_choice` that isn't valid or can't be satisfied gets HTTP 400. So does a tool without a name, or with a name the model can't write in a call: one that contains `<|message|>` or `">`, or has spaces around it. Tools named `self`, `user` or `commentary` are left out: the model uses these names for its own messages and can't call them.
 - **Required calls**: with `tool_choice: "required"` or a named tool, a reply that ends without the call is an error. That includes a stop sequence in the text before the call.
 - **Cut-off replies**: `finish_reason` is `length` whenever `max_tokens` or the context limit ended the reply, even if it already contains complete tool calls. More could have followed.
 - **`logprobs`**: every visible token has one entry, sent with the text that completes the token. If a stop sequence begins inside a token, that token has no entry, because its bytes would show hidden text.
 - **Vision streams**: `query_result`, `event` and the HTTP query reply have a `finish_reason` (`stop`, `tool_calls` or `length`), as in chat completions. If it is `length`, `json` and `tool_calls` are null, also for calls that were already complete, and `content` has the text so far. `truncated_tool_call` is true if the reply was cut off inside a call. A cut in the message header before a call doesn't count.
+- **`tool_choice` in vision streams**: `auto` (the default) and `none`, in the session's settings, in a query, or both. A query without its own `tool_choice` uses the session's, even if it brings its own `tools`. `null` in the settings means `auto` again. A stream can't force a call, so `required` and named tools are refused: HTTP 400, or an `error` message over WebSocket.
 
 ### Security & Operational Defaults
 - **SSRF Protection**: Remote `http(s)://` media URLs are resolved, checked against private/loopback/link-local/metadata/CGNAT/ULA ranges (including IPv6 forms that carry an IPv4 address: mapped, NAT64, 6to4 and Teredo), DNS-pinned via `--resolve`, and re-validated across up to 5 redirects unless `GLIMMER_ALLOW_PRIVATE_MEDIA_URLS=1`. Proxy variables and `~/.curlrc` are ignored.
@@ -256,6 +257,7 @@ Short interactive requests, such as a voice assistant's, go ahead of long ones:
 - **Saved cache**: old snapshots are ignored once, because the new ones carry checksums.
 - **Tools**: calls to undeclared tools no longer reach the client. An unknown `tool_choice` is an error instead of `auto`, and so is a tool without a name. A stop sequence before a required call is an error instead of a normal reply.
 - **Cut-off replies**: `finish_reason` is `length` instead of `tool_calls` if a reply was cut off after a complete call.
+- **Vision streams**: `tool_choice` was ignored. Now `none` is obeyed, and anything but `none` and `auto` is an error.
 - **Vision streams**: `json` and `tool_calls` are null in replies that were cut off. See [above](#tool-calls-stop-sequences-and-cut-off-replies).
 - **Drafter**: a DFlash file whose shapes don't fit stops the server at startup, with the name of the tensor.
 

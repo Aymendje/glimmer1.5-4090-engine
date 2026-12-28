@@ -220,6 +220,13 @@ async fn bad_requests_never_reach_the_scheduler() {
         r#","tools":[{"type":"function","function":{}}],"tool_choice":"required"}"#,
         r#","tools":[{"function":{"name":""}}],"tool_choice":"required"}"#,
         r#","tools":[{"function":{"name":"a"}},{"type":"web_search"}]}"#,
+        // Names that end the message header or the call's first tag too early.
+        r#","tools":[{"function":{"name":"t<|message|>x"}}],"tool_choice":"required"}"#,
+        r#","tools":[{"function":{"name":"t\">x"}}],"tool_choice":"required"}"#,
+        r#","tools":[{"function":{"name":"t<|message|>x"}}],"tool_choice":{"type":"function","function":{"name":"t<|message|>x"}}}"#,
+        r#","tools":[{"function":{"name":"t\">x"}}],"tool_choice":{"type":"function","function":{"name":"t\">x"}}}"#,
+        r#","tools":[{"function":{"name":"a"}},{"function":{"name":"t\">x"}}]}"#,
+        r#","tools":[{"function":{"name":"a "}}]}"#,
     ] {
         let body = format!("{CHAT}{extra}");
         let text = within(extra, request(srv.addr, "POST", "/v1/chat/completions", "", &body)).await;
@@ -579,6 +586,132 @@ async fn only_tools_that_can_be_called_count() {
         assert_eq!(job.tools.as_ref().map_or(0, Vec::len), left, "{extra}");
         assert_eq!(job.forced_tool_name.as_deref(), forced, "{extra}");
         assert_eq!((job.forced_tool_prefix.is_some(), job.require_tool_call), (forced.is_some(), must_call), "{extra}");
+    }
+}
+
+/// `tool_choice` in a vision stream: for one query, for the session, and through every way to set it.
+#[tokio::test]
+async fn vision_streams_obey_tool_choice() {
+    use base64::Engine;
+    use serde_json::json;
+    const CALL: [&str; 4] = [" to=t", MESSAGE, "<atem:invoke name=\"t\"></atem:invoke>", EOT];
+    const ANSWER: [&str; 4] = [" to=user", MESSAGE, "answer", EOT];
+    /// Answer the next job. The model calls the tool if it may, and the result has to show the same.
+    async fn answer(srv: &mut Server, allowed: bool, what: &str) {
+        let job = within(what, srv.jobs.recv()).await.unwrap();
+        assert_eq!(job.tools.as_ref().map_or(0, Vec::len), usize::from(allowed), "{what}");
+        write_reply(job, if allowed { &CALL } else { &ANSWER });
+    }
+    fn check(got: &serde_json::Value, allowed: bool, what: &str) {
+        let names: Vec<_> = got["tool_calls"].as_array().into_iter().flatten().map(|c| &c["function"]["name"]).collect();
+        assert_eq!(names, if allowed { vec!["t"] } else { vec![] }, "{what}: {got}");
+        assert_eq!(got["finish_reason"], if allowed { "tool_calls" } else { "stop" }, "{what}: {got}");
+        assert_eq!(got["content"], if allowed { "" } else { "answer" }, "{what}: {got}");
+    }
+    async fn post(addr: SocketAddr, path: &str, body: &serde_json::Value) -> (bool, serde_json::Value) {
+        let path = format!("/v1/stream/vision/cam/{path}");
+        let text = within(&path, request(addr, "POST", &path, "", &body.to_string())).await;
+        let body = serde_json::from_str(text.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert!(text.starts_with("HTTP/1.1 200") || text.starts_with("HTTP/1.1 400"), "{text}");
+        (text.starts_with("HTTP/1.1 200"), body)
+    }
+
+    let mut srv = start(None).await;
+    let addr = srv.addr;
+    let mut ws = Ws::open(addr, "cam").await;
+    ws.text(json!({"type": "config", "mode": "on_demand", "tools": [tool("t")], "reasoning_effort": "low"})).await;
+    assert_eq!(ws.read_until("config_ack").await["config"]["tool_choice"], "auto");
+    ws.frame(2, &png(9)).await;
+    let inline = |choice: serde_json::Value| json!({
+        "image_base64": base64::engine::general_purpose::STANDARD.encode(png(9)), "config": {"tool_choice": choice}
+    });
+
+    // First how the session's settings change, if at all, then the fields of a query, then whether it may call.
+    for (route, settings, query, allowed) in [
+        ("", json!(null), json!({}), true),
+        ("", json!(null), json!({"tool_choice": "none"}), false),
+        ("", json!(null), json!({}), true), // that was for one query only
+        ("", json!(null), json!({"tool_choice": {"type": "none"}, "tools": [tool("t")]}), false),
+        ("", json!(null), json!({"tool_choice": "auto", "tools": []}), false),
+        ("", json!(null), json!({"tool_choice": null}), true),
+        ("ws", json!({"tool_choice": "none"}), json!({}), false),
+        ("", json!(null), json!({"tools": [tool("t")]}), false), // new tools don't lift the session's ban
+        ("", json!(null), json!({"tool_choice": "auto"}), true),
+        ("ws", json!({"max_tokens": 100, "tools": [tool("t")]}), json!({}), false), // nor do other settings
+        ("ws", json!({"tool_choice": null}), json!({}), true),
+        ("config", json!({"tool_choice": "none"}), json!({}), false),
+        ("config", json!({"tool_choice": "auto"}), json!({}), true),
+        ("frame", inline(json!("none")), json!({}), false),
+        ("frame", inline(json!("auto")), json!({}), true),
+    ] {
+        let what = format!("{route} {} then {query}", settings.to_string().chars().take(60).collect::<String>());
+        match route {
+            "" => {}
+            "ws" => {
+                let mut message = settings;
+                message["type"] = "config".into();
+                ws.text(message).await;
+                ws.read_until("config_ack").await;
+            }
+            path => assert!(post(addr, path, &settings).await.0, "{what}"),
+        }
+        let mut query = query;
+        query["prompt"] = "What is this?".into();
+        let http = tokio::spawn({
+            let query = query.clone();
+            async move { post(addr, "query", &query).await }
+        });
+        answer(&mut srv, allowed, &what).await;
+        check(&within("http", http).await.unwrap().1, allowed, &what);
+        query["type"] = "query".into();
+        ws.text(query).await;
+        answer(&mut srv, allowed, &what).await;
+        check(&ws.read_until("query_result").await, allowed, &what);
+    }
+
+    // A choice that a stream can't follow, or a tool it can't call, is refused before anything changes.
+    let before = post(addr, "config", &json!({})).await.1;
+    assert!(before["config"]["tool_choice"] == "auto" && before["config"]["reasoning_effort"] == "low", "{before}");
+    for (field, value) in [
+        ("tool_choice", json!("required")),
+        ("tool_choice", json!({"type": "function", "function": {"name": "t"}})),
+        ("tool_choice", json!("")),
+        ("tool_choice", json!(0)),
+        ("tools", json!([tool("t"), tool("t<|message|>x")])),
+        ("tools", json!([tool("t"), tool("t\">x")])),
+    ] {
+        let hint = if field == "tools" { "tools[1]" } else { field };
+        let bad = json!({"prompt": "x", "reasoning_effort": "off", field: value});
+        let mut bad_frame = inline(json!(null));
+        bad_frame["config"] = bad.clone();
+        for (path, body) in [("config", &bad), ("query", &bad), ("frame", &bad_frame)] {
+            let (ok, answer) = post(addr, path, body).await;
+            assert!(!ok && answer.to_string().contains(hint), "{path} {bad}: {answer}");
+        }
+        for kind in ["config", "query"] {
+            let mut message = bad.clone();
+            message["type"] = kind.into();
+            ws.text(message).await;
+            let answer = ws.read().await;
+            assert!(answer["type"] == "error" && answer.to_string().contains(hint), "{kind} {bad}: {answer}");
+        }
+        assert_eq!(post(addr, "config", &json!({})).await.1, before, "{bad}");
+    }
+    assert!(srv.jobs.try_recv().is_err(), "nothing refused may reach the scheduler");
+
+    // The watch prompt, and the event that is kept for later.
+    for (i, (choice, allowed)) in [(json!("none"), false), (json!(null), true), (json!("none"), false)].into_iter().enumerate() {
+        ws.text(json!({"type": "config", "mode": "watch", "min_interval_ms": 0, "response_format": null, "tool_choice": choice})).await;
+        ws.read_until("config_ack").await;
+        for shade in [60, 240] {
+            ws.frame(2, &png(shade - 20 * i as u8)).await;
+            answer(&mut srv, allowed, "watch").await;
+            let event = ws.read_until("event").await;
+            check(&event, allowed, "watch");
+            let mut stored = srv.state.streams.list_summaries()[0].last_event.clone().unwrap();
+            stored["timings"] = event["timings"].clone(); // printed and read back, they may be rounded
+            assert_eq!(stored, event);
+        }
     }
 }
 
