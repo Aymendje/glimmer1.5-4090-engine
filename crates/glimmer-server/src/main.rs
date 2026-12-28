@@ -13,6 +13,7 @@ use axum::{
         IntoResponse, Response,
     },
     routing::{delete, get, post},
+    serve::ListenerExt,
     Json, Router,
 };
 use clap::Parser;
@@ -135,7 +136,8 @@ struct Args {
     #[arg(long, default_value_t = 4096)]
     image_max_tokens: usize,
 
-    /// Idle TTL in seconds before parked DDR4 KV slots auto-evict (0 = never expire; default 7200 = 2h)
+    /// No effect here. Only `glimmer-cli` parks slots; the server's cache makes room by value instead.
+    /// Still accepted, so that existing start commands keep working.
     #[arg(long, default_value_t = 7200)]
     slot_idle_ttl_secs: u64,
 
@@ -314,6 +316,19 @@ fn classify_error(msg: &str) -> (StatusCode, &'static str) {
         (StatusCode::BAD_REQUEST, "invalid_request_error")
     } else {
         (StatusCode::INTERNAL_SERVER_ERROR, "server_error")
+    }
+}
+
+/// The same for a failure while preparing a request's media. Nearly always the client's file or URL is at
+/// fault, except for the parts this server depends on.
+fn classify_ingest_error(msg: &str) -> (StatusCode, &'static str) {
+    let ours = ["speech-to-text request failed", "is it installed?", "panicked", "temp", "aborted", "stopped", "closed"];
+    if msg == SHUTDOWN_MESSAGE {
+        (StatusCode::SERVICE_UNAVAILABLE, "server_error")
+    } else if ours.iter().any(|k| msg.contains(k)) {
+        (StatusCode::BAD_GATEWAY, "server_error")
+    } else {
+        (StatusCode::BAD_REQUEST, "invalid_request_error")
     }
 }
 
@@ -929,11 +944,9 @@ async fn chat_completions(
                 m.requests_total += 1;
                 m.requests_errors_total += 1;
             }
-            return openai_error_response(
-                StatusCode::BAD_REQUEST,
-                "invalid_request_error",
-                e.to_string(),
-            );
+            let msg = e.to_string();
+            let (status, kind) = classify_ingest_error(&msg);
+            return openai_error_response(status, kind, msg);
         }
     }
 
@@ -1348,7 +1361,10 @@ async fn main() -> Result<()> {
         "[glimmer-server] Listening on http://{addr} (OpenAI-compatible API + WS/HTTP Push Vision Stream, max_ctx={}, max_batch={max_batch})",
         args.max_ctx
     );
-    let listener = tokio::net::TcpListener::bind(&addr).await?;
+    // Send each piece of text at once instead of waiting to fill a packet.
+    let listener = tokio::net::TcpListener::bind(&addr).await?.tap_io(|tcp| {
+        let _ = tcp.set_nodelay(true);
+    });
     let (stopping_tx, stopping_rx) = oneshot::channel::<()>();
     let on_signal = {
         let state = Arc::clone(&state);
@@ -1459,6 +1475,8 @@ mod tests {
         assert_eq!(classify_error(SHUTDOWN_MESSAGE).0, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(classify_error("invalid image: failed to decode it").0, StatusCode::BAD_REQUEST);
         assert_eq!(classify_error("internal error: positions 1..2").0, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(classify_ingest_error("speech-to-text request failed").0, StatusCode::BAD_GATEWAY);
+        assert_eq!(classify_ingest_error("ffprobe returned no video stream").0, StatusCode::BAD_REQUEST);
     }
 
     #[test]

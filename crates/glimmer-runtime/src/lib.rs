@@ -10,7 +10,7 @@ pub mod weights;
 pub mod zero_entropy;
 
 pub use abl::AblSwitch;
-pub use dflash::{DFlash2Drafter, DraftTree, DraftTreeNode, MAX_DFLASH_SLOTS};
+pub use dflash::{DFlash2Drafter, DraftTree, DraftTreeNode, DFLASH_RING_SLOTS, FAST_RING_SLOT, MAX_DFLASH_SLOTS};
 pub use engine::{
     init_rng_state, DFlashStepOutcome, EngineOptions, GenerationStats, GlimmerEngine,
     JsonChannelGuard, SampleParams, SamplingGuards, TokenLogprob, ToolCallChannelGuard,
@@ -21,7 +21,7 @@ pub use kv_cache::{HybridKvCache, SwaStorage};
 pub use office::extract_office_document_text;
 pub use paged_kv::{
     compute_page_hashes, compute_page_hashes_ex, MediaSpanIdentity, OffloadedBuf, PagedKvPool,
-    PAGE_SIZE,
+    MAX_SWA_SNAPSHOTS, PAGE_SIZE,
 };
 pub use vision::{
     compute_media_identity, decode_image, extract_and_transcribe_video_audio,

@@ -136,8 +136,15 @@ fn strip_tags(xml: &str, block_tags: &[&str], tab_tags: &[&str], skip_content_of
         } else if is(tab_tags) {
             out.push('\t');
         } else if is(skip_content_of) && !tag.ends_with('/') {
-            let close = format!("</{}", name.to_ascii_lowercase());
-            rest = rest.to_ascii_lowercase().find(&close).map_or("", |at| &rest[at..]);
+            let mut from = 0;
+            rest = loop {
+                let Some(at) = rest[from..].find("</").map(|at| from + at) else { break "" };
+                let tag = rest.as_bytes()[at + 2..].get(..name.len());
+                if tag.is_some_and(|t| t.eq_ignore_ascii_case(name.as_bytes())) {
+                    break &rest[at..];
+                }
+                from = at + 2;
+            };
         }
     }
     out.trim().to_string()
@@ -315,6 +322,14 @@ mod tests {
         let html = b"<style>p { x }</style><P class=a>One</P><!-- <p>no</p> --><script>1 < 2</script>Two";
         assert_eq!(extract_office_document_text(html, "text/html").unwrap(), "One\nTwo");
         assert_eq!(extract_office_document_text(b"a,b\n<1>", "x.csv").unwrap(), "a,b\n<1>");
+    }
+
+    #[test]
+    fn many_script_tags_take_linear_time() {
+        let html = "<script>x</SCRIPT>a".repeat(200_000);
+        let t = std::time::Instant::now();
+        assert_eq!(extract_office_document_text(html.as_bytes(), "x.html").unwrap().len(), 200_000);
+        assert!(t.elapsed().as_secs() < 5, "took {:?}", t.elapsed()); // it was about 10 s per 200,000
     }
 
     #[test]

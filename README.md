@@ -19,7 +19,7 @@ For a complete technical blueprint of every kernel, memory layout, speculative d
 - **Continuous Batching, Reasoning-Safe Prefix Caching & Paged Radix Sharing (`B=1..16`)**:
   - Unified paged global KV pool with **system+tools boundary + prompt-end pooled SWA snapshots** (`97%–99%` cache reuse across multi-turn reasoning chats even when OpenAI clients drop `reasoning_content`, and `13×` faster cold-chat TTFT with shared system prompts), 128-bit `MediaSpanIdentity` + `abl_on` prefix hashing, `GKP5`/`GKP6` atomic snapshots tied to a full content hash of the weights, tokenizer and ABL sidecar (`glimmer-kv-fp-v3`), non-blocking fast-finish pooled SWA snapshotting (`0.04 ms` median SSE finish tail), and priority preemption with pinned DDR4 + optional NVMe pause/resume.
 - **Zero-Extra-VRAM Non-Blocking Multimodal & Document Pipeline**:
-  - GPU-streamed 50-layer ViT (`0.00 GiB` permanent VRAM) with **async bounded CPU ingest workers** (`Semaphore(4)` + `spawn_blocking` covering HTTP fetches, PDF rasterization, video `ffmpeg` extraction, Office extraction, audio STT, and `>= 4 KB` plain-text BPE tokenization) supporting images (`data:` & URLs), video (`ffmpeg` + Lanczos + `temporal_pair` 2×2 pooling + scene detection), **Hybrid Digital + Scanned PDF OCR** (up to 128 pages @ 185 DPI with `pdfinfo` count validation and zero-copy `Arc` DDR4 LRU caching), Office documents (`.docx`, `.xlsx`, `.pptx`, read in memory with 16 MiB/entry + 32 MiB archive caps), and optional OpenAI-compatible Speech-to-Text (`GLIMMER_STT_URL`).
+  - GPU-streamed 50-layer ViT (`0.00 GiB` permanent VRAM) with **async bounded CPU ingest workers** (`Semaphore(4)` + `spawn_blocking` covering HTTP fetches, PDF rasterization, video `ffmpeg` extraction, Office extraction, and audio STT, with separate workers for tokenizing long text) supporting images (`data:` & URLs), video (`ffmpeg` + Lanczos + `temporal_pair` 2×2 pooling + scene detection), **Hybrid Digital + Scanned PDF OCR** (up to 128 pages @ 185 DPI with `pdfinfo` count validation and zero-copy `Arc` DDR4 LRU caching), Office documents (`.docx`, `.xlsx`, `.pptx`, read in memory with 16 MiB/entry + 32 MiB archive caps), and optional OpenAI-compatible Speech-to-Text (`GLIMMER_STT_URL`).
 - **Real-Time Push Vision Streaming (`WS /v1/stream/vision` + Companion HTTP API)**:
   - Push camera/screen frames into always-active `watch`, `memory`, or `on_demand` sessions with CPU `8×6` tile-diff change gating (`~1.6–2.2 ms`, 0% GPU on static frames), validated ROI cropping, generation-guarded clear/history isolation, and warm rolling visual queries.
 - **Hardened OpenAI-Compatible Server, Schema Engine & Exact Tokenizer**:
@@ -213,7 +213,11 @@ python3 scripts/glimmer_stream_client.py \
 
 ### Fast Lane
 
-Short interactive requests, such as a voice assistant's, can go ahead of long ones. When the server is full, a running job of lower priority is paused and resumed later.
+Short interactive requests, such as a voice assistant's, go ahead of long ones:
+
+- Other prompts and replies wait while one is running, for at most 3 seconds at a time.
+- Its system prompt and tools stay cached, however much other work there is.
+- When the server is full, a running job of lower priority is paused and resumed later.
 
 | In the request | Effect |
 |---|---|

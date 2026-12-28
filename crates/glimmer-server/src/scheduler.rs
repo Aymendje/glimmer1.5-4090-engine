@@ -12,14 +12,14 @@ use glimmer_runtime::{
     ExtractedVideoFrames, GenerationStats, GlimmerEngine, GlimmerVisionEncoder, JsonChannelGuard,
     MediaControl, MediaSpanIdentity, OffloadedBuf, PagedKvPool, PdfPageContent, PdfPageRaw,
     SampleParams, SamplingGuards, TokenLogprob, ToolCallChannelGuard, VisionEmbeddingMap,
-    MAX_DFLASH_SLOTS, PAGE_SIZE,
+    DFLASH_RING_SLOTS, FAST_RING_SLOT, MAX_DFLASH_SLOTS, MAX_SWA_SNAPSHOTS, PAGE_SIZE,
 };
 use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, oneshot, Semaphore};
 
@@ -269,8 +269,10 @@ struct ActiveJob {
     dflash_slot: Option<usize>,
     /// True if `dflash_slot` drafter ring is populated & synced for this job's KV prefix.
     dflash_synced: bool,
-    /// A prompt chunk was prefilled without being recorded for the drafter.
-    taps_gap: bool,
+    /// Positions recorded for the drafter without a gap: its ring is good for `taps.0..taps.1`.
+    taps: (usize, usize),
+    /// The state at the end of the prompt still has to be cached; see `cache_prompt_end`.
+    prompt_end_due: bool,
     /// The model ended the reply itself, or a stop sequence matched.
     ended: bool,
     /// Set if the reply must be reported as an error instead of a result.
@@ -293,6 +295,52 @@ struct PausedJob {
     /// `Some((buf, n_pages))` if Global KV pages were also offloaded to DDR4/NVMe!
     global_offload: Option<(OffloadedBuf, usize)>,
     paused_at: Instant,
+}
+
+/// Tokens read per scheduler round for ordinary requests, and shortly after fast-lane work. A new request
+/// has to wait for the round in progress. Reading 1,024 at once is 4% faster than 512, but takes 450 ms.
+const PREFILL_CHUNK: usize = 512;
+const PREFILL_CHUNK_NEAR_FAST: usize = 256;
+/// A voice command is often followed by a second request with the result of its tool call.
+const FAST_FOLLOW_UP: Duration = Duration::from_secs(10);
+/// How long the fast lane may hold back everything else in one go.
+const FAST_HOLD: Duration = Duration::from_secs(3);
+
+/// Tracks fast-lane work, which goes first while it runs, though not forever.
+#[derive(Default)]
+struct FastLane {
+    since: Option<Instant>,
+    last: Option<Instant>,
+}
+
+impl FastLane {
+    /// Note whether fast-lane work is running. Returns whether ordinary work has to wait this round.
+    fn update(&mut self, running: bool, now: Instant) -> bool {
+        if !running {
+            self.since = None;
+            return false;
+        }
+        self.last = Some(now);
+        now.duration_since(*self.since.get_or_insert(now)) < FAST_HOLD
+    }
+
+    /// Tokens to read at once for an ordinary request.
+    fn chunk(&self, ubatch: usize, now: Instant) -> usize {
+        let near = self.last.is_some_and(|t| now.duration_since(t) < FAST_FOLLOW_UP);
+        ubatch.min(if near { PREFILL_CHUNK_NEAR_FAST } else { PREFILL_CHUNK })
+    }
+}
+
+/// Take a drafter ring. One is reserved for the fast lane, which may also use the others.
+fn take_ring(free: &mut VecDeque<usize>, fast: bool) -> Option<usize> {
+    let reserved = free.iter().position(|&s| s == FAST_RING_SLOT);
+    let at = reserved.filter(|_| fast).or_else(|| free.iter().position(|&s| s != FAST_RING_SLOT))?;
+    free.remove(at)
+}
+
+/// Rings an ordinary (or fast-lane) request could take now.
+fn free_rings(free: &VecDeque<usize>, fast: bool) -> usize {
+    free.iter().filter(|&&s| fast || s != FAST_RING_SLOT).count()
 }
 
 /// A prefix shared by several queued requests, being prefilled once for all of them. It advances one
@@ -911,6 +959,9 @@ pub async fn preprocess_job_media(
     if !has_media && !large_plain_text {
         return Ok(());
     }
+    // Tokenizing takes milliseconds. It must not queue behind downloads, PDFs and transcriptions.
+    static TOKENIZERS: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    let sem = if has_media { sem } else { TOKENIZERS.get_or_init(|| Arc::new(Semaphore::new(4))) };
     let permit = Arc::clone(sem)
         .acquire_owned()
         .await
@@ -1378,7 +1429,7 @@ fn pause_job(
             }
             Err(e) => {
                 eprintln!("[glimmer-pause] Failed to offload pages of job {}: {e}", job.id);
-                engine.kv.recycle_swa_pinned(swa_pinned);
+                engine.kv.recycle_pinned(swa_pinned);
                 return Err(Box::new(job));
             }
         }
@@ -1389,6 +1440,7 @@ fn pause_job(
         free_dflash_slots.push_back(ds);
     }
     job.dflash_synced = false;
+    job.taps = (0, 0);
     let ms = t0.elapsed().as_secs_f64() * 1000.0;
     job.stats.park_ms += ms;
     eprintln!(
@@ -1408,6 +1460,58 @@ fn pause_job(
         paused_at: Instant::now(),
     });
     Ok(())
+}
+
+/// Cache the first `len` tokens of `job` with the state its slot is in now. `len` may lie a little behind
+/// the slot's position, as long as the ring still reaches back far enough.
+fn cache_state(
+    job: &ActiveJob,
+    len: usize,
+    live_slot: Option<usize>,
+    engine: &mut GlimmerEngine,
+    pool: &mut PagedKvPool,
+) {
+    let Ok(swa) = engine.kv.snapshot_swa_slot_pooled(job.swa_slot, &engine.stream) else { return };
+    // The drafter's ring is worth keeping only if it covers the whole window before this point.
+    let (from, to) = job.taps;
+    let whole = to == len && from <= len.saturating_sub(engine.weights.hparams.swa_window);
+    let ring = job.dflash_slot.filter(|_| whole).and_then(|slot| {
+        let mut buf = engine.kv.acquire_ring_pinned().ok()?;
+        let copied = engine.dflash.as_ref()?.park_rings_slot_into(slot, &mut buf, &engine.stream);
+        (copied.is_ok() && engine.stream.sync().is_ok()).then_some(buf)
+    });
+    let unused = pool.register_prefix_full(
+        &job.all_tokens[..len],
+        &job.block_table,
+        swa,
+        live_slot,
+        ring,
+        job.swa_earliest_valid,
+        job.abl_on,
+        &job.media_spans,
+    );
+    unused.into_iter().for_each(|b| engine.kv.recycle_pinned(b));
+}
+
+/// Prompts with at least this many new tokens are cached as soon as they have been read, so that a second
+/// request with the same prompt can use them. Shorter ones wait; see `prompt_end_expires`.
+const CACHE_PROMPT_AT_ONCE: usize = 1024;
+
+/// Whether the state at the end of the prompt has to be cached before `rows` more positions are written.
+///
+/// A client that drops the reasoning from its history continues from the end of the prompt, not of the
+/// reply. After a short reply the ring still holds that point, and the entry made at the end of the reply
+/// covers both. That saves a voice assistant one 97.5 MiB copy, and a cache entry, per question.
+fn prompt_end_expires(prompt_len: usize, seq_len: usize, rows: usize) -> bool {
+    seq_len + rows > prompt_len + 128
+}
+
+fn cache_prompt_end(job: &mut ActiveJob, engine: &mut GlimmerEngine, pool: &mut PagedKvPool) {
+    job.prompt_end_due = false;
+    let len = job.prompt_tokens.len();
+    if len >= 128 && !pool.has_exact_swa_snapshot(&job.prompt_tokens, &job.media_spans, job.abl_on) {
+        cache_state(job, len, None, engine, pool);
+    }
 }
 
 /// Finalize a completed job:
@@ -1483,35 +1587,13 @@ fn finalize_active_job(
         && job.prefill_pos == job.prompt_tokens.len()
         && job.all_tokens.len() >= 128
     {
-        if let Ok(swa_snap) = engine.kv.snapshot_swa_slot_pooled(job.swa_slot, &engine.stream) {
-            let df_snap = if let Some(ds) = job.dflash_slot.filter(|_| job.dflash_synced) {
-                engine
-                    .dflash
-                    .as_ref()
-                    .filter(|df| df.slot_valid_start(ds) <= job.all_tokens.len().saturating_sub(df.swa_window))
-                    .and_then(|df| df.park_rings_slot(ds, &engine.stream).ok())
-                    .inspect(|_| {
-                        let _ = engine.stream.sync();
-                    })
-            } else {
-                None
-            };
-            if let Some(evicted) = pool.register_prefix_full(
-                &job.all_tokens,
-                &job.block_table,
-                swa_snap,
-                Some(job.swa_slot),
-                df_snap,
-                job.swa_earliest_valid,
-                job.abl_on,
-                &job.media_spans,
-            ) {
-                engine.kv.recycle_swa_pinned(evicted);
-            }
-        }
+        cache_state(&job, job.all_tokens.len(), Some(job.swa_slot), engine, pool);
+    } else if job.prompt_end_due {
+        // The client left, but may well ask again: at least keep the prompt that was read.
+        cache_prompt_end(&mut job, engine, pool);
     }
-    for orphaned in pool.prune_orphaned_swa_snapshots() {
-        engine.kv.recycle_swa_pinned(orphaned);
+    for unused in pool.prune_orphaned_swa_snapshots() {
+        engine.kv.recycle_pinned(unused);
     }
     release_job(&mut job, pool, free_dflash_slots);
 }
@@ -1717,6 +1799,31 @@ fn free_vram_pages_from_paused(
     enforce_paused_ddr4_budget(paused, budget, paused_dir);
 }
 
+/// Whether the machine has plenty of RAM for the whole prefix cache (about 7 GiB). If not, it is
+/// allocated only as entries are made.
+fn can_allocate_ahead(engine: &GlimmerEngine) -> bool {
+    let need = (MAX_SWA_SNAPSHOTS + 2) * (engine.kv.swa_slot_total_bytes() + engine.kv.ring_bytes);
+    let available = std::fs::read_to_string("/proc/meminfo").ok().and_then(|info| {
+        let kb = info.lines().find_map(|l| l.strip_prefix("MemAvailable:"))?;
+        kb.trim().strip_suffix("kB")?.trim().parse::<usize>().ok()
+    });
+    engine.kv.max_batch > 1 && available.is_some_and(|kb| kb * 1024 >= 3 * need)
+}
+
+/// Paused jobs don't survive a restart, but after a crash their files do.
+fn remove_stale_pause_files(dir: &std::path::Path) {
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let id = name.to_str().and_then(|n| {
+            let n = n.strip_prefix("job_")?;
+            n.strip_suffix("_swa.bin").or_else(|| n.strip_suffix("_global.bin"))
+        });
+        if id.is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 pub const SHUTDOWN_MESSAGE: &str = "the server is shutting down; please retry";
 
 /// First queued job that isn't waiting for the shared prefix now being prewarmed.
@@ -1755,6 +1862,7 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
             let sched_state_panic = Arc::clone(&sched_state_bg);
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
             let mut pool = PagedKvPool::new(cfg.max_ctx, engine.kv.max_batch);
+            let allocate_ahead = can_allocate_ahead(&engine);
             if let Some(ref snap_dir) = cfg.slot_snapshot_dir {
                 if let Err(e) = engine.kv.load_paged_radix_from_dir(&mut pool, snap_dir, &engine.stream) {
                     eprintln!("[glimmer-server] Warning: could not restore cache snapshots: {e}");
@@ -1765,6 +1873,7 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                 .as_ref()
                 .map(|d| d.join("paused"))
                 .unwrap_or_else(|| PathBuf::from("/tmp/glimmer-paused"));
+            remove_stale_pause_files(&paused_dir);
 
             let mut next_job_id: u64 = 1;
             let mut pending: VecDeque<PreparedJob> = VecDeque::new();
@@ -1772,7 +1881,10 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
             let mut active_decode: Vec<ActiveJob> = Vec::new();
             let mut paused: VecDeque<PausedJob> = VecDeque::new();
             let mut prewarm: Option<Prewarm> = None;
-            let mut free_dflash_slots: VecDeque<usize> = (0..MAX_DFLASH_SLOTS).collect();
+            let mut free_dflash_slots: VecDeque<usize> = (0..DFLASH_RING_SLOTS).collect();
+            let mut fast_lane = FastLane::default();
+            // Ordinary replies that sit out the current decode step in favour of the fast lane.
+            let mut held_decode: Vec<ActiveJob> = Vec::new();
             let mut d2d_swa_forks: u64 = 0;
             let mut h2d_swa_restores: u64 = 0;
             let mut total_pauses: u64 = 0;
@@ -1910,6 +2022,7 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
             };
 
             loop {
+                active_decode.append(&mut held_decode);
                 // Clean up cancelled queued and paused jobs immediately
                 pending.retain(|j| !j.req.cancel.load(Ordering::Relaxed));
                 let mut pi = 0;
@@ -1965,7 +2078,15 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                         total_pauses,
                     );
 
-                    let recv_cmd = cmd_rx.blocking_recv();
+                    let recv_cmd = loop {
+                        if let Ok(cmd) = cmd_rx.try_recv() {
+                            break Some(cmd);
+                        }
+                        // One buffer at a time, so that a request never waits for more than one.
+                        if !allocate_ahead || !engine.kv.allocate_ahead(MAX_SWA_SNAPSHOTS) {
+                            break cmd_rx.blocking_recv();
+                        }
+                    };
                     heartbeat();
                     sched_state_bg.store(SCHED_STATE_BUSY, Ordering::Relaxed);
                     let Some(cmd) = recv_cmd else { break };
@@ -2154,7 +2275,7 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                             let sb = pj.swa_offload.into_pinned()?;
                             engine.kv.restore_swa_slot(swa_slot, &sb, &engine.stream)?;
                             engine.stream.sync()?;
-                            engine.kv.recycle_swa_pinned(sb);
+                            engine.kv.recycle_pinned(sb);
                             Ok(())
                         })();
                         if let Err(e) = restored {
@@ -2191,6 +2312,10 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                     let initial_abl_on = job.replay_gate.is_some() || engine.abl.as_ref().is_some_and(|a| !a.has_gate());
                     let cached =
                         acquire_prefix(&engine, &mut pool, &job.prompt_tokens, &job.media_spans, initial_abl_on, swa_slot);
+                    let fast = job.req.priority > 0;
+                    if fast && job.sys_snap_pos >= 256 && cached.as_ref().is_some_and(|c| c.len >= job.sys_snap_pos) {
+                        pool.protect_prefix(&job.prompt_tokens[..job.sys_snap_pos], &job.media_spans, initial_abl_on);
+                    }
                     let (cached_len, swa_earliest_valid, restore_ms, mut block_table, swa_key) = match cached {
                         Some(c) => {
                             if c.from_gpu {
@@ -2226,18 +2351,19 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                     }
 
                     let dflash_slot = if engine.opts.use_dflash && engine.dflash.is_some() {
-                        free_dflash_slots.pop_front()
+                        take_ring(&mut free_dflash_slots, fast)
                     } else {
                         None
                     };
                     let mut restored_dflash_ring = false;
+                    let window_start = cached_len.saturating_sub(engine.weights.hparams.swa_window);
                     if let (Some(ds), Some(df)) = (dflash_slot, engine.dflash.as_mut()) {
-                        // Restore cached 13.1 MiB DFlash 2 ring into this job's `dflash_slot` (~0.5 ms)
+                        // Restore cached 50 MiB DFlash 2 ring into this job's `dflash_slot` (~2 ms)
                         // so Turn 2+ immediately hits full DFlash 2 speed on token #1!
-                        if let Some(df_buf) = swa_key.as_ref().and_then(|k| pool.get_dflash_snapshot(k)) {
+                        if let Some(df_buf) = swa_key.as_ref().and_then(|k| pool.get_dflash_snapshot(k, cached_len)) {
                             if df.restore_rings_slot(ds, df_buf, &engine.stream).is_ok() {
                                 let _ = engine.stream.sync();
-                                df.set_slot_valid_start(ds, 0);
+                                df.set_slot_valid_start(ds, window_start);
                                 restored_dflash_ring = true;
                             }
                         }
@@ -2298,7 +2424,8 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                         abl_on: initial_abl_on,
                         dflash_slot,
                         dflash_synced: restored_dflash_ring && cached_len == prompt_len,
-                        taps_gap: false,
+                        taps: (if restored_dflash_ring { window_start } else { cached_len }, cached_len),
+                        prompt_end_due: false,
                         ended: false,
                         failure: None,
                         spec_ema_tok_per_step: 3.5,
@@ -2326,9 +2453,18 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                     total_pauses,
                 );
 
+                // While the fast lane is busy, everything else waits, up to a limit.
+                let fast_running = active_prefill.iter().chain(&active_decode).any(|j| j.req.priority > 0);
+                let hold = fast_lane.update(fast_running, Instant::now());
+                let chunk = fast_lane.chunk(engine.opts.ubatch, Instant::now());
+
                 // One chunk of the shared prefix per tick, in turn with prefill and decode below.
-                if let Some(mut pw) = prewarm.take() {
-                    let clen = (pw.tokens.len() - pw.pos).min(engine.opts.ubatch);
+                let prewarm_is_fast = prewarm
+                    .as_ref()
+                    .is_some_and(|pw| pending.iter().any(|j| j.req.priority > 0 && pw.serves(j)));
+                if let Some(mut pw) = prewarm.take_if(|_| prewarm_is_fast || !hold) {
+                    let clen =
+                        (pw.tokens.len() - pw.pos).min(if prewarm_is_fast { engine.opts.ubatch } else { chunk });
                     pool.invalidate_live_gpu_slot(pw.swa_slot);
                     let res = engine.prefill_chunk_paged(
                         pw.swa_slot,
@@ -2354,7 +2490,7 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                         Some(outcome) => {
                             match outcome {
                                 Ok(swa_snap) => {
-                                    if let Some(evicted) = pool.register_prefix_full(
+                                    let unused = pool.register_prefix_full(
                                         &pw.tokens,
                                         &pw.block_table,
                                         swa_snap,
@@ -2363,9 +2499,8 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                                         pw.swa_earliest_valid,
                                         pw.abl_on,
                                         &pw.media_spans,
-                                    ) {
-                                        engine.kv.recycle_swa_pinned(evicted);
-                                    }
+                                    );
+                                    unused.into_iter().for_each(|b| engine.kv.recycle_pinned(b));
                                     eprintln!(
                                         "[glimmer-batch] Pre-warmed shared Radix+SWA prefix ({} tok, live_slot={}, abl={}, queued={}) in {:.1} ms",
                                         pw.tokens.len(),
@@ -2391,12 +2526,23 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                 // 5. #1 Short-Prefill Drain + Chunked Prefill!
                 //    - Drains short prefills (`remaining <= ubatch`, up to 2048 tokens/tick) so B=16 hits
                 //      full batch CUDA Graph on Tick 1!
-                //    - Long prefills (`remaining > ubatch`) advance 1 ubatch (512 tok) per tick to keep ITL smooth!
+                //    - Long prefills (`remaining > ubatch`) advance one chunk (`FastLane::chunk`) per tick.
                 let mut prefill_toks_this_tick = 0usize;
                 let max_prefill_toks_this_tick = 2048usize;
 
-                while let Some(mut job) = active_prefill.pop_front() {
+                // While the fast lane may hold up the others, only its prompts are read. After that, everyone
+                // takes turns.
+                while let Some(mut job) = active_prefill
+                    .iter()
+                    .position(|j| !hold || j.req.priority > 0)
+                    .and_then(|next| active_prefill.remove(next))
+                {
+                    let fast = job.req.priority > 0;
                     if job.req.cancel.load(Ordering::Relaxed) {
+                        // A client that gave up on a long prompt often sends it again. Keep what was read.
+                        if job.all_tokens.len() >= job.stats.cached_tokens + CACHE_PROMPT_AT_ONCE {
+                            cache_state(&job, job.all_tokens.len(), Some(job.swa_slot), &mut engine, &mut pool);
+                        }
                         release_job(&mut job, &mut pool, &mut free_dflash_slots);
                         continue;
                     }
@@ -2407,7 +2553,7 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                         break;
                     }
 
-                    let mut clen = rem.min(engine.opts.ubatch);
+                    let mut clen = rem.min(if fast { engine.opts.ubatch } else { chunk });
                     // Bug 1 (Marconi/FrontierReplay): Split chunk cleanly at the page-aligned system+tools
                     // boundary (`>= 256` tok) so brand-new chats with the same system prompt + tools reuse it!
                     if job.sys_snap_pos >= 256
@@ -2423,22 +2569,33 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                     let eval_gate = is_last && !job.abl_on && engine.abl.as_ref().is_some_and(|a| a.has_gate());
                     last_act_bg.store(unix_secs_now(), Ordering::Relaxed);
 
-                    // Populate this job's dedicated DFlash 2 ring slot (`0..4`) whenever total active <= 4!
-                    let total_active_now = active_prefill.len() + active_decode.len() + 1;
+                    // Record what the drafter needs: the window before the end of the prompt, and the one
+                    // before the end of the system prompt, so that the next chat with the same system prompt
+                    // starts with a drafter that knows it.
+                    let on_shared_rings = |j: &&ActiveJob| j.dflash_slot != Some(FAST_RING_SLOT);
+                    let sharing = active_prefill.iter().chain(&active_decode).filter(on_shared_rings).count() + 1;
                     let df_slot = job.dflash_slot.unwrap_or(0);
-                    let in_drafter_window = engine.opts.use_dflash
-                        && engine.dflash.as_ref().is_some_and(|df| {
-                            job.prefill_pos + clen > job.prompt_tokens.len().saturating_sub(df.swa_window)
-                        });
-                    let record_taps =
-                        in_drafter_window && job.dflash_slot.is_some() && total_active_now <= MAX_DFLASH_SLOTS;
-                    if record_taps && job.taps_gap {
-                        // An earlier chunk was skipped: the drafter may only look back as far as this one.
+                    let may_record = engine.opts.use_dflash
+                        && job.dflash_slot.is_some_and(|s| s == FAST_RING_SLOT || sharing <= MAX_DFLASH_SLOTS);
+                    let window = engine.dflash.as_ref().map_or(0, |df| df.swa_window);
+                    let (from, to) = (job.prefill_pos, job.prefill_pos + clen);
+                    let before = |end: usize| from < end && to > end.saturating_sub(window);
+                    let record_taps = may_record
+                        && (before(job.prompt_tokens.len())
+                            || (job.sys_snap_pos >= 256
+                                && before(job.sys_snap_pos)
+                                && !pool.has_exact_swa_snapshot(
+                                    &job.prompt_tokens[..job.sys_snap_pos],
+                                    &job.media_spans,
+                                    job.abl_on,
+                                )));
+                    if record_taps && job.taps.1 != from {
+                        // Something in between was not recorded: the drafter may only look back this far.
                         if let Some(ref mut df) = engine.dflash {
-                            let _ = df.reset_slot(df_slot, job.prefill_pos, &engine.stream);
+                            let _ = df.reset_slot(df_slot, from, &engine.stream);
                         }
+                        job.taps = (from, from);
                     }
-                    job.taps_gap = in_drafter_window && !record_taps;
 
                     // Writing new tokens to `job.swa_slot` invalidates any D2D template pointing to it!
                     pool.invalidate_live_gpu_slot(job.swa_slot);
@@ -2467,6 +2624,9 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                                 .swa_earliest_valid
                                 .max(job.prefill_pos.saturating_sub(engine.kv.swa_ring));
                             prefill_toks_this_tick += clen;
+                            if record_taps {
+                                job.taps.1 = job.prefill_pos;
+                            }
 
                             // Bug 1 (System+tools boundary snapshot): Cache the exact SWA ring at `sys_snap_pos`
                             // so future new conversations sharing the same system prompt & tools hit ~95%+ cache!
@@ -2475,21 +2635,9 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                                 && job.prefill_pos == job.sys_snap_pos
                                 && !pool.has_exact_swa_snapshot(&job.all_tokens, &job.media_spans, job.abl_on)
                             {
-                                if let Ok(swa_snap) =
-                                    engine.kv.snapshot_swa_slot_pooled(job.swa_slot, &engine.stream)
-                                {
-                                    if let Some(evicted) = pool.register_prefix_full(
-                                        &job.all_tokens,
-                                        &job.block_table,
-                                        swa_snap,
-                                        None,
-                                        None,
-                                        job.swa_earliest_valid,
-                                        job.abl_on,
-                                        &job.media_spans,
-                                    ) {
-                                        engine.kv.recycle_swa_pinned(evicted);
-                                    }
+                                cache_state(&job, job.all_tokens.len(), None, &mut engine, &mut pool);
+                                if fast {
+                                    pool.protect_prefix(&job.all_tokens, &job.media_spans, job.abl_on);
                                 }
                             }
 
@@ -2511,6 +2659,8 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                                     };
                                     job.stats.abl_gate_score = Some(score);
                                     if score > 0.0 {
+                                        // The next turn starts with this pass again, so keep what it read.
+                                        cache_prompt_end(&mut job, &mut engine, &mut pool);
                                         // Never overwrite shared pages or reuse unprojected logits.
                                         release_job(&mut job, &mut pool, &mut free_dflash_slots);
                                         enqueue_by_priority(&mut pending, PreparedJob {
@@ -2520,30 +2670,6 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                                             replay_gate: Some((score, job.stats.prefill_ms)),
                                         });
                                         continue;
-                                    }
-                                }
-                                // Bug 1 (Prompt-end snapshot): Save the clean SWA ring BEFORE generation overwrites
-                                // the 512-token ring slack — guarantees >90% prefix reuse on multi-turn reasoning chats
-                                // even when OpenAI clients drop >512 tokens of `reasoning_content` on the next turn!
-                                if job.prompt_tokens.len() >= 128
-                                    && (job.prompt_tokens.len() / PAGE_SIZE) > (job.stats.cached_tokens / PAGE_SIZE)
-                                    && !pool.has_exact_swa_snapshot(&job.all_tokens, &job.media_spans, job.abl_on)
-                                {
-                                    if let Ok(swa_snap) =
-                                        engine.kv.snapshot_swa_slot_pooled(job.swa_slot, &engine.stream)
-                                    {
-                                        if let Some(evicted) = pool.register_prefix_full(
-                                            &job.all_tokens,
-                                            &job.block_table,
-                                            swa_snap,
-                                            None,
-                                            None,
-                                            job.swa_earliest_valid,
-                                            job.abl_on,
-                                            &job.media_spans,
-                                        ) {
-                                            engine.kv.recycle_swa_pinned(evicted);
-                                        }
                                     }
                                 }
                                 job.decode_start = Some(Instant::now());
@@ -2560,6 +2686,13 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                                             finalize_active_job(job, &mut engine, &mut pool, &mut free_dflash_slots, &metrics_bg);
                                         } else {
                                             job.next_tok = tok;
+                                            // Bug 1 (Prompt-end snapshot): cache the ring as it is before the reply
+                                            // overwrites it. The client already has its first token.
+                                            let new = job.prompt_tokens.len() - job.stats.cached_tokens;
+                                            job.prompt_end_due = true;
+                                            if new >= CACHE_PROMPT_AT_ONCE {
+                                                cache_prompt_end(&mut job, &mut engine, &mut pool);
+                                            }
                                             active_decode.push(job);
                                         }
                                     }
@@ -2567,25 +2700,26 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                                         fail_job(job, e.to_string(), &mut pool, &mut free_dflash_slots, &metrics_bg);
                                     }
                                 }
-                            } else if active_decode.is_empty() && active_prefill.is_empty() {
-                                // Bubble-free solo long prefill: keep streaming chunks without host-GPU sync!
-                                // Only yield if a high-priority or new pending request arrived.
+                            } else {
+                                // Let the chunk almost finish, so that a request arriving now is behind this one
+                                // and not behind a queue of them.
+                                let _ = engine.wait_prefill_tail();
                                 drain_cmds(&mut cmd_rx, &mut engine, &mut pending, &mut next_job_id, &mut shutdown_ack);
-                                if pending.is_empty()
-                                    && shutdown_ack.is_none()
+                                let alone = active_decode.is_empty() && active_prefill.is_empty();
+                                let go_on = shutdown_ack.is_none()
                                     && !job.req.cancel.load(Ordering::Relaxed)
-                                {
+                                    && if alone {
+                                        pending.is_empty()
+                                    } else {
+                                        is_short && pending.front().is_none_or(|j| j.req.priority == 0)
+                                    };
+                                if go_on {
                                     active_prefill.push_front(job);
-                                    prefill_toks_this_tick = 0; // allow continuous async pipeline!
+                                    if alone {
+                                        prefill_toks_this_tick = 0; // nobody else to take turns with
+                                    }
                                     continue;
                                 }
-                                let _ = engine.stream.sync();
-                                if let Some(t_b) = job.prefill_burst_start.take() {
-                                    job.stats.prefill_ms += t_b.elapsed().as_secs_f64() * 1000.0;
-                                }
-                                active_prefill.push_back(job);
-                                break;
-                            } else {
                                 let _ = engine.stream.sync();
                                 if let Some(t_b) = job.prefill_burst_start.take() {
                                     job.stats.prefill_ms += t_b.elapsed().as_secs_f64() * 1000.0;
@@ -2669,23 +2803,43 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                     if active_decode.is_empty() {
                         continue;
                     }
+                    if hold && active_decode.iter().any(|j| j.req.priority > 0) {
+                        // A short answer alone gets all 16 rows of a step, and the drafter even if five or
+                        // more replies are running.
+                        let (now, later) = active_decode.drain(..).partition(|j: &ActiveJob| j.req.priority > 0);
+                        active_decode = now;
+                        held_decode = later;
+                    }
+                    for job in &mut active_decode {
+                        if job.prompt_end_due && prompt_end_expires(job.prompt_tokens.len(), job.seq_len, 16) {
+                            cache_prompt_end(job, &mut engine, &mut pool);
+                        }
+                    }
 
                     // Opt 5.1: Keep speculative decoding active even while another prompt is chunk-prefilling
                     // in `active_prefill` (gives ~3-4x faster concurrent streaming during 20K-100K prefills!).
-                    let need_df_slots = active_decode.iter().filter(|j| j.dflash_slot.is_none()).count();
+                    let without_ring = |fast: bool| {
+                        active_decode.iter().filter(|j| j.dflash_slot.is_none() && (j.req.priority > 0) == fast).count()
+                    };
+                    let (fast_need, need) = (without_ring(true), without_ring(false));
                     let dflash_eligible = !active_decode.is_empty()
                         && active_decode.len() <= MAX_DFLASH_SLOTS
-                        && need_df_slots <= free_dflash_slots.len()
+                        && need <= free_rings(&free_dflash_slots, false)
+                        && need + fast_need <= free_rings(&free_dflash_slots, true)
                         && engine.opts.use_dflash
                         && engine.dflash.is_some();
 
                     if dflash_eligible {
                         // Ensure every active job (B <= 4) owns a dedicated DFlash 2 drafter slot (0..4)
-                        for job in &mut active_decode {
+                        // Ordinary replies choose first, because the fast lane can use the reserved ring too.
+                        let mut order: Vec<&mut ActiveJob> = active_decode.iter_mut().collect();
+                        order.sort_by_key(|j| j.req.priority);
+                        for job in order {
                             if job.dflash_slot.is_none() {
-                                if let Some(ds) = free_dflash_slots.pop_front() {
+                                if let Some(ds) = take_ring(&mut free_dflash_slots, job.req.priority > 0) {
                                     job.dflash_slot = Some(ds);
                                     job.dflash_synced = false;
+                                    job.taps = (0, 0);
                                 }
                             }
                         }
@@ -2732,6 +2886,7 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                                                 .swa_earliest_valid
                                                 .max(job.seq_len.saturating_sub(engine.kv.swa_ring));
                                             job.dflash_synced = true;
+                                            job.taps = (pos, pos + 1);
                                             if push_and_check_finish(job, new_tok, new_lp, &engine.tokenizer) {
                                                 let job = active_decode.swap_remove(u_idx);
                                                 finalize_active_job(job, &mut engine, &mut pool, &mut free_dflash_slots, &metrics_bg);
@@ -2837,6 +2992,7 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                                     .swa_earliest_valid
                                     .max((pos + outcome.n_written_kv).saturating_sub(engine.kv.swa_ring));
                                 job.seq_len += outcome.n_committed_kv;
+                                    job.taps.1 = job.seq_len;
                                 job.stats.dflash_steps += 1;
                                 job.stats.dflash_drafted += outcome.drafted;
                                 job.stats.dflash_verified += outcome.accepted;
@@ -2947,6 +3103,7 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                                         .swa_earliest_valid
                                         .max((positions[idx] + outcome.n_written_kv).saturating_sub(engine.kv.swa_ring));
                                     job.seq_len += outcome.n_committed_kv;
+                                    job.taps.1 = job.seq_len;
                                     job.stats.dflash_steps += 1;
                                     job.stats.dflash_drafted += outcome.drafted;
                                     job.stats.dflash_verified += outcome.accepted;
@@ -3079,6 +3236,9 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                                         active_decode[idx].all_tokens.push(fed_tok);
                                         active_decode[idx].rng_state = rng_states[gi];
                                         active_decode[idx].seq_len += 1;
+                                        if df_tap_slots[gi] >= 0 {
+                                            active_decode[idx].taps.1 = active_decode[idx].seq_len;
+                                        }
                                         active_decode[idx].swa_earliest_valid = active_decode[idx]
                                             .swa_earliest_valid
                                             .max(active_decode[idx].seq_len.saturating_sub(engine.kv.swa_ring));
@@ -3452,5 +3612,50 @@ mod tests {
         assert_eq!(finish_reason(false, &reply(0, false)), "length", "including the context limit");
         assert_eq!(finish_reason(true, &reply(1, false)), "tool_calls");
         assert_eq!(finish_reason(false, &reply(1, true)), "length", "half a call must not be executed");
+    }
+
+    #[test]
+    fn the_fast_lane_goes_first_but_not_for_ever() {
+        let mut lane = FastLane::default();
+        let t = Instant::now();
+        let at = |ms: u64| t + Duration::from_millis(ms);
+        assert!(!lane.update(false, t));
+        assert_eq!(lane.chunk(1024, t), 512);
+        assert!(lane.update(true, at(10)));
+        assert!(lane.update(true, at(2900)));
+        assert!(!lane.update(true, at(3100)), "long fast-lane work has to share");
+        assert_eq!(lane.chunk(1024, at(3100)), 256);
+        assert!(!lane.update(false, at(3200)));
+        assert!(lane.update(true, at(3300)), "a new request gets its own turn");
+        assert_eq!(lane.chunk(1024, at(12_000)), 256, "the result of a tool call may follow");
+        assert_eq!(lane.chunk(1024, at(14_000)), 512);
+        assert_eq!(lane.chunk(128, at(14_000)), 128);
+    }
+
+    #[test]
+    fn one_drafter_ring_is_kept_for_the_fast_lane() {
+        let mut free: VecDeque<usize> = (0..DFLASH_RING_SLOTS).collect();
+        let normal: Vec<usize> = std::iter::from_fn(|| take_ring(&mut free, false)).collect();
+        assert_eq!(normal, [0, 1, 2, 3]);
+        assert_eq!((free_rings(&free, false), free_rings(&free, true)), (0, 1));
+        assert_eq!(take_ring(&mut free, true), Some(FAST_RING_SLOT));
+        assert_eq!(take_ring(&mut free, true), None);
+        free.push_back(2);
+        assert_eq!(take_ring(&mut free, true), Some(2), "a second fast request may use an ordinary ring");
+    }
+
+    #[test]
+    fn an_entry_made_after_a_short_reply_covers_the_prompt() {
+        // As long as the prompt's own entry is put off, the ring must still hold the 2,048 positions before
+        // the last full page of the prompt.
+        for prompt in [2561usize, 6640, 85_000, 85_055] {
+            let (mut seq, page) = (prompt, prompt / PAGE_SIZE * PAGE_SIZE);
+            while !prompt_end_expires(prompt, seq, 16) {
+                let earliest = (seq + 16).saturating_sub(2560);
+                assert!(earliest <= page + 1 - 2048, "prompt {prompt}, position {seq}");
+                seq += 1;
+            }
+            assert!(seq > prompt + 100, "a short reply must fit");
+        }
     }
 }

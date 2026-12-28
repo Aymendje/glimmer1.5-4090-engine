@@ -2,7 +2,7 @@ name: glimmer1.5-4090-engine
 
 services:
   glimmer:
-    image: glimmer1.5-4090-engine:2.17.0
+    image: glimmer1.5-4090-engine:2.18.0
     build:
       context: .
       dockerfile: Dockerfile
@@ -71,8 +71,6 @@ services:
       - "${GLIMMER_VIDEO_SCENE_THRESHOLD:-0.25}"
       - --image-max-tokens
       - "${GLIMMER_IMAGE_MAX_TOKENS:-4096}"
-      - --slot-idle-ttl-secs
-      - "${GLIMMER_SLOT_IDLE_TTL_SECS:-7200}"
       - --pdf-max-pages
       - "${GLIMMER_PDF_MAX_PAGES:-128}"
       - --pdf-dpi

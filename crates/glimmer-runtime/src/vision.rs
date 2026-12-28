@@ -1089,10 +1089,9 @@ impl GlimmerVisionEncoder {
                 &quick,
             );
             let info = String::from_utf8_lossy(info.as_deref().unwrap_or_default()).into_owned();
-            let known_pages: Option<usize> = info
-                .lines()
-                .find_map(|l| l.strip_prefix("Pages:")?.trim().parse::<usize>().ok())
-                .map(|p| p.clamp(1, max_pages));
+            let total_pages: Option<usize> =
+                info.lines().find_map(|l| l.strip_prefix("Pages:")?.trim().parse::<usize>().ok());
+            let known_pages = total_pages.map(|p| p.clamp(1, max_pages));
             let n_pages = known_pages.unwrap_or(max_pages);
             let page_sizes = parse_pdf_page_sizes(&info);
 
@@ -1213,6 +1212,8 @@ impl GlimmerVisionEncoder {
                     let _ = tx.send(Err(anyhow::anyhow!(
                         "PDF page count mismatch: produced {produced} pages, expected {expected}"
                     )));
+                } else if let Some(text) = total_pages.and_then(|total| unread_pages_note(expected, total)) {
+                    let _ = tx.send(Ok(PdfPageRaw::DigitalText { page: expected + 1, text }));
                 }
             }
         });
@@ -1493,6 +1494,17 @@ pub fn extract_video_frames_cpu(
         used_scene,
         raw_frames,
         frame_times,
+    })
+}
+
+/// Tells the model which pages it did not get to see, so that it doesn't present a part as the whole.
+fn unread_pages_note(read: usize, total: usize) -> Option<String> {
+    (total > read).then(|| {
+        format!(
+            "[This document has {total} pages. Pages {} to {total} were not read, because at most {read} pages \
+             of a PDF are read.]",
+            read + 1
+        )
     })
 }
 

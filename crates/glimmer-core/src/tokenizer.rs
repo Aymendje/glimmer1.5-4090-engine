@@ -366,10 +366,33 @@ impl GlimmerTokenizer {
         if text.is_empty() {
             return Ok(());
         }
+        // The pattern gives up on runs of about a million characters without a break. From then on, show
+        // it a limited piece at a time. Each piece starts where the last match ended, so ordinary words
+        // are never cut.
+        const PIECE: usize = 64 * 1024;
+        let mut in_pieces = false;
         let mut pos = 0;
         while pos < text.len() {
-            let m = self.pre_regex.find_from_pos(text, pos)?.filter(|m| m.end() > pos);
+            let mut end = text.len();
+            if in_pieces {
+                end = end.min(pos + PIECE);
+                while !text.is_char_boundary(end) {
+                    end += 1;
+                }
+            }
+            let m = match self.pre_regex.find_from_pos(&text[..end], pos) {
+                Err(_) if !in_pieces => {
+                    in_pieces = true;
+                    continue;
+                }
+                found => found?.filter(|m| m.end() > pos),
+            };
             let Some(m) = m else {
+                if end < text.len() {
+                    self.bpe_encode_chunk(&text[pos..end], out);
+                    pos = end;
+                    continue;
+                }
                 // A custom pattern may match nothing here, or match without consuming anything.
                 self.bpe_encode_chunk(&text[pos..], out);
                 break;
@@ -1382,6 +1405,11 @@ impl GlimmerStreamParser {
     /// Release everything still held back. Call once, when generation ends and before `finalize`.
     pub fn flush_all(&mut self) -> Vec<StreamDelta> {
         let mut out = Vec::new();
+        // Still inside a tool message without a call: it was cut off, not finished. The client must not
+        // take the empty call below for one that is ready to run.
+        if matches!(self.state, StreamState::Body(Channel::Tool(_))) && !self.message_has_call {
+            self.reply.truncated_tool_call = true;
+        }
         self.finish_message(&mut out);
         self.state = StreamState::Header(String::new());
         out
@@ -1493,6 +1521,31 @@ mod tests {
 
     fn parse_glimmer_reply(raw: &str, started_in_user: bool) -> ParsedGlimmerReply {
         parse_glimmer_reply_with_types(raw, started_in_user, None)
+    }
+
+    #[test]
+    fn a_very_long_run_is_encoded_in_pieces() {
+        let bytes: Vec<Vec<u8>> = (0..=255u8).map(|b| vec![b]).collect();
+        let slices: Vec<&[u8]> = bytes.iter().map(|b| b.as_slice()).collect();
+        let tok = GlimmerTokenizer::from_test_vocab(&slices).with_test_merges(&[], &gpt4o_pre_pattern());
+        for unit in ["-", "A", "字"] {
+            let text = format!("Hello there {} the end", unit.repeat(1_200_000));
+            let ids = tok.encode_plain(&text).unwrap();
+            assert_eq!(tok.decode(&ids, true), text);
+        }
+    }
+
+    #[test]
+    fn a_tool_call_cut_off_after_its_header_is_marked_as_cut_off() {
+        let mut p = GlimmerStreamParser::new(false);
+        p.push_token_deltas(1, " to=delete_file");
+        p.push_token_deltas(MESSAGE_ID, "<|message|>");
+        p.flush_all();
+        assert!(p.finalize().truncated_tool_call);
+        // A model that ends the message itself did mean a call without arguments.
+        let done = parse_glimmer_reply(" to=lock_doors<|message|><|eot|>", false);
+        assert!(!done.truncated_tool_call);
+        assert_eq!(done.tool_calls[0].function.arguments, "{}");
     }
 
     #[test]

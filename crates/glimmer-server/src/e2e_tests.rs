@@ -477,3 +477,15 @@ async fn a_failed_frame_does_not_reuse_older_history() {
     drop(job);
     ws.read_until("query_result").await;
 }
+
+/// Slow downloads take all ingest workers. A long text prompt only has to be tokenized and must not wait
+/// for them.
+#[tokio::test]
+async fn slow_media_does_not_hold_up_text() {
+    let mut srv = start(None).await;
+    let _all = Arc::clone(&srv.state.ingest_sem).acquire_owned().await.unwrap(); // the only worker here
+    let body = format!(r#"{{"model":"m","messages":[{{"role":"user","content":"{}"}}]}}"#, "a".repeat(5000));
+    let _conn = send(srv.addr, "POST", "/v1/chat/completions", "", &body).await;
+    let job = within("a 5 KB text prompt", srv.jobs.recv()).await.unwrap();
+    assert!(job.pre_tokenized.is_some());
+}

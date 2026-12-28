@@ -15,6 +15,10 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 pub const MAX_DFLASH_SLOTS: usize = 4;
+/// Rings kept on the GPU (50 MiB each). The last one belongs to the fast lane, so that a short question
+/// is drafted at full speed even while four other requests hold the rest.
+pub const DFLASH_RING_SLOTS: usize = MAX_DFLASH_SLOTS + 1;
+pub const FAST_RING_SLOT: usize = MAX_DFLASH_SLOTS;
 
 /// One node in a DFlash 2 DDTree (<=16 nodes in topological order: `parent < node_idx` always!).
 #[derive(Debug, Clone)]
@@ -228,7 +232,7 @@ pub struct DFlash2Drafter {
     d_batch_seq_df_slots: GpuBuf, // 4 x i32 per-seq drafter ring slot for single-pass B=2..4 draft!
     d_batch_seq_base_pos: GpuBuf, // 4 x i32 per-seq base_pos for single-pass B=2..4 draft!
     d_batch_seq_min_pos: GpuBuf,  // 4 x i32 per-seq earliest valid tap position for single-pass B=2..4 draft!
-    slot_valid_start: [usize; MAX_DFLASH_SLOTS],
+    slot_valid_start: [usize; DFLASH_RING_SLOTS],
     ws_taps_stage: GpuBuf,   // [16, 5 * d_model] f32 staging for per-sequence slice inject in B=2..4!
     draft_graphs: HashMap<(usize, usize), CudaGraphExec>,         // (df_slot, offer)
     inject_graphs: HashMap<(usize, usize), CudaGraphExec>,        // (df_slot, seq_len)
@@ -381,7 +385,7 @@ impl DFlash2Drafter {
 
         let q_dim = n_q_heads * head_dim;
         let kv_dim = n_kv_heads * head_dim;
-        let max_slots = MAX_DFLASH_SLOTS;
+        let max_slots = DFLASH_RING_SLOTS;
         let ring_half_bytes = n_kv_heads * ring_size * head_dim * 2;
         let ring_pool_half_bytes = ring_half_bytes * max_slots;
 
@@ -547,7 +551,7 @@ impl DFlash2Drafter {
             d_batch_seq_df_slots,
             d_batch_seq_base_pos,
             d_batch_seq_min_pos,
-            slot_valid_start: [0usize; MAX_DFLASH_SLOTS],
+            slot_valid_start: [0usize; DFLASH_RING_SLOTS],
             ws_taps_stage,
             draft_graphs: HashMap::new(),
             inject_graphs: HashMap::new(),
@@ -1540,7 +1544,7 @@ impl DFlash2Drafter {
         rng_states: &mut [u64],
     ) -> Result<Vec<Vec<DraftProposal>>> {
         let n_seqs = df_slots.len();
-        ensure!(n_seqs >= 2 && n_seqs <= self.max_slots, "draft_block_batched expects 2..=4 seqs, got {n_seqs}");
+        ensure!(n_seqs >= 2 && n_seqs <= MAX_DFLASH_SLOTS, "draft_block_batched expects 2..=4 seqs, got {n_seqs}");
         let seq_len = match n_seqs {
             2 => 8usize, // 2 x 8 = 16 rows, 7 offers/seq (14 total)
             3 => 5usize, // 3 x 5 = 15 rows, 4 offers/seq (12 total)
@@ -1858,7 +1862,7 @@ impl DFlash2Drafter {
         races: &[Option<Race>],
     ) -> Result<Vec<DraftTree>> {
         let n_seqs = df_slots.len();
-        ensure!(n_seqs >= 2 && n_seqs <= self.max_slots, "draft_trees_batched expects 2..=4 seqs, got {n_seqs}");
+        ensure!(n_seqs >= 2 && n_seqs <= MAX_DFLASH_SLOTS, "draft_trees_batched expects 2..=4 seqs, got {n_seqs}");
         let seq_len = match n_seqs {
             2 => 8usize,
             3 => 5usize,
@@ -2207,9 +2211,16 @@ impl DFlash2Drafter {
     }
 
     pub fn park_rings_slot(&self, df_slot: usize, stream: &CudaStream) -> Result<PinnedHostBuf> {
+        let mut buf = PinnedHostBuf::alloc(self.ring_total_bytes())?;
+        self.park_rings_slot_into(df_slot, &mut buf, stream)?;
+        Ok(buf)
+    }
+
+    /// Copy the ring of `df_slot` into `buf`. Wait for `stream` before reading it.
+    pub fn park_rings_slot_into(&self, df_slot: usize, buf: &mut PinnedHostBuf, stream: &CudaStream) -> Result<()> {
+        ensure!(buf.len_bytes() == self.ring_total_bytes(), "drafter ring buffer has the wrong size");
         let half = self.ring_slot_half_bytes();
         let slot_off = df_slot * half;
-        let mut buf = PinnedHostBuf::alloc(self.n_layers * 2 * half)?;
         let dst = buf.as_mut_slice();
         let mut off = 0usize;
         for layer in &self.layers {
@@ -2218,7 +2229,7 @@ impl DFlash2Drafter {
             layer.v_ring.copy_to_host_from_offset(slot_off, &mut dst[off..off + half], stream)?;
             off += half;
         }
-        Ok(buf)
+        Ok(())
     }
 
     pub fn restore_rings(&self, buf: &PinnedHostBuf, stream: &CudaStream) -> Result<()> {

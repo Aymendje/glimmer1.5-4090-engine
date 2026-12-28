@@ -438,6 +438,8 @@ pub struct GlimmerEngine {
     #[allow(dead_code)]
     ev_j3: CudaEvent,
     ev_emb_h2d: CudaEvent,
+    /// Reached when a prefill chunk has nine tenths of its layers behind it; see `wait_prefill_tail`.
+    ev_tail: CudaEvent,
     vision_cache: VecDeque<(VisionCacheKey, Vec<EncodedMediaChunk>)>,
     pdf_doc_cache: VecDeque<(PdfDocCacheKey, Vec<PdfPageContent>)>,
     host_emb_pinned: PinnedHostBuf,
@@ -540,6 +542,7 @@ impl GlimmerEngine {
         } else {
             None
         };
+        kv.ring_bytes = dflash.as_ref().map_or(0, |d| d.ring_total_bytes());
         let mut vision = GlimmerVisionEncoder::try_load(model_dir)?;
         if let Some(ref mut v) = vision {
             v.image_max_tokens = opts.image_max_tokens.clamp(64, 4096);
@@ -581,6 +584,7 @@ impl GlimmerEngine {
         let ev_j2 = CudaEvent::new()?;
         let ev_j3 = CudaEvent::new()?;
         let ev_emb_h2d = CudaEvent::new()?;
+        let ev_tail = CudaEvent::new()?;
 
         // Build static device pointer tables for fused 2-launch all-layer KV compaction (1 KiB total VRAM).
         let mut swa_k_ptrs: Vec<u64> = Vec::with_capacity(kv.n_swa);
@@ -637,6 +641,7 @@ impl GlimmerEngine {
             ev_j2,
             ev_j3,
             ev_emb_h2d,
+            ev_tail,
             vision_cache: VecDeque::with_capacity(64),
             pdf_doc_cache: VecDeque::with_capacity(8),
             host_emb_pinned,
@@ -2224,7 +2229,11 @@ impl GlimmerEngine {
                 let mut id_bytes = [0u8; 4];
                 self.ws.d_argmax.copy_to_host(&mut id_bytes, &self.stream)?;
                 self.stream.sync()?;
-                return Ok(self.weights.perm_to_vocab(u32::from_le_bytes(id_bytes)));
+                let id = self.weights.perm_to_vocab(u32::from_le_bytes(id_bytes));
+                if !guards.is_some_and(|g| g.ends_too_early(id)) {
+                    return Ok(id);
+                }
+                return self.sample_prefill_row(params, rng_state, counts, guards, logit_bias);
             }
             rt_batch_top64(
                 &self.stream,
@@ -2250,9 +2259,23 @@ impl GlimmerEngine {
                 params.min_p,
                 params.top_p,
             );
-            return Ok(params.draw(&probs, rng_state));
+            let id = params.draw(&probs, rng_state);
+            if !guards.is_some_and(|g| g.ends_too_early(id)) {
+                return Ok(id);
+            }
         }
+        self.sample_prefill_row(params, rng_state, counts, guards, logit_bias)
+    }
 
+    /// Sample from the complete scores in `ws.logits`.
+    fn sample_prefill_row(
+        &mut self,
+        params: &SampleParams,
+        rng_state: &mut u64,
+        counts: &HashMap<u32, u32>,
+        guards: Option<&SamplingGuards>,
+        logit_bias: Option<&HashMap<u32, f32>>,
+    ) -> Result<u32> {
         self.ws.logits.copy_to_f32(&mut self.host_logits_buf, &self.stream)?;
         self.stream.sync()?;
         self.unpermute_host_logits_buf();
@@ -2354,6 +2377,9 @@ impl GlimmerEngine {
         rt_rmsnorm(&self.stream, &self.ws.x_in, None, &self.ws.x_res, m_i32, d_i32, hp.rms_eps)?;
 
         for (il, layer) in self.weights.layers.iter().enumerate() {
+            if il == hp.n_layers * 9 / 10 {
+                self.ev_tail.record(&self.stream)?;
+            }
             if record_taps {
                 if let Some(ref df) = self.dflash {
                     if let Some(tidx) = df.tap_index(il) {
@@ -2448,6 +2474,12 @@ impl GlimmerEngine {
             )?;
         }
         Ok(())
+    }
+
+    /// Wait until the last prefill chunk is almost done. Queueing the next one then keeps the GPU busy
+    /// without a break, while a request that arrives meanwhile still waits for little more than one chunk.
+    pub fn wait_prefill_tail(&self) -> Result<()> {
+        self.ev_tail.sync()
     }
 
     /// Record a 52-layer Paged DFlash 2 verification pass (`1 <= M <= 16`) on `swa_slot` + `ws.d_batch_bt`!
@@ -2653,7 +2685,8 @@ impl GlimmerEngine {
                         let row = &self.host_logits_m16_slice()[cur * vocab..(cur + 1) * vocab];
                         pick_best_guarded_token(row, g, &self.tokenizer)
                     } else {
-                        argmax_ids[cur]
+                        let id = argmax_ids[cur];
+                        self.redo_early_end(id, cur, params, tmp_guard.as_ref(), rng_state)?.unwrap_or(id)
                     };
                     emitted.push(tid);
                     if let Some(ref mut g) = tmp_guard {
@@ -2839,7 +2872,8 @@ impl GlimmerEngine {
                     pick_best_guarded_token(row, g, &self.tokenizer)
                 } else {
                     let raw_id = u32::from_le_bytes(argmax_bytes[i * 4..(i + 1) * 4].try_into().unwrap());
-                    self.weights.perm_to_vocab(raw_id)
+                    let id = self.weights.perm_to_vocab(raw_id);
+                    self.redo_early_end(id, i, params, tmp_guard.as_ref(), rng_state)?.unwrap_or(id)
                 };
                 chosen = tid;
                 if let Some(ref mut g) = tmp_guard {
@@ -3333,6 +3367,22 @@ impl GlimmerEngine {
         Ok(outcomes)
     }
 
+    /// Replace `id`, just chosen from row `r` of `logits_m16`, if it would end the reply too early.
+    fn redo_early_end(
+        &mut self,
+        id: u32,
+        r: usize,
+        params: &SampleParams,
+        guard: Option<&SamplingGuards>,
+        rng_state: &mut u64,
+    ) -> Result<Option<u32>> {
+        let Some(gd) = guard.filter(|g| g.ends_too_early(id)) else { return Ok(None) };
+        self.fetch_logits_m16_rows(r, 1)?;
+        let vocab = self.weights.hparams.vocab_size;
+        let row = &self.host_logits_m16_slice()[r * vocab..(r + 1) * vocab];
+        Ok(Some(choose_guarded(row, params, gd, &self.tokenizer, rng_state)))
+    }
+
     /// Exact 100% lossless DDTree verification (greedy exact match OR proven TVD=0 max-coupling sampling!).
     /// Returns `(winning_path_node_indices, emitted_tokens)`.
     /// When `use_gpu_top64 == false`, evaluates full host logits with branch-local intra-step penalty updates!
@@ -3414,7 +3464,8 @@ impl GlimmerEngine {
                     }
                 }
             } else if params.temperature <= 0.0 {
-                let tid = self.host_top64_ids[r * 64];
+                let id = self.host_top64_ids[r * 64];
+                let tid = self.redo_early_end(id, r, params, tmp_guard.as_ref(), rng_state)?.unwrap_or(id);
                 emitted.push(tid);
                 if let Some(ref mut gm) = tmp_guard {
                     gm.commit_token(tid, &self.tokenizer);
@@ -3433,7 +3484,12 @@ impl GlimmerEngine {
                     params.min_p,
                     params.top_p,
                 );
-                let (tok, next_child) = verify_tree_step_stochastic(&p_dist, tree, cur, params.race(), rng_state);
+                let (mut tok, mut next_child) =
+                    verify_tree_step_stochastic(&p_dist, tree, cur, params.race(), rng_state);
+                if let Some(id) = self.redo_early_end(tok, r, params, tmp_guard.as_ref(), rng_state)? {
+                    tok = id;
+                    next_child = tree.nodes[cur].children.iter().copied().find(|&c| tree.nodes[c].token == id);
+                }
                 emitted.push(tok);
                 if let Some(ref mut gm) = tmp_guard {
                     gm.commit_token(tok, &self.tokenizer);
@@ -3487,7 +3543,7 @@ impl GlimmerEngine {
                 self.fetch_logits_m16_rows(r, 1)?;
                 Some(&self.host_logits_m16_slice()[r * vocab..(r + 1) * vocab])
             } else { None };
-            let (tid, accepted) = if params.temperature <= 0.0 {
+            let (mut tid, mut accepted) = if params.temperature <= 0.0 {
                 let tid = match row.zip(masked) {
                     Some((row, gd)) => pick_best_guarded_token(row, gd, &self.tokenizer),
                     None => self.host_top64_ids[r * 64],
@@ -3504,6 +3560,9 @@ impl GlimmerEngine {
                 };
                 verify_proposal(&dist, proposals.get(i), params.race(), i, rng_state)
             };
+            if let Some(id) = self.redo_early_end(tid, r, params, guard.as_ref(), rng_state)? {
+                (tid, accepted) = (id, proposals.get(i).is_some_and(|p| p.token == id));
+            }
             if !accepted { return Ok((i, tid)); }
             if let Some(gd) = &mut guard { gd.commit_token(tid, &self.tokenizer); }
         }
@@ -3735,7 +3794,9 @@ impl GlimmerEngine {
 
         let argmax_only = self.greedy_argmax && (0..b).all(|i| {
             let p = &params_list[i];
-            p.temperature <= 0.0 && !needs_full_host_logits_multi(p, guards_list[i], logit_biases[i])
+            p.temperature <= 0.0
+                && !needs_full_host_logits_multi(p, guards_list[i], logit_biases[i])
+                && !guards_list[i].is_some_and(|g| g.json.is_some())
         });
         // 2. Launch captured Bucketed Batched Decode CUDA Graph OR eager fallback!
         if let Some(bucket) = graph_bucket {
@@ -3840,6 +3901,7 @@ impl GlimmerEngine {
                 );
                 p.draw(&probs, &mut rng_states[i])
             };
+            let tok = self.redo_early_end(tok, i, p, gd, &mut rng_states[i])?.unwrap_or(tok);
             out.push((tok, None));
         }
         Ok(out)
@@ -4429,6 +4491,20 @@ impl SamplingGuards {
             || self.tool.as_ref().is_some_and(|g| g.is_masking_active())
     }
 
+    /// True if `id` would end the reply too early at a point where the guards don't filter tokens.
+    ///
+    /// Reasoning is not filtered, because that would need every token's score at every step. The one
+    /// thing that can go wrong there is ending the turn before the JSON answer has even begun, so the
+    /// samplers check for just that and choose again among the other tokens.
+    #[inline]
+    fn ends_too_early(&self, id: u32) -> bool {
+        matches!(id, EOT_ID | EOS_ID)
+            && self.json.is_some()
+            && !self.is_masking_active()
+            && !self.tool_terminal(id)
+            && !self.json.as_ref().is_some_and(|j| j.fsm.is_complete())
+    }
+
     /// Set if the reply broke its constraints. That can only happen if no token was legal, in which
     /// case the sampler ends the reply; the client must get an error, not half a JSON document.
     pub fn failure(&self) -> Option<&'static str> {
@@ -4620,17 +4696,38 @@ fn sample_host_logits_row(
             );
             params.draw(&probs, rng_state)
         }
-    } else if params.temperature <= 0.0 {
-        argmax_smallest_idx(row)
     } else {
-        if params.race().is_none() && params.top_k == 0 && params.min_p == 0.0 && params.top_p >= 1.0
+        let id = if params.temperature <= 0.0 {
+            argmax_smallest_idx(row)
+        } else if params.race().is_none() && params.top_k == 0 && params.min_p == 0.0 && params.top_p >= 1.0
             && unrestricted_draw_enabled()
         {
-            return sample_unsorted(row, params.temperature, rng_state);
+            sample_unsorted(row, params.temperature, rng_state)
+        } else {
+            let dist = build_target_dist(row, params.temperature, params.top_k, params.min_p, params.top_p);
+            params.draw(&dist, rng_state)
+        };
+        match guards.filter(|g| g.ends_too_early(id)) {
+            Some(gd) => choose_guarded(row, params, gd, tok, rng_state),
+            None => id,
         }
-        let dist = build_target_dist(row, params.temperature, params.top_k, params.min_p, params.top_p);
-        params.draw(&dist, rng_state)
     }
+}
+
+/// Choose among the tokens `gd` allows. After rejecting a forbidden token this draws from exactly the
+/// distribution that leaves out all forbidden tokens.
+fn choose_guarded(
+    row: &[f32],
+    params: &SampleParams,
+    gd: &SamplingGuards,
+    tok: &GlimmerTokenizer,
+    rng_state: &mut u64,
+) -> u32 {
+    if params.temperature <= 0.0 {
+        return pick_best_guarded_token(row, gd, tok);
+    }
+    let dist = build_target_dist_guarded(row, params.temperature, params.top_k, params.min_p, params.top_p, gd, tok);
+    params.draw(&dist, rng_state)
 }
 
 fn verify_tree_step_stochastic(
@@ -4765,6 +4862,12 @@ impl<'a> ExactVerifier<'a> {
         }
     }
 
+    /// Replace `tid` if it would end the reply too early.
+    fn redo_early_end(&self, tid: u32, row: &[f32], rng_state: &mut u64) -> Option<u32> {
+        let gd = self.guards.as_ref().filter(|g| g.ends_too_early(tid))?;
+        Some(choose_guarded(row, self.params, gd, self.tok, rng_state))
+    }
+
     /// Choose the token after tree node `cur`, and the child holding it, if it was drafted.
     fn tree_step(
         &mut self,
@@ -4774,12 +4877,15 @@ impl<'a> ExactVerifier<'a> {
         rng_state: &mut u64,
     ) -> (u32, Option<usize>) {
         self.adjust(row);
-        let (tid, next) = if self.params.temperature <= 0.0 {
+        let (mut tid, mut next) = if self.params.temperature <= 0.0 {
             let tid = self.greedy(row);
             (tid, tree.nodes[cur].children.iter().copied().find(|&c| tree.nodes[c].token == tid))
         } else {
             verify_tree_step_stochastic(&self.distribution(row), tree, cur, self.params.race(), rng_state)
         };
+        if let Some(id) = self.redo_early_end(tid, row, rng_state) {
+            (tid, next) = (id, tree.nodes[cur].children.iter().copied().find(|&c| tree.nodes[c].token == id));
+        }
         self.commit(tid);
         (tid, next)
     }
@@ -4792,12 +4898,15 @@ impl<'a> ExactVerifier<'a> {
         rng_state: &mut u64,
     ) -> (u32, bool) {
         self.adjust(row);
-        let (tid, accepted) = if self.params.temperature <= 0.0 {
+        let (mut tid, mut accepted) = if self.params.temperature <= 0.0 {
             let tid = self.greedy(row);
             (tid, proposal.is_some_and(|p| p.token == tid))
         } else {
             verify_proposal(&self.distribution(row), proposal, self.params.race(), self.offset, rng_state)
         };
+        if let Some(id) = self.redo_early_end(tid, row, rng_state) {
+            (tid, accepted) = (id, proposal.is_some_and(|p| p.token == id));
+        }
         self.commit(tid);
         (tid, accepted)
     }
@@ -5133,6 +5242,45 @@ mod tests {
             both.commit_token(id, &tok);
         }
         assert!(both.failure().is_none());
+    }
+
+    #[test]
+    fn a_json_reply_cannot_end_before_it_begins() {
+        let tok = GlimmerTokenizer::from_test_vocab(&[b" to=self", b"hm", b" to=user", b"{}"]);
+        let mut g = SamplingGuards { json: Some(JsonChannelGuard::new(false, true)), tool: None };
+        for id in [0, MESSAGE_ID, 1] { g.commit_token(id, &tok); }
+        assert!(!g.is_masking_active(), "reasoning must stay unfiltered");
+        // The model would most like to stop here.
+        let mut row = vec![-20.0f32; EOT_ID as usize + 1];
+        (row[EOT_ID as usize], row[EOS_ID as usize], row[EOM_ID as usize], row[1]) = (9.0, 8.5, 8.0, 7.0);
+        let empty = HashMap::new();
+        let greedy = SampleParams::default();
+        let sampled = SampleParams { temperature: 1.0, top_p: 1.0, ..greedy };
+        assert_eq!(sample_host_logits_row(&mut row.clone(), &greedy, &mut 1, &empty, Some(&g), None, &tok), EOM_ID);
+        // Sampled: the other tokens keep their relative chances.
+        let (mut rng, mut eom) = (7, 0);
+        for _ in 0..400 {
+            match sample_host_logits_row(&mut row.clone(), &sampled, &mut rng, &empty, Some(&g), None, &tok) {
+                EOM_ID => eom += 1,
+                1 => {}
+                other => panic!("token {other}"),
+            }
+        }
+        assert!((f64::from(eom) / 400.0 - 0.7311).abs() < 0.09, "{eom}");
+        // The same holds inside a speculative step, also if the forbidden token was drafted.
+        let node = |token, parent, children| DraftTreeNode {
+            token, parent, depth: u32::from(parent >= 0), anc_mask: 1, children, score: 1.0,
+        };
+        let tree = DraftTree {
+            nodes: vec![node(1, -1, vec![1, 2]), node(EOT_ID, 0, vec![]), node(EOM_ID, 0, vec![])],
+            depths: [0; 16], masks: [1; 16],
+        };
+        let mut v = ExactVerifier::new(&greedy, &empty, Some(&g), None, &tok);
+        assert_eq!(v.tree_step(&mut row.clone(), &tree, 0, &mut rng), (EOM_ID, Some(2)));
+        // Once the answer is complete, ending is fine again.
+        for id in [EOM_ID, START_ID, 2, MESSAGE_ID, 3, EOM_ID] { g.commit_token(id, &tok); }
+        assert_eq!(sample_host_logits_row(&mut row, &greedy, &mut 1, &empty, Some(&g), None, &tok), EOT_ID);
+        assert!(g.failure().is_none());
     }
 
     #[test]

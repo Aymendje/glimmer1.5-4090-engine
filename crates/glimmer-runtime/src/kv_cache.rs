@@ -16,11 +16,48 @@ fn current_generation(dir: &Path) -> Result<Option<PathBuf>> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.into()),
     };
-    ensure!(name.strip_prefix("radix-").is_some_and(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())),
-        "invalid snapshot generation name");
+    ensure!(is_generation_name(&name), "invalid snapshot generation name");
     let path = dir.join(name);
     ensure!(path.symlink_metadata()?.is_dir(), "snapshot generation is not a directory");
     Ok(Some(path))
+}
+
+fn is_generation_name(name: &str) -> bool {
+    name.strip_prefix("radix-").is_some_and(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// Whether `name` is a cache file this engine wrote (`radix_00.kvpaged`).
+fn is_snapshot_file(name: &str) -> bool {
+    name.strip_prefix("radix_")
+        .and_then(|n| n.strip_suffix(".kvpaged"))
+        .is_some_and(|n| n.len() >= 2 && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Delete one generation: only files this engine writes, then the folder if that leaves it empty.
+fn remove_generation(path: &Path) {
+    for entry in std::fs::read_dir(path).into_iter().flatten().flatten() {
+        if entry.file_name().to_str().is_some_and(|n| is_snapshot_file(n) || n == "new-manifest") {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+    let _ = std::fs::remove_dir(path);
+}
+
+/// Delete what earlier runs left behind and nothing reads any more: saves that were killed half way, and
+/// the loose files of versions before 2.17. Does nothing until there is a published generation.
+fn remove_leftovers(dir: &Path) -> Result<()> {
+    let Some(current) = current_generation(dir)? else { return Ok(()) };
+    for entry in std::fs::read_dir(dir)?.flatten() {
+        let (name, path) = (entry.file_name(), entry.path());
+        let Some(name) = name.to_str() else { continue };
+        let kind = entry.file_type()?;
+        if kind.is_dir() && is_generation_name(name) && path != current {
+            remove_generation(&path);
+        } else if kind.is_file() && is_snapshot_file(name) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+    Ok(())
 }
 
 fn publish_generation(dir: &Path, write: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
@@ -48,19 +85,7 @@ fn publish_generation(dir: &Path, write: impl FnOnce(&Path) -> Result<()>) -> Re
     // Never roll back a visible generation, even on a late sync error.
     File::open(dir)?.sync_all()?;
     if let Some(old) = previous {
-        // Only remove files created by this writer. Leave legacy/unrelated files alone.
-        if let Ok(entries) = fs::read_dir(&old) {
-            for entry in entries.flatten() {
-                let name = entry.file_name();
-                if name.to_str().and_then(|n| n.strip_prefix("radix_"))
-                    .and_then(|n| n.strip_suffix(".kvpaged"))
-                    .is_some_and(|n| n.len() >= 2 && n.bytes().all(|b| b.is_ascii_digit()))
-                {
-                    let _ = fs::remove_file(entry.path());
-                }
-            }
-        }
-        let _ = fs::remove_dir(old);
+        remove_generation(&old);
     }
     Ok(())
 }
@@ -118,10 +143,13 @@ struct SnapshotHeader {
     n_pages: u64,
     global_bytes: u64,
     swa_bytes: u64,
+    /// The drafter's ring, which is optional, and the position up to which it was filled.
+    dflash_bytes: u64,
+    dflash_end: u64,
 }
 
 impl SnapshotHeader {
-    const LEN: usize = 4 + 6 * 8 + 1 + 4 * 8;
+    const LEN: usize = 4 + 6 * 8 + 1 + 6 * 8;
 
     fn to_bytes(&self) -> [u8; Self::LEN] {
         let mut out = Vec::with_capacity(Self::LEN);
@@ -130,7 +158,8 @@ impl SnapshotHeader {
         out.extend(self.geometry.iter().flat_map(|v| v.to_le_bytes()));
         out.extend(self.earliest_valid_pos.to_le_bytes());
         out.push(u8::from(self.abl_on));
-        for v in [self.n_tokens, self.n_pages, self.global_bytes, self.swa_bytes] {
+        let sizes = [self.n_tokens, self.n_pages, self.global_bytes, self.swa_bytes, self.dflash_bytes, self.dflash_end];
+        for v in sizes {
             out.extend(v.to_le_bytes());
         }
         out.try_into().expect("header size")
@@ -148,11 +177,13 @@ impl SnapshotHeader {
             n_pages: u(61),
             global_bytes: u(69),
             swa_bytes: u(77),
+            dflash_bytes: u(85),
+            dflash_end: u(93),
         }
     }
 
     /// Check every size against the others and the real file before allocating anything from them.
-    fn is_consistent(&self, file_len: u64, page_bytes: u64, swa_bytes: u64) -> bool {
+    fn is_consistent(&self, file_len: u64, page_bytes: u64, swa_bytes: u64, ring_bytes: u64) -> bool {
         let page = crate::paged_kv::PAGE_SIZE as u64;
         self.n_pages > 0
             && self.n_pages.checked_mul(page) == Some(self.n_tokens)
@@ -160,7 +191,12 @@ impl SnapshotHeader {
             && self.earliest_valid_pos <= self.n_tokens
             && self.n_pages.checked_mul(page_bytes) == Some(self.global_bytes)
             && self.swa_bytes == swa_bytes
-            && Self::LEN as u64 + self.n_tokens * 4 + self.global_bytes + self.swa_bytes == file_len
+            && if self.dflash_bytes == 0 {
+                self.dflash_end == 0
+            } else {
+                self.dflash_bytes == ring_bytes && (self.n_tokens..=self.geometry[0]).contains(&self.dflash_end)
+            }
+            && Self::LEN as u64 + self.n_tokens * 4 + self.global_bytes + self.swa_bytes + self.dflash_bytes == file_len
     }
 }
 
@@ -189,6 +225,13 @@ pub struct HybridKvCache {
     pub slot_idle_ttl: Option<Duration>,
     /// Pre-allocated reusable pinned DDR4 SWA buffers (eliminates ~55 ms cudaHostAlloc on pause/resume!).
     swa_pinned_pool: Vec<PinnedHostBuf>,
+    /// The same for the drafter's rings.
+    ring_pinned_pool: Vec<PinnedHostBuf>,
+    /// Buffers of each kind allocated so far, whether in a pool or in use.
+    swa_allocated: usize,
+    ring_allocated: usize,
+    /// Size of one drafter ring (0 without a drafter).
+    pub ring_bytes: usize,
 }
 
 impl HybridKvCache {
@@ -281,7 +324,11 @@ impl HybridKvCache {
             parked: HashMap::new(),
             max_parked_bytes: 64 * 1024 * 1024 * 1024, // up to 64 GiB of the 128 GiB DDR4!
             slot_idle_ttl: Some(Duration::from_secs(7200)), // 2 hours default idle TTL
+            swa_allocated: swa_pinned_pool.len(),
+            ring_allocated: 0,
             swa_pinned_pool,
+            ring_pinned_pool: Vec::new(),
+            ring_bytes: 0,
         })
     }
 
@@ -327,16 +374,57 @@ impl HybridKvCache {
     /// Acquire a pre-pinned DDR4 SWA buffer from the pool (0.00 ms) or allocate one on demand.
     pub fn acquire_swa_pinned(&mut self) -> Result<PinnedHostBuf> {
         if let Some(buf) = self.swa_pinned_pool.pop() {
-            Ok(buf)
-        } else {
-            PinnedHostBuf::alloc(self.swa_slot_total_bytes())
+            return Ok(buf);
         }
+        self.swa_allocated = self.swa_allocated.saturating_add(1);
+        PinnedHostBuf::alloc(self.swa_slot_total_bytes())
     }
 
-    /// Return a pinned DDR4 SWA buffer to the reusable pool instead of calling `cudaFreeHost`.
-    pub fn recycle_swa_pinned(&mut self, buf: PinnedHostBuf) {
-        if buf.len_bytes() == self.swa_slot_total_bytes() && self.swa_pinned_pool.len() < 16 {
-            self.swa_pinned_pool.push(buf);
+    /// Allocate one more buffer for the prefix cache, up to what `entries` entries need. Returns false
+    /// once there is nothing left to do.
+    ///
+    /// Allocating pinned memory takes tens of milliseconds and blocks the GPU thread. Doing it while the
+    /// server is idle keeps that out of the way of requests.
+    pub fn allocate_ahead(&mut self, entries: usize) -> bool {
+        // Two more than the cache holds: a new entry is copied before an old one is given up.
+        let (len, pool) = if self.swa_allocated < entries + 2 {
+            self.swa_allocated += 1;
+            (self.swa_slot_total_bytes(), &mut self.swa_pinned_pool)
+        } else if self.ring_bytes > 0 && self.ring_allocated < entries + 2 {
+            self.ring_allocated += 1;
+            (self.ring_bytes, &mut self.ring_pinned_pool)
+        } else {
+            return false;
+        };
+        match PinnedHostBuf::alloc(len) {
+            Ok(buf) => pool.push(buf),
+            Err(e) => {
+                eprintln!("[glimmer-kv] Warning: prefix cache memory will be allocated as needed: {e}");
+                (self.swa_allocated, self.ring_allocated) = (usize::MAX - 1, usize::MAX - 1);
+                return false;
+            }
+        }
+        true
+    }
+
+    /// A pinned buffer for one drafter ring.
+    pub fn acquire_ring_pinned(&mut self) -> Result<PinnedHostBuf> {
+        if let Some(buf) = self.ring_pinned_pool.pop() {
+            return Ok(buf);
+        }
+        self.ring_allocated = self.ring_allocated.saturating_add(1);
+        PinnedHostBuf::alloc(self.ring_bytes)
+    }
+
+    /// Return a pinned buffer to its pool instead of calling `cudaFreeHost`.
+    pub fn recycle_pinned(&mut self, buf: PinnedHostBuf) {
+        let keep = crate::paged_kv::MAX_SWA_SNAPSHOTS + 2;
+        if buf.len_bytes() == self.swa_slot_total_bytes() {
+            if self.swa_pinned_pool.len() < keep {
+                self.swa_pinned_pool.push(buf);
+            }
+        } else if buf.len_bytes() == self.ring_bytes && self.ring_pinned_pool.len() < keep {
+            self.ring_pinned_pool.push(buf);
         }
     }
 
@@ -599,7 +687,7 @@ impl HybridKvCache {
     }
 
     fn paged_snapshot_magic(&self) -> &'static [u8; 4] {
-        if self.swa_q8 { b"GKP6" } else { b"GKP5" }
+        if self.swa_q8 { b"GKP8" } else { b"GKP7" }
     }
 
     /// Park the currently active GPU KV cache (slot 0 + optional DFlash 2 ring) into pinned DDR4 RAM over PCIe 4.0 x16!
@@ -747,7 +835,7 @@ impl HybridKvCache {
 
     /// Persist up to `max_entries` warm Radix+SWA snapshots from `PagedKvPool` to `dir` as `.kvpaged`
     /// files on graceful SIGTERM so warm prefixes survive container restarts in Unified Paged Mode!
-    /// Uses versioned magic (`GKP5`/`GKP6`, coalesced plane-major pages), model/config fingerprint,
+    /// Uses versioned magic (`GKP7`/`GKP8`, coalesced plane-major pages), model/config fingerprint,
     /// `earliest_valid_pos`, `abl_on`, checked writes, and atomic rename publication.
     pub fn save_paged_radix_to_dir(
         &self,
@@ -764,32 +852,27 @@ impl HybridKvCache {
         if snaps.is_empty() { return Ok(0); }
         let saved = snaps.len();
         publish_generation(dir, |stage| {
-            for (idx, (tokens, pages, swa_buf, earliest_valid_pos, abl_on)) in snaps.into_iter().enumerate() {
+            for (idx, (snap, pages)) in snaps.into_iter().enumerate() {
                 let global_buf = self.park_global_pages(&pages, stream)
                     .with_context(|| format!("copying snapshot {idx}"))?;
                 let mut f = std::fs::File::create_new(stage.join(format!("radix_{idx:02}.kvpaged")))?;
-                let g_bytes = global_buf.len_bytes() as u64;
-                let s_bytes = swa_buf.len_bytes() as u64;
                 let header = SnapshotHeader {
                     magic: *magic,
                     fingerprint,
                     geometry: self.snapshot_geometry(),
-                    earliest_valid_pos: earliest_valid_pos as u64,
-                    abl_on,
-                    n_tokens: tokens.len() as u64,
+                    earliest_valid_pos: snap.earliest_valid_pos as u64,
+                    abl_on: snap.abl_on,
+                    n_tokens: snap.tokens.len() as u64,
                     n_pages: pages.len() as u64,
-                    global_bytes: g_bytes,
-                    swa_bytes: s_bytes,
+                    global_bytes: global_buf.len_bytes() as u64,
+                    swa_bytes: snap.swa_pinned.len_bytes() as u64,
+                    dflash_bytes: snap.dflash_pinned.as_ref().map_or(0, |b| b.len_bytes()) as u64,
+                    dflash_end: snap.dflash_pinned.as_ref().map_or(0, |_| snap.dflash_end) as u64,
                 };
                 f.write_all(&header.to_bytes())?;
-                for &tok in &tokens {
-                    f.write_all(&tok.to_le_bytes())?;
-                }
-                unsafe {
-                    let gs = std::slice::from_raw_parts(global_buf.as_ptr() as *const u8, g_bytes as usize);
-                    f.write_all(gs)?;
-                    let ss = std::slice::from_raw_parts(swa_buf.as_ptr() as *const u8, s_bytes as usize);
-                    f.write_all(ss)?;
+                f.write_all(&snap.tokens.iter().flat_map(|t| t.to_le_bytes()).collect::<Vec<u8>>())?;
+                for buf in [Some(&global_buf), Some(&snap.swa_pinned), snap.dflash_pinned.as_ref()].into_iter().flatten() {
+                    f.write_all(unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u8, buf.len_bytes()) })?;
                 }
                 f.sync_all()?;
             }
@@ -806,9 +889,9 @@ impl HybridKvCache {
     }
 
     /// Reload persisted `.kvpaged` Radix+SWA snapshots directly into `PagedKvPool` on startup!
-    /// Rejects legacy snapshots without `GKP5`/`GKP6` magic or mismatched `config_fingerprint`.
+    /// Rejects legacy snapshots without `GKP7`/`GKP8` magic or mismatched `config_fingerprint`.
     pub fn load_paged_radix_from_dir(
-        &self,
+        &mut self,
         pool: &mut crate::paged_kv::PagedKvPool,
         dir: &Path,
         stream: &CudaStream,
@@ -819,6 +902,9 @@ impl HybridKvCache {
         let fingerprint = self.config_fingerprint.context("snapshots are not enabled for this engine")?;
         let t0 = Instant::now();
         let mut loaded = 0usize;
+        if let Err(e) = remove_leftovers(dir) {
+            eprintln!("[glimmer-kv] Warning: could not remove old cache files: {e}");
+        }
         let active = current_generation(dir)?.unwrap_or_else(|| dir.to_owned());
         for entry in std::fs::read_dir(active)?.flatten() {
             let path = entry.path();
@@ -839,7 +925,8 @@ impl HybridKvCache {
                 continue; // written by another model, configuration or version
             }
             let page_bytes = (self.n_global * Self::global_page_layer_bytes()) as u64;
-            if !header.is_consistent(file_len, page_bytes, self.swa_slot_total_bytes() as u64) {
+            let swa_bytes = self.swa_slot_total_bytes() as u64;
+            if !header.is_consistent(file_len, page_bytes, swa_bytes, self.ring_bytes as u64) {
                 eprintln!("[glimmer-kv] Ignoring damaged snapshot {}", path.display());
                 continue;
             }
@@ -854,22 +941,30 @@ impl HybridKvCache {
                 .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
                 .collect();
             let Ok(mut g_buf) = PinnedHostBuf::alloc(header.global_bytes as usize) else { continue };
-            let Ok(mut s_buf) = PinnedHostBuf::alloc(header.swa_bytes as usize) else { continue };
+            let Ok(mut s_buf) = self.acquire_swa_pinned() else { continue };
             if f.read_exact(g_buf.as_mut_slice()).is_err() { continue; }
             if f.read_exact(s_buf.as_mut_slice()).is_err() { continue; }
+            let mut ring = None;
+            if header.dflash_bytes > 0 {
+                let Ok(mut buf) = self.acquire_ring_pinned() else { continue };
+                if f.read_exact(buf.as_mut_slice()).is_err() { continue; }
+                ring = Some(buf);
+            }
 
             let Ok(pages) = pool.alloc_pages(n_pages) else { continue };
             if self.restore_global_pages(&pages, &g_buf, stream).is_ok() {
-                let _ = pool.register_prefix_full(
+                let unused = pool.register_prefix_full(
                     &tokens,
                     &pages,
                     s_buf,
                     None,
-                    None,
+                    ring,
                     header.earliest_valid_pos as usize,
                     header.abl_on,
                     &[],
                 );
+                pool.set_dflash_end(&tokens, header.abl_on, header.dflash_end as usize);
+                unused.into_iter().for_each(|b| self.recycle_pinned(b));
                 pool.release_pages(&pages); // ref_count=0 so cached & evictable!
                 loaded += 1;
             } else {
@@ -903,12 +998,14 @@ mod tests {
             n_pages: 3,
             global_bytes: 3 * 1000,
             swa_bytes: 500,
+            dflash_bytes: 0,
+            dflash_end: 0,
         };
         let raw = good.to_bytes();
         assert_eq!(SnapshotHeader::from_bytes(&raw), good);
         let file_len = SnapshotHeader::LEN as u64 + 192 * 4 + 3000 + 500;
-        assert!(good.is_consistent(file_len, 1000, 500));
-        assert!(!good.is_consistent(file_len - 1, 1000, 500), "truncated file");
+        assert!(good.is_consistent(file_len, 1000, 500, 77));
+        assert!(!good.is_consistent(file_len - 1, 1000, 500, 77), "truncated file");
         // Any changed size field, however large, must be caught without overflowing.
         for at in 44..SnapshotHeader::LEN {
             if at == 52 {
@@ -917,10 +1014,35 @@ mod tests {
             for v in [0xFF, 0xFE] {
                 let mut bad = raw;
                 bad[at] = v;
-                assert!(!SnapshotHeader::from_bytes(&bad).is_consistent(file_len, 1000, 500), "byte {at}");
+                assert!(!SnapshotHeader::from_bytes(&bad).is_consistent(file_len, 1000, 500, 77), "byte {at}");
             }
         }
     }
+}
+
+#[test]
+fn startup_removes_leftovers_but_nothing_else() {
+    let dir = std::env::temp_dir().join(format!("glimmer-leftovers-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir(&dir).unwrap();
+    let touch = |name: &str| std::fs::write(dir.join(name), "x").unwrap();
+    let killed = dir.join(format!("radix-{:032x}", 7));
+    std::fs::create_dir(&killed).unwrap();
+    std::fs::write(killed.join("radix_00.kvpaged"), "half").unwrap();
+    for name in ["radix_00.kvpaged", "notes.txt", "radix_ab.kvpaged"] {
+        touch(name);
+    }
+    // Without a published generation the loose files may be the only cache there is.
+    remove_leftovers(&dir).unwrap();
+    assert!(killed.exists() && dir.join("radix_00.kvpaged").exists());
+
+    publish_generation(&dir, |stage| Ok(std::fs::write(stage.join("radix_00.kvpaged"), "ok")?)).unwrap();
+    remove_leftovers(&dir).unwrap();
+    assert!(!killed.exists() && !dir.join("radix_00.kvpaged").exists());
+    assert!(dir.join("notes.txt").exists() && dir.join("radix_ab.kvpaged").exists());
+    let current = current_generation(&dir).unwrap().unwrap();
+    assert_eq!(std::fs::read(current.join("radix_00.kvpaged")).unwrap(), b"ok");
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

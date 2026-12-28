@@ -1,11 +1,20 @@
 use anyhow::{bail, ensure, Result};
 use glimmer_cuda::runtime::PinnedHostBuf;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::time::Instant;
 
 pub const PAGE_SIZE: usize = 64;
+
+/// Positions the sliding-window layers attend to, and the spare positions their ring holds on top.
+const SWA_WINDOW: usize = 2048;
+const RING_SLACK: usize = 512;
+/// How many fast-lane prefixes are kept out of normal eviction, and how long each may be.
+const MAX_PROTECTED: usize = 4;
+const MAX_PROTECTED_PAGES: usize = 512;
+/// Saved entries that may belong to one conversation.
+const MAX_SAVED_PER_CHAT: usize = 3;
 
 fn fnv1a_bytes(mut h: u64, bytes: &[u8]) -> u64 {
     if h == 0 {
@@ -194,12 +203,49 @@ pub struct SwaPrefixSnapshot {
     pub tokens: Vec<u32>,
     pub page_hashes: Vec<u64>,
     pub swa_pinned: PinnedHostBuf,
-    /// Optional 13.1 MiB pinned DFlash 2 drafter tap ring for instant full-speed Turn 2+ DFlash!
+    /// Optional 50 MiB pinned DFlash 2 drafter tap ring for instant full-speed Turn 2+ DFlash!
     pub dflash_pinned: Option<PinnedHostBuf>,
+    /// Position up to which the drafter ring was filled. It may be past `prefix_len`.
+    pub dflash_end: usize,
+    /// The pool's `aging` value when this entry was last used; see `eviction_order`.
+    credit: usize,
     /// Optional live GPU SWA slot holding this exact clean prefix for 0.11 ms D2D forking (#3)!
     pub live_gpu_slot: Option<usize>,
     pub last_used: Instant,
 }
+
+impl SwaPrefixSnapshot {
+    /// Leading pages this entry has in common with `other`. Page hashes are chained, so the first
+    /// difference is also the last word.
+    fn common_pages(&self, other: &[u64]) -> usize {
+        let n = self.page_hashes.len().min(other.len());
+        let (mut lo, mut hi) = (0, n);
+        while lo < hi {
+            let mid = (lo + hi).div_ceil(2);
+            if self.page_hashes[mid - 1] == other[mid - 1] { lo = mid } else { hi = mid - 1 }
+        }
+        lo
+    }
+
+    /// Whether the ring still holds the window that a prefix of `pages` pages needs.
+    fn covers(&self, pages: usize) -> bool {
+        pages > 0 && self.earliest_valid_pos <= (pages * PAGE_SIZE + 1).saturating_sub(SWA_WINDOW)
+    }
+
+    /// Whether a prompt that starts with the pages `prefix` can continue from this entry.
+    fn serves(&self, prefix: &[u64]) -> bool {
+        self.common_pages(prefix) == prefix.len() && self.covers(prefix.len())
+    }
+
+    /// The drafter ring, if it still holds the window before position `at`.
+    fn drafter_ring(&self, at: usize) -> Option<&PinnedHostBuf> {
+        let intact = self.dflash_end <= at + RING_SLACK || self.dflash_end <= SWA_WINDOW + RING_SLACK;
+        self.dflash_pinned.as_ref().filter(|_| intact && self.dflash_end >= at)
+    }
+}
+
+/// Entries kept in RAM: 97.5 MiB each, plus 50 MiB with the drafter's ring.
+pub const MAX_SWA_SNAPSHOTS: usize = 48;
 
 /// Unified Paged Global KV Pool (64-token blocks over the 1M-token Planar-uint4 GPU pool -> 0 GiB extra VRAM!)
 /// + Block-Granular Radix Prefix Cache + Pinned DDR4 SWA Prefix Snapshots + Direct GPU-to-GPU D2D SWA Forking!
@@ -215,6 +261,10 @@ pub struct PagedKvPool {
     free_swa_slots: VecDeque<usize>,
     swa_snapshots: HashMap<(u64, usize), SwaPrefixSnapshot>,
     max_swa_snapshots: usize,
+    /// Rises to the value of each evicted entry, so that entries nobody uses lose out eventually.
+    aging: usize,
+    /// Page hashes of the fast lane's prefixes, oldest first. See `protect_prefix`.
+    protected: VecDeque<Vec<u64>>,
 }
 
 impl PagedKvPool {
@@ -235,8 +285,65 @@ impl PagedKvPool {
             radix: HashMap::new(),
             free_swa_slots,
             swa_snapshots: HashMap::new(),
-            max_swa_snapshots: 48, // up to ~4.6 GiB F16 in 128 GiB DDR4 RAM (holds sys-boundary + prompt-end + reply-end!)
+            max_swa_snapshots: MAX_SWA_SNAPSHOTS,
+            aging: 0,
+            protected: VecDeque::new(),
         }
+    }
+
+    /// Keep the prefix `tokens` cached for as long as anything else can be evicted instead.
+    ///
+    /// The fast lane repeats one long prefix (a voice assistant's instructions and devices) with long
+    /// breaks in between. Going by age alone, a busy research agent would push it out within minutes, and
+    /// the next short question would take seconds.
+    pub fn protect_prefix(&mut self, tokens: &[u32], media_spans: &[MediaSpanIdentity], abl_on: bool) {
+        let pages = tokens.len() / PAGE_SIZE;
+        if pages == 0 || pages > MAX_PROTECTED_PAGES {
+            return;
+        }
+        let end = pages * PAGE_SIZE;
+        let spans: Vec<_> = media_spans.iter().copied().filter(|m| m.start_pos < end).collect();
+        let hashes = compute_page_hashes_ex(&tokens[..end], &spans, abl_on);
+        if !hashes.iter().all(|h| self.radix.contains_key(h)) {
+            return;
+        }
+        self.protected.retain(|p| *p != hashes);
+        self.protected.push_back(hashes);
+        if self.protected.len() > MAX_PROTECTED {
+            self.protected.pop_front();
+        }
+    }
+
+    /// Tokens that would have to be read again if entry `key` were gone and its prompt came back.
+    fn reread_cost(&self, key: &(u64, usize)) -> usize {
+        let snap = &self.swa_snapshots[key];
+        let kept = self
+            .swa_snapshots
+            .iter()
+            .filter(|(k, _)| *k != key)
+            .filter_map(|(_, other)| Some(other.common_pages(&snap.page_hashes)).filter(|&n| other.covers(n)))
+            .max()
+            .unwrap_or(0);
+        (snap.page_hashes.len() - kept) * PAGE_SIZE
+    }
+
+    /// Whether `key` is the last entry from which a protected prefix can continue.
+    fn is_last_of_protected(&self, key: &(u64, usize)) -> bool {
+        self.protected.iter().any(|p| {
+            self.swa_snapshots[key].serves(p) && !self.swa_snapshots.iter().any(|(k, s)| k != key && s.serves(p))
+        })
+    }
+
+    /// The entry to give up when the cache is full: `(key, its value)`.
+    ///
+    /// An entry is worth what re-reading it would cost, plus the pool's age when it was last used
+    /// (GreedyDual). By age alone, two dozen one-line questions would push out an 85,000-token chat.
+    fn eviction_order(&self) -> Option<((u64, usize), usize)> {
+        self.swa_snapshots
+            .iter()
+            .map(|(k, s)| (self.is_last_of_protected(k), s.credit + self.reread_cost(k), s.last_used, *k))
+            .min()
+            .map(|(_, value, _, key)| (key, value))
     }
 
     pub fn reset(&mut self) {
@@ -251,14 +358,18 @@ impl PagedKvPool {
         }
         self.radix.clear();
         self.swa_snapshots.clear();
+        self.protected.clear();
         self.free_swa_slots.clear();
         for s in 0..self.max_swa_slots {
             self.free_swa_slots.push_back(s);
         }
     }
 
+    /// Take a free slot, if possible one that doesn't still hold a prefix others could copy.
     pub fn alloc_swa_slot(&mut self) -> Option<usize> {
-        self.free_swa_slots.pop_front()
+        let live = |slot: usize| self.swa_snapshots.values().any(|s| s.live_gpu_slot == Some(slot));
+        let at = self.free_swa_slots.iter().position(|&s| !live(s)).unwrap_or(0);
+        self.free_swa_slots.remove(at)
     }
 
     pub fn free_swa_slot(&mut self, slot: usize) {
@@ -326,6 +437,7 @@ impl PagedKvPool {
         for k in dead_keys {
             if let Some(old) = self.swa_snapshots.remove(&k) {
                 freed.push(old.swa_pinned);
+                freed.extend(old.dflash_pinned);
             }
         }
         freed
@@ -368,16 +480,20 @@ impl PagedKvPool {
         let mut out: Vec<i32> = self.free_pages.drain(self.free_pages.len() - from_free..).rev().collect();
         let evict = n - from_free;
         if evict > 0 {
-            let mut cached: Vec<(u64, std::cmp::Reverse<u32>, i32)> = self
+            let protected: HashSet<u64> = self.protected.iter().flatten().copied().collect();
+            let mut cached: Vec<(bool, u64, std::cmp::Reverse<u32>, i32)> = self
                 .pages
                 .iter()
                 .enumerate()
-                .filter(|(_, m)| m.ref_count == 0 && m.prefix_hash.is_some())
-                .map(|(i, m)| (m.last_used, std::cmp::Reverse(m.depth), i as i32))
+                .filter(|(_, m)| m.ref_count == 0)
+                .filter_map(|(i, m)| {
+                    let hash = m.prefix_hash?;
+                    Some((protected.contains(&hash), m.last_used, std::cmp::Reverse(m.depth), i as i32))
+                })
                 .collect();
             ensure!(cached.len() >= evict, "internal error: page pool lost track of its free pages");
             cached.select_nth_unstable(evict - 1);
-            out.extend(cached[..evict].iter().map(|c| c.2));
+            out.extend(cached[..evict].iter().map(|c| c.3));
         }
         let now = self.tick();
         for &pid in &out {
@@ -443,8 +559,9 @@ impl PagedKvPool {
 
     /// Full registration with explicit `earliest_valid_pos` (accounting for ALL physical SWA writes
     /// including rejected speculative rows!), `abl_on` execution mode, and ordered `media_spans`!
-    /// Returns any evicted, replaced, or unused `PinnedHostBuf` so the caller can recycle it back
-    /// into `HybridKvCache::recycle_swa_pinned` (zero `cudaHostAlloc`/`cudaFreeHost` churn!).
+    /// `tokens` may extend past the last full page; the drafter's ring is taken to end there.
+    /// Returns every buffer this replaced, for `HybridKvCache::recycle_pinned`: allocating pinned
+    /// memory stalls the scheduler for tens of milliseconds.
     #[allow(clippy::too_many_arguments)]
     pub fn register_prefix_full(
         &mut self,
@@ -456,10 +573,13 @@ impl PagedKvPool {
         earliest_valid_pos: usize,
         abl_on: bool,
         media_spans: &[MediaSpanIdentity],
-    ) -> Option<PinnedHostBuf> {
+    ) -> Vec<PinnedHostBuf> {
+        let mut unused = Vec::new();
         let n_full = (tokens.len() / PAGE_SIZE).min(block_table.len());
         if n_full == 0 {
-            return Some(swa_pinned);
+            unused.push(swa_pinned);
+            unused.extend(dflash_pinned);
+            return unused;
         }
         let prefix_len = n_full * PAGE_SIZE;
         let clamped_media: Vec<MediaSpanIdentity> = media_spans
@@ -500,23 +620,27 @@ impl PagedKvPool {
             self.invalidate_live_gpu_slot(slot);
         }
 
-        let mut evicted_buf: Option<PinnedHostBuf> = None;
-        if self.swa_snapshots.len() >= self.max_swa_snapshots
-            && !self.swa_snapshots.contains_key(&(end_hash, prefix_len))
-        {
-            if let Some(oldest_k) = self
-                .swa_snapshots
-                .iter()
-                .min_by_key(|(_, s)| s.last_used)
-                .map(|(k, _)| *k)
-            {
-                if let Some(old) = self.swa_snapshots.remove(&oldest_k) {
-                    evicted_buf = Some(old.swa_pinned);
+        let key = (end_hash, prefix_len);
+        let (mut dflash_pinned, mut dflash_end) = (dflash_pinned, tokens.len());
+        if let Some(old) = self.swa_snapshots.remove(&key) {
+            unused.push(old.swa_pinned);
+            // A ring for the same prefix stays useful if the new entry comes without one.
+            if dflash_pinned.is_none() {
+                (dflash_pinned, dflash_end) = (old.dflash_pinned, old.dflash_end);
+            } else {
+                unused.extend(old.dflash_pinned);
+            }
+        } else if self.swa_snapshots.len() >= self.max_swa_snapshots {
+            if let Some((victim, value)) = self.eviction_order() {
+                self.aging = self.aging.max(value);
+                if let Some(old) = self.swa_snapshots.remove(&victim) {
+                    unused.push(old.swa_pinned);
+                    unused.extend(old.dflash_pinned);
                 }
             }
         }
-        if let Some(replaced) = self.swa_snapshots.insert(
-            (end_hash, prefix_len),
+        self.swa_snapshots.insert(
+            key,
             SwaPrefixSnapshot {
                 prefix_hash: end_hash,
                 prefix_len,
@@ -527,15 +651,13 @@ impl PagedKvPool {
                 page_hashes: hashes,
                 swa_pinned,
                 dflash_pinned,
+                dflash_end,
+                credit: self.aging,
                 live_gpu_slot,
                 last_used: Instant::now(),
             },
-        ) {
-            if evicted_buf.is_none() {
-                evicted_buf = Some(replaced.swa_pinned);
-            }
-        }
-        evicted_buf
+        );
+        unused
     }
 
     /// Backwards-compatible text-only (`abl_on=false`, no media) prefix matcher.
@@ -580,44 +702,20 @@ impl PagedKvPool {
             // The next token prefilled at position `p_len` attends over `[first_needed .. p_len]`.
             let first_needed = (p_len + 1).saturating_sub(swa_window);
 
-            // Check BOTH exact-length AND longer snapshots against `earliest_valid_pos <= first_needed`
-            // and matching `abl_on`!
-            let swa_key = if let Some(s) = self.swa_snapshots.get(&(end_h, p_len)) {
-                if s.abl_on == abl_on && s.earliest_valid_pos <= first_needed {
-                    (end_h, p_len)
-                } else {
-                    let Some(sub_key) = self
-                        .swa_snapshots
-                        .iter()
-                        .filter(|(_, s)| {
-                            s.abl_on == abl_on
-                                && s.page_hashes.len() >= n_p
-                                && s.page_hashes[n_p - 1] == end_h
-                                && s.earliest_valid_pos <= first_needed
-                        })
-                        .max_by_key(|(_, s)| (s.live_gpu_slot.is_some(), s.last_used))
-                        .map(|(k, _)| *k)
-                    else {
-                        continue;
-                    };
-                    sub_key
-                }
-            } else {
-                let Some(sub_key) = self
-                    .swa_snapshots
-                    .iter()
-                    .filter(|(_, s)| {
-                        s.abl_on == abl_on
-                            && s.page_hashes.len() >= n_p
-                            && s.page_hashes[n_p - 1] == end_h
-                            && s.earliest_valid_pos <= first_needed
-                    })
-                    .max_by_key(|(_, s)| (s.live_gpu_slot.is_some(), s.last_used))
-                    .map(|(k, _)| *k)
-                else {
-                    continue;
-                };
-                sub_key
+            // Any entry of this length or longer will do if its ring still reaches back far enough. Take
+            // one with the drafter's state if there is one, then one that is still on the GPU.
+            let Some(swa_key) = self
+                .swa_snapshots
+                .iter()
+                .filter(|(_, s)| {
+                    s.abl_on == abl_on
+                        && s.page_hashes.get(n_p - 1) == Some(&end_h)
+                        && s.earliest_valid_pos <= first_needed
+                })
+                .max_by_key(|(_, s)| (s.drafter_ring(p_len).is_some(), s.live_gpu_slot.is_some(), s.last_used))
+                .map(|(k, _)| *k)
+            else {
+                continue;
             };
 
             let mut matched_pages = Vec::with_capacity(n_p);
@@ -648,9 +746,11 @@ impl PagedKvPool {
                     meta.ref_count += 1;
                     meta.last_used = now;
                 }
+                let aging = self.aging;
                 let (live_slot, inherited_earliest) =
                     if let Some(snap) = self.swa_snapshots.get_mut(&swa_key) {
                         snap.last_used = Instant::now();
+                        snap.credit = aging;
                         (snap.live_gpu_slot, snap.earliest_valid_pos)
                     } else {
                         (None, 0)
@@ -665,8 +765,18 @@ impl PagedKvPool {
         self.swa_snapshots.get(key).map(|s| &s.swa_pinned)
     }
 
-    pub fn get_dflash_snapshot(&self, key: &(u64, usize)) -> Option<&PinnedHostBuf> {
-        self.swa_snapshots.get(key).and_then(|s| s.dflash_pinned.as_ref())
+    /// Correct where the drafter's ring of the text entry for `tokens` ends, after loading it from disk.
+    pub fn set_dflash_end(&mut self, tokens: &[u32], abl_on: bool, end: usize) {
+        let hashes = compute_page_hashes_ex(tokens, &[], abl_on);
+        let key = hashes.last().map(|&h| (h, hashes.len() * PAGE_SIZE));
+        if let Some(snap) = key.and_then(|k| self.swa_snapshots.get_mut(&k)) {
+            snap.dflash_end = end;
+        }
+    }
+
+    /// The drafter's ring stored with `key`, if it can continue from position `at`.
+    pub fn get_dflash_snapshot(&self, key: &(u64, usize), at: usize) -> Option<&PinnedHostBuf> {
+        self.swa_snapshots.get(key).and_then(|s| s.drafter_ring(at))
     }
 
     /// Ensure `block_table` has enough allocated physical pages to cover `total_tokens` positions.
@@ -681,21 +791,28 @@ impl PagedKvPool {
         Ok(())
     }
 
-    /// Export up to `max_entries` most-recently-used intact text-only Radix+SWA snapshots for graceful SIGTERM persistence!
-    /// Returns `(tokens, pages, swa_buf, earliest_valid_pos, abl_on)`.
-    pub fn export_intact_snapshots(
-        &self,
-        max_entries: usize,
-    ) -> Vec<(Vec<u32>, Vec<i32>, &PinnedHostBuf, usize, bool)> {
-        let mut snaps: Vec<&SwaPrefixSnapshot> = self.swa_snapshots.values().collect();
-        snaps.sort_by(|a, b| b.last_used.cmp(&a.last_used));
-        let mut out = Vec::new();
-        for s in snaps {
+    /// Up to `max_entries` entries to save on shutdown, each with its pages: the fast lane's prefixes
+    /// first, then the most recent. Every turn of a chat adds entries, so only a few per chat are taken.
+    pub fn export_intact_snapshots(&self, max_entries: usize) -> Vec<(&SwaPrefixSnapshot, Vec<i32>)> {
+        let mut snaps: Vec<_> = self
+            .swa_snapshots
+            .values()
+            .map(|s| (self.protected.iter().any(|p| s.serves(p)), s.last_used, s))
+            .collect();
+        snaps.sort_by(|a, b| (b.0, b.1).cmp(&(a.0, a.1)));
+        let mut out: Vec<(&SwaPrefixSnapshot, Vec<i32>)> = Vec::new();
+        for (_, _, s) in snaps {
             if out.len() >= max_entries {
                 break;
             }
             // Do not persist multimodal snapshots to disk since synthetic media embeddings are ephemeral.
             if !s.media_spans.is_empty() {
+                continue;
+            }
+            let same_chat = |o: &SwaPrefixSnapshot| {
+                2 * s.common_pages(&o.page_hashes) > s.page_hashes.len().max(o.page_hashes.len())
+            };
+            if out.iter().filter(|(o, _)| same_chat(o)).count() >= MAX_SAVED_PER_CHAT {
                 continue;
             }
             let mut pages = Vec::with_capacity(s.page_hashes.len());
@@ -709,13 +826,7 @@ impl PagedKvPool {
                 }
             }
             if all_ok && !pages.is_empty() {
-                out.push((
-                    s.tokens.clone(),
-                    pages,
-                    &s.swa_pinned,
-                    s.earliest_valid_pos,
-                    s.abl_on,
-                ));
+                out.push((s, pages));
             }
         }
         out
@@ -920,6 +1031,114 @@ mod tests {
             assert_eq!(pool.pinned_page_count(), scan, "step {step}");
             let cached = pool.pages.iter().filter(|p| p.ref_count == 0 && p.prefix_hash.is_some()).count();
             assert_eq!(pool.free_pages.len() + cached + scan, pool.total_pages, "step {step}: a page was lost");
+        }
+    }
+
+    /// Register `tokens` the way the scheduler does after writing `tokens.len()` positions.
+    fn cache(pool: &mut PagedKvPool, tokens: &[u32]) {
+        let mut bt = pool
+            .match_and_pin_prefix_ex(tokens, &[], false, 2560, 2048)
+            .map_or(Vec::new(), |hit| hit.1);
+        pool.ensure_pages(&mut bt, tokens.len()).unwrap();
+        let earliest = tokens.len().saturating_sub(2560);
+        pool.register_prefix_full(tokens, &bt, PinnedHostBuf::empty_for_test(), None, None, earliest, false, &[]);
+        pool.release_pages(&bt);
+    }
+
+    fn cached(pool: &mut PagedKvPool, tokens: &[u32]) -> usize {
+        let Some(hit) = pool.match_and_pin_prefix_ex(tokens, &[], false, 2560, 2048) else { return 0 };
+        pool.release_pages(&hit.1);
+        hit.0
+    }
+
+    /// `len` tokens unique to `id`.
+    fn text(id: u32, len: usize) -> Vec<u32> {
+        (0..len as u32).map(|i| id.wrapping_mul(1_000_003).wrapping_add(i.wrapping_mul(7)) % 199_999).collect()
+    }
+
+    /// A voice question and its answer: the same 6,600 tokens, then 120 of its own. That is more than a
+    /// page, so each one makes an entry.
+    fn question(n: u32) -> Vec<u32> {
+        [text(1, 6600), text(1000 + n, 120)].concat()
+    }
+
+    #[test]
+    fn short_questions_do_not_push_out_a_long_chat() {
+        let mut pool = PagedKvPool::new(1 << 20, 16);
+        let mut chat = text(2, 85_000);
+        cache(&mut pool, &chat);
+        for n in 0..300 {
+            cache(&mut pool, &question(n));
+        }
+        chat.extend(text(3, 500));
+        assert_eq!(pool.swa_snapshots.len(), MAX_SWA_SNAPSHOTS, "the questions must compete for space");
+        assert!(cached(&mut pool, &chat) >= 84_928, "300 questions must not cost the chat its cache");
+        assert!(cached(&mut pool, &question(999)) >= 6592);
+        // Still, nothing stays for ever: a chat nobody continues gives way to enough newer ones.
+        for id in 0..200 {
+            cache(&mut pool, &text(10_000 + id, 5_000));
+        }
+        assert_eq!(cached(&mut pool, &chat), 0);
+    }
+
+    #[test]
+    fn a_protected_prefix_survives_a_busy_agent() {
+        for protect in [false, true] {
+            // Room for 128K tokens, and an agent that reads far more than that between two questions.
+            let mut pool = PagedKvPool::new(1 << 17, 16);
+            cache(&mut pool, &question(0));
+            if protect {
+                pool.protect_prefix(&question(0)[..6592], &[], false);
+            }
+            for id in 0..40 {
+                cache(&mut pool, &text(5_000 + id, 20_000));
+            }
+            assert_eq!(cached(&mut pool, &question(1)), if protect { 6592 } else { 0 });
+        }
+        // Protection must never make a request fail.
+        let mut pool = PagedKvPool::new(1 << 13, 1);
+        cache(&mut pool, &question(0));
+        pool.protect_prefix(&question(0)[..6592], &[], false);
+        assert_eq!(pool.alloc_pages(128).unwrap().len(), 128);
+    }
+
+    #[test]
+    fn a_match_prefers_an_entry_that_knows_the_drafter_and_is_still_on_the_gpu() {
+        let mut pool = PagedKvPool::new(1 << 16, 4);
+        let buf = PinnedHostBuf::empty_for_test;
+        let add = |pool: &mut PagedKvPool, tokens: &[u32], slot, ring: bool| {
+            let mut bt = Vec::new();
+            pool.ensure_pages(&mut bt, tokens.len()).unwrap();
+            pool.register_prefix_full(tokens, &bt, buf(), slot, ring.then(buf), tokens.len().saturating_sub(2560), false, &[]);
+            pool.release_pages(&bt);
+        };
+        add(&mut pool, &question(0)[..6592], None, false); // the end of the system prompt
+        let reply = [question(1), text(77, 100)].concat();
+        add(&mut pool, &reply, Some(3), true); // the end of an earlier answer
+        let (len, pages, key, live, _) = pool.match_and_pin_prefix_ex(&question(2), &[], false, 2560, 2048).unwrap();
+        assert_eq!((len, live), (6592, Some(3)));
+        assert!(pool.get_dflash_snapshot(&key, len).is_some());
+        assert!(pool.get_dflash_snapshot(&key, 4096).is_none(), "the ring no longer holds that window");
+        pool.release_pages(&pages);
+        assert_ne!(pool.alloc_swa_slot(), Some(3), "take a slot that holds nothing useful first");
+    }
+
+    #[test]
+    fn a_restart_keeps_several_chats() {
+        let mut pool = PagedKvPool::new(1 << 20, 16);
+        cache(&mut pool, &question(0));
+        pool.protect_prefix(&question(0)[..6592], &[], false);
+        for chat in 0..3 {
+            for turn in 1..=10 {
+                cache(&mut pool, &text(50 + chat, 20_000 + turn * 700));
+            }
+        }
+        let saved: Vec<usize> = pool.export_intact_snapshots(8).iter().map(|(s, _)| s.tokens[0] as usize).collect();
+        assert_eq!(saved.len(), 8);
+        assert_eq!(saved[0], question(0)[0] as usize, "the fast lane's prefix comes first");
+        for chat in 0..3 {
+            let first = text(50 + chat, 1)[0] as usize;
+            assert!((1..=3).contains(&saved.iter().filter(|&&t| t == first).count()), "chat {chat}: {saved:?}");
         }
     }
 }
