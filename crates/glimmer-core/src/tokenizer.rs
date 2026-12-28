@@ -1156,9 +1156,10 @@ impl Channel {
         }
     }
 
-    /// Whether the name already means something else in a message header, such as `user`.
+    /// Whether the name already means something else in a message header, such as `user`. With spaces
+    /// around it, it is a mistake and not one of these names.
     pub fn is_reserved(name: &str) -> bool {
-        !matches!(Self::from_header(&format!("to={name}")), Self::Tool(_))
+        name.trim() == name && !matches!(Self::from_header(&format!("to={name}")), Self::Tool(_))
     }
 
     /// Whether the model can call a tool of this name. The name has to come back unchanged both from the
@@ -2166,7 +2167,8 @@ mod tests {
             ("<atem:invoke name=\"", true, false), ("users", true, false),
             ("t<|message|>x", false, false), ("<|message|>", false, false), ("t\">x", false, false),
             ("\">", false, false), (" t", false, false), ("t\n", false, false),
-            ("user", false, true), ("self", false, true), ("commentary", false, true), (" user ", false, true),
+            ("user", false, true), ("self", false, true), ("commentary", false, true), (" user ", false, false),
+            ("self\t", false, false),
         ] {
             assert_eq!((Channel::is_tool_name(name), Channel::is_reserved(name)), (callable, reserved), "{name:?}");
             assert_eq!(read_back(true, name) && read_back(false, name), callable, "{name:?}");

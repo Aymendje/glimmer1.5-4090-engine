@@ -227,6 +227,8 @@ async fn bad_requests_never_reach_the_scheduler() {
         r#","tools":[{"function":{"name":"t\">x"}}],"tool_choice":{"type":"function","function":{"name":"t\">x"}}}"#,
         r#","tools":[{"function":{"name":"a"}},{"function":{"name":"t\">x"}}]}"#,
         r#","tools":[{"function":{"name":"a "}}]}"#,
+        r#","tools":[{"function":{"name":" user "}},{"function":{"name":"a"}}],"tool_choice":"required"}"#,
+        r#","tools":[{"function":{"name":"a"}},{"function":{"name":"commentary\t"}}]}"#,
     ] {
         let body = format!("{CHAT}{extra}");
         let text = within(extra, request(srv.addr, "POST", "/v1/chat/completions", "", &body)).await;
