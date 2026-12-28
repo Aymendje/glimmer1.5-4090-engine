@@ -146,8 +146,8 @@ __global__ void w4a16_tc_gemm_sm89_kernel(
     constexpr int BN = 64;
     constexpr int BK = 128;
 
-    __shared__ __half smem_X[BM][BK + 8];
-    __shared__ uint32_t smem_W[BN][BK / 8 + 2];
+    __shared__ __align__(16) __half smem_X[BM][BK + 8];
+    __shared__ __align__(16) uint32_t smem_W[BN][BK / 8 + 2];
     __shared__ __half smem_S[BN];
 
     int tid = threadIdx.x;

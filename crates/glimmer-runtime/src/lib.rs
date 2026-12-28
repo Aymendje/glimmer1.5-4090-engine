@@ -1,7 +1,9 @@
 pub mod abl;
 pub mod dflash;
 pub mod engine;
+pub mod external;
 pub mod kv_cache;
+pub mod office;
 pub mod paged_kv;
 pub mod vision;
 pub mod weights;
@@ -13,14 +15,16 @@ pub use engine::{
     JsonChannelGuard, SampleParams, SamplingGuards, TokenLogprob, ToolCallChannelGuard,
     TopLogprobItem,
 };
+pub use glimmer_cuda::runtime::PinnedHostBuf;
 pub use kv_cache::{HybridKvCache, SwaStorage};
+pub use office::extract_office_document_text;
 pub use paged_kv::{
     compute_page_hashes, compute_page_hashes_ex, MediaSpanIdentity, OffloadedBuf, PagedKvPool,
     PAGE_SIZE,
 };
 pub use vision::{
-    compute_media_identity, extract_and_transcribe_video_audio, extract_office_document_text,
-    extract_video_frames_cpu, hash_bytes_128, transcribe_audio_bytes, EncodedMediaChunk,
-    ExtractedVideoFrames, GlimmerVisionEncoder, PdfPageContent, PdfPageRaw, VISION_ENCODER_REV,
+    compute_media_identity, decode_image, extract_and_transcribe_video_audio,
+    extract_video_frames_cpu, hash_bytes_128, transcribe_audio_bytes, DecodedImage, EncodedMediaChunk,
+    ExtractedVideoFrames, GlimmerVisionEncoder, MediaControl, PdfPageContent, PdfPageRaw, VISION_ENCODER_REV,
 };
 pub use weights::{ModelWeights, VisionEmbeddingMap};

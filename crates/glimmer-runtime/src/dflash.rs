@@ -222,7 +222,10 @@ pub struct DFlash2Drafter {
     ev_j1: CudaEvent,
     ev_j2: CudaEvent,
 
-    host_emb: Vec<f32>,
+    /// Input rows in pinned memory, so uploading them doesn't stall the CPU.
+    host_emb: PinnedHostBuf,
+    /// Signals that the last upload from `host_emb` is done and the buffer may be rewritten.
+    ev_emb: CudaEvent,
     cached_mask_emb: Vec<f32>,
     sel_pred_span: (GgmlType, usize, usize, usize),
     sel_succ_span: (GgmlType, usize, usize, usize),
@@ -537,7 +540,8 @@ impl DFlash2Drafter {
             ev_fork: CudaEvent::new()?,
             ev_j1: CudaEvent::new()?,
             ev_j2: CudaEvent::new()?,
-            host_emb: vec![0.0f32; block_size * d_model],
+            host_emb: PinnedHostBuf::alloc(block_size * d_model * 4)?,
+            ev_emb: CudaEvent::new()?,
             cached_mask_emb: Vec::new(),
             sel_pred_span: (sp_dt, sp_off, sp_rb, sp_rows),
             sel_succ_span: (ss_dt, ss_off, ss_rb, ss_rows),
@@ -619,6 +623,21 @@ impl DFlash2Drafter {
             }
         }
         Ok(dot)
+    }
+
+    /// Upload the drafter's input: `row_toks[r]` where it is a token, and the MASK embedding elsewhere.
+    fn upload_rows(&mut self, weights: &ModelWeights, row_toks: &[Option<u32>], stream: &CudaStream) -> Result<()> {
+        self.ensure_mask_emb(weights)?;
+        self.ev_emb.sync()?;
+        let rows = self.host_emb.as_f32_mut_slice().chunks_exact_mut(self.d_model);
+        for (row, tok) in rows.zip(row_toks) {
+            match tok {
+                Some(t) => weights.embed_token_cpu(*t, row)?,
+                None => row.copy_from_slice(&self.cached_mask_emb),
+            }
+        }
+        self.ws_cur.copy_from_pinned_at(0, &self.host_emb, row_toks.len() * self.d_model * 4, stream)?;
+        self.ev_emb.record(stream)
     }
 
     #[inline]
@@ -1101,15 +1120,11 @@ impl DFlash2Drafter {
         }
         ensure!(df_slot < self.max_slots, "df_slot {df_slot} >= {}", self.max_slots);
         let b = self.block_size;
-        let d_model = self.d_model;
 
         // 1. Embed [last_tok, MASK x 15] using cached MASK embedding (zero per-step Q6_K mask dequant!)
-        self.ensure_mask_emb(weights)?;
-        weights.embed_token_cpu(last_tok, &mut self.host_emb[..d_model])?;
-        for row in 1..b {
-            self.host_emb[row * d_model..(row + 1) * d_model].copy_from_slice(&self.cached_mask_emb);
-        }
-        self.ws_cur.copy_from_f32(&self.host_emb, stream)?;
+        let mut row_toks = vec![None; b];
+        row_toks[0] = Some(last_tok);
+        self.upload_rows(weights, &row_toks, stream)?;
 
         // 2. Run 5-layer drafter + lm_head + top-16 + selector gate (CUDA Graph for common B=1..4 offers!)
         let min_pos_i32 = self.slot_valid_start[df_slot] as i32;
@@ -1225,9 +1240,10 @@ impl DFlash2Drafter {
                         }
                     }
                 }
+                // Skip candidates that top-p removed: the target can never accept a token with q = 0.
                 let mut r = dflash_xorshift64(rng_state) as f32;
-                let mut pick = 0usize;
-                for j in 0..self.top_k {
+                let mut pick = best;
+                for j in (0..self.top_k).filter(|&j| q_probs[j] > 0.0) {
                     r -= q_probs[j];
                     if r <= 0.0 {
                         pick = j;
@@ -1435,14 +1451,10 @@ impl DFlash2Drafter {
         }
         ensure!(df_slot < self.max_slots, "df_slot {df_slot} >= {}", self.max_slots);
         let b = self.block_size;
-        let d_model = self.d_model;
 
-        self.ensure_mask_emb(weights)?;
-        weights.embed_token_cpu(last_tok, &mut self.host_emb[..d_model])?;
-        for row in 1..b {
-            self.host_emb[row * d_model..(row + 1) * d_model].copy_from_slice(&self.cached_mask_emb);
-        }
-        self.ws_cur.copy_from_f32(&self.host_emb, stream)?;
+        let mut row_toks = vec![None; b];
+        row_toks[0] = Some(last_tok);
+        self.upload_rows(weights, &row_toks, stream)?;
 
         let min_pos_i32 = self.slot_valid_start[df_slot] as i32;
         self.d_min_pos.copy_from_host(&min_pos_i32.to_le_bytes(), stream)?;
@@ -1530,7 +1542,7 @@ impl DFlash2Drafter {
         let d_model = self.d_model;
 
         // 1. Embed [last_tok[s], MASK x offer_per_seq] for all B sequences using cached MASK row!
-        self.ensure_mask_emb(weights)?;
+        let mut row_toks = vec![None; total_rows];
         let mut row_pos = [-1i32; 16];
         let mut seq_df = [-1i32; MAX_DFLASH_SLOTS];
         let mut seq_base = [-1i32; MAX_DFLASH_SLOTS];
@@ -1542,15 +1554,14 @@ impl DFlash2Drafter {
             seq_base[s] = base_positions[s] as i32;
             seq_min[s] = self.slot_valid_start[df_slots[s]] as i32;
             let r0 = s * seq_len;
-            weights.embed_token_cpu(last_toks[s], &mut self.host_emb[r0 * d_model..(r0 + 1) * d_model])?;
+            row_toks[r0] = Some(last_toks[s]);
             row_pos[r0] = base_positions[s] as i32;
             for j in 1..seq_len {
                 let r = r0 + j;
-                self.host_emb[r * d_model..(r + 1) * d_model].copy_from_slice(&self.cached_mask_emb);
                 row_pos[r] = (base_positions[s] + j) as i32;
             }
         }
-        self.ws_cur.copy_from_f32(&self.host_emb[..total_rows * d_model], stream)?;
+        self.upload_rows(weights, &row_toks, stream)?;
         let rp_bytes = unsafe { std::slice::from_raw_parts(row_pos.as_ptr() as *const u8, total_rows * 4) };
         let sdf_bytes = unsafe { std::slice::from_raw_parts(seq_df.as_ptr() as *const u8, MAX_DFLASH_SLOTS * 4) };
         let sb_bytes = unsafe { std::slice::from_raw_parts(seq_base.as_ptr() as *const u8, MAX_DFLASH_SLOTS * 4) };
@@ -1860,7 +1871,7 @@ impl DFlash2Drafter {
         let total_offers = n_seqs * offer_per_seq;
         let d_model = self.d_model;
 
-        self.ensure_mask_emb(weights)?;
+        let mut row_toks = vec![None; total_rows];
         let mut row_pos = [-1i32; 16];
         let mut seq_df = [-1i32; MAX_DFLASH_SLOTS];
         let mut seq_base = [-1i32; MAX_DFLASH_SLOTS];
@@ -1871,15 +1882,14 @@ impl DFlash2Drafter {
             seq_base[s] = base_positions[s] as i32;
             seq_min[s] = self.slot_valid_start[df_slots[s]] as i32;
             let r0 = s * seq_len;
-            weights.embed_token_cpu(last_toks[s], &mut self.host_emb[r0 * d_model..(r0 + 1) * d_model])?;
+            row_toks[r0] = Some(last_toks[s]);
             row_pos[r0] = base_positions[s] as i32;
             for j in 1..seq_len {
                 let r = r0 + j;
-                self.host_emb[r * d_model..(r + 1) * d_model].copy_from_slice(&self.cached_mask_emb);
                 row_pos[r] = (base_positions[s] + j) as i32;
             }
         }
-        self.ws_cur.copy_from_f32(&self.host_emb[..total_rows * d_model], stream)?;
+        self.upload_rows(weights, &row_toks, stream)?;
         let rp_bytes = unsafe { std::slice::from_raw_parts(row_pos.as_ptr() as *const u8, total_rows * 4) };
         let sdf_bytes = unsafe { std::slice::from_raw_parts(seq_df.as_ptr() as *const u8, MAX_DFLASH_SLOTS * 4) };
         let sb_bytes = unsafe { std::slice::from_raw_parts(seq_base.as_ptr() as *const u8, MAX_DFLASH_SLOTS * 4) };
@@ -2434,71 +2444,64 @@ pub fn suffix_draft_enabled() -> bool {
     })
 }
 
-/// Zero-VRAM bounded CPU suffix matcher over the prompt + generated token history (`history` ends right before `next_tok`).
-/// Scans up to the last `32,768` tokens for the longest exact suffix match ending in `next_tok` (`>= 6` tokens,
-/// breaking ties toward the most recent match) and returns `(match_len, continuation_tokens)` (up to `max_len`).
+/// Token IDs from here up are control tokens or image placeholders, not text. They are never
+/// proposed as copied text: a placeholder has no embedding outside the prompt it came from.
+const FIRST_NON_TEXT_ID: u32 = 200_000;
+
+/// Find earlier text that matches the end of `history` + `next_tok`, and return
+/// `(match_len, the tokens that followed it)`, at most `max_len` of them.
+///
+/// Searches the last 32,768 tokens on the CPU. The longest usable match wins, then the most recent.
+/// How long a match must be depends on where it is: DFlash 2 already attends to the last 2,048
+/// tokens, so a nearby match must be strong (12 tokens) to be worth evicting its proposals. Further
+/// back the drafter can't see the text, so 6 tokens are enough.
 pub fn find_suffix_continuation(
     history: &[u32],
     next_tok: u32,
     max_len: usize,
 ) -> Option<(usize, Vec<u32>)> {
+    const WINDOW: usize = 32_768;
+    const DRAFTER_WINDOW: usize = 2048;
     let n = history.len();
     if n < 8 || max_len == 0 {
         return None;
     }
-    let window = 32_768usize;
-    let start = n.saturating_sub(window);
-    let p1 = history[n - 1];
-    let p2 = history[n - 2];
-    let p3 = history[n - 3];
+    let start = n.saturating_sub(WINDOW);
+    let tail = [history[n - 3], history[n - 2], history[n - 1], next_tok];
 
-    let mut best_len = 0usize;
-    let mut best_pos = 0usize;
-    // Search backward so most recent occurrence wins ties naturally (ideal for iterative code edits & agent loops!).
-    // `pos` is the index inside `history` that matches `next_tok`; we need `pos >= start + 3` and `pos + 2 <= n`.
-    let hi = n.saturating_sub(2);
-    let lo = start + 3;
-    if hi < lo {
-        return None;
-    }
-    for pos in (lo..=hi).rev() {
-        if history[pos] == next_tok
-            && history[pos - 1] == p1
-            && history[pos - 2] == p2
-            && history[pos - 3] == p3
+    let mut best: Option<(usize, usize)> = None;
+    // `pos` is where the match ends, i.e. an earlier copy of `next_tok`.
+    for pos in (start + 3..n - 1).rev() {
+        if history[pos] != next_tok || history[pos - 3..=pos] != tail {
+            continue;
+        }
+        let max_back = (pos - start).min(31);
+        let mlen = (4..=max_back).find(|&k| history[pos - k] != history[n - k]).unwrap_or(max_back + 1);
+        let required = if n - pos > DRAFTER_WINDOW { 6 } else { 12 };
+        if mlen < required
+            || best.is_some_and(|(len, _)| mlen <= len)
+            || history[pos + 1] >= FIRST_NON_TEXT_ID
         {
-            let mut mlen = 4usize;
-            let max_back = (pos - start).min(n).min(31);
-            while mlen <= max_back && history[pos - mlen] == history[n - mlen] {
-                mlen += 1;
-            }
-            if mlen > best_len {
-                best_len = mlen;
-                best_pos = pos;
-                if best_len >= 24 {
-                    break; // already a very strong exact match
-                }
-            }
+            continue;
+        }
+        best = Some((mlen, pos));
+        if mlen >= 24 {
+            break; // already a very strong exact match
         }
     }
-    let outside_dflash_swa = n.saturating_sub(best_pos) > 2048;
-    // Inside DFlash 2's 2048-token SWA window, DFlash already attends directly to every token,
-    // so require a strong >= 12-token exact match to avoid evicting useful branches on short
-    // repetitive JSON/code boilerplate. Outside the 2048-token window, DFlash cannot attend to
-    // the older source text, so trigger at >= 6 tokens (boosting 8K+ edits & RAG quotes!).
-    let min_required = if outside_dflash_swa { 6usize } else { 12usize };
-    if best_len < min_required {
-        return None;
-    }
-    let cont_start = best_pos + 1;
-    let cont_end = (cont_start + max_len).min(n);
-    if cont_end <= cont_start {
-        return None;
-    }
-    Some((best_len, history[cont_start..cont_end].to_vec()))
+    let (mlen, pos) = best?;
+    let chain = history[pos + 1..]
+        .iter()
+        .copied()
+        .take(max_len)
+        .take_while(|&t| t < FIRST_NON_TEXT_ID)
+        .collect();
+    Some((mlen, chain))
 }
 
-/// Losslessly graft a retrieved suffix continuation chain into a `<= 16`-node DDTree (Research 6.2).
+/// Losslessly graft a retrieved suffix continuation chain into a DDTree of at most `max_nodes` nodes
+/// (Research 6.2). The caller has reserved cache pages for exactly that many rows, so the tree must
+/// not grow past it.
 /// Walks any prefix already present in `tree`, then appends remaining retrieved tokens (evicting only
 /// the lowest-probability unprotected leaves when `tree` is full) and re-normalizes topological order,
 /// `children`, `depths[16]`, and `anc_mask[16]`. Returns number of newly grafted nodes.
@@ -2506,8 +2509,10 @@ pub fn graft_suffix_into_tree(
     tree: &mut DraftTree,
     chain: &[u32],
     match_len: usize,
+    max_nodes: usize,
 ) -> usize {
-    if tree.nodes.is_empty() || chain.is_empty() || match_len < 6 {
+    let max_nodes = max_nodes.min(16);
+    if tree.nodes.is_empty() || tree.nodes.len() > max_nodes || chain.is_empty() || match_len < 6 {
         return 0;
     }
 
@@ -2570,7 +2575,7 @@ pub fn graft_suffix_into_tree(
         if tmp.iter().any(|n| n.alive && n.parent == cur_tmp as i32 && n.token == tok) {
             break;
         }
-        if alive_count >= 16 {
+        if alive_count >= max_nodes {
             // Find lowest-score unprotected alive leaf node
             let mut has_child = vec![false; tmp.len()];
             for n in &tmp {
@@ -2626,9 +2631,7 @@ pub fn graft_suffix_into_tree(
         for (old_c, tn) in tmp.iter().enumerate() {
             if tn.alive && tn.parent == old_p as i32 && old_to_new[old_c].is_none() {
                 let new_c = new_nodes.len();
-                if new_c >= 16 {
-                    break;
-                }
+                debug_assert!(new_c < max_nodes);
                 let depth = new_nodes[new_p].depth + 1;
                 let anc_mask = new_nodes[new_p].anc_mask | (1u32 << new_c);
                 new_nodes[new_p].children.push(new_c);
@@ -2772,7 +2775,7 @@ mod tests {
             });
         }
         let mut tree = DraftTree { nodes, depths: [0; 16], masks: [1; 16] };
-        let grafted = graft_suffix_into_tree(&mut tree, &chain, mlen);
+        let grafted = graft_suffix_into_tree(&mut tree, &chain, mlen, 16);
         assert_eq!(grafted, 5);
         assert_eq!(tree.nodes.len(), 16);
 
@@ -2798,5 +2801,71 @@ mod tests {
                 assert_eq!(n.anc_mask, tree.nodes[n.parent as usize].anc_mask | (1u32 << idx));
             }
         }
+    }
+
+    /// A straight chain of `drafts` low-confidence proposals under `root`.
+    fn chain_tree(root: u32, drafts: usize) -> DraftTree {
+        let mut tree = DraftTree { nodes: Vec::new(), depths: [0; 16], masks: [1; 16] };
+        for i in 0..=drafts {
+            let anc_mask = if i == 0 { 1 } else { tree.nodes[i - 1].anc_mask | 1 << i };
+            if i > 0 {
+                tree.nodes[i - 1].children.push(i);
+            }
+            (tree.depths[i], tree.masks[i]) = (i as i32, anc_mask);
+            tree.nodes.push(DraftTreeNode {
+                token: if i == 0 { root } else { 9000 + i as u32 },
+                parent: i as i32 - 1,
+                depth: i as u32,
+                anc_mask,
+                children: Vec::new(),
+                score: 0.3,
+            });
+        }
+        tree
+    }
+
+    #[test]
+    fn suffix_graft_never_exceeds_the_reserved_rows() {
+        let mut history: Vec<u32> = (100..160).collect();
+        history.extend(500..520);
+        history.extend(100..112);
+        for offer in 1..=15usize {
+            let (mlen, chain) = find_suffix_continuation(&history, 112, offer).unwrap();
+            for drafted in 0..=offer {
+                let mut tree = chain_tree(112, drafted);
+                graft_suffix_into_tree(&mut tree, &chain, mlen, offer + 1);
+                assert!(tree.nodes.len() <= offer + 1, "{} rows for offer {offer}", tree.nodes.len());
+                assert!(tree.nodes.iter().all(|n| (n.depth as usize) < tree.nodes.len()));
+            }
+        }
+    }
+
+    #[test]
+    fn suffix_match_stops_before_images() {
+        // Text, then an image, then the same text again: only the image follows the match.
+        let mut history: Vec<u32> = (1..30).collect();
+        history.extend(200..212);
+        history.extend((0..64).map(|i| 0x8000_0000u32 + i));
+        history.extend(3000..3010);
+        history.extend(200..211);
+        assert!(find_suffix_continuation(&history, 211, 15).is_none());
+
+        // With some text before the image, copy just that text.
+        let mut history: Vec<u32> = (1..30).collect();
+        history.extend(200..212);
+        history.extend([70, 71]);
+        history.extend((0..64).map(|i| 0x8000_0000u32 + i));
+        history.extend(200..211);
+        assert_eq!(find_suffix_continuation(&history, 211, 15), Some((12, vec![70, 71])));
+    }
+
+    #[test]
+    fn a_weak_nearby_match_does_not_hide_a_usable_distant_one() {
+        let mut history: Vec<u32> = vec![1, 2, 3, 4, 5, 6, 7, 8, 501, 502, 503];
+        history.extend((0..2200u32).map(|i| 10_000 + i));
+        history.extend([1, 2, 3, 4, 5, 6, 7, 8, 901, 902, 903]);
+        history.extend((0..50u32).map(|i| 20_000 + i));
+        history.extend([1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(find_suffix_continuation(&history, 8, 3), Some((8, vec![501, 502, 503])));
     }
 }

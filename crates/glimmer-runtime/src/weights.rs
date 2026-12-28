@@ -92,6 +92,7 @@ pub struct ModelHparams {
 }
 
 pub struct ModelWeights {
+    pub files: ModelFiles,
     pub hparams: ModelHparams,
     /// Kept mmap'd in host RAM (~720 MiB Q4_K) for instant <5 us CPU embedding row lookups!
     pub gguf: GgufFile,
@@ -107,32 +108,66 @@ pub struct ModelWeights {
     pub total_vram_bytes: usize,
 }
 
-fn find_model_files(model_dir: &Path) -> Result<(PathBuf, PathBuf, PathBuf)> {
-    let mut gguf_path = None;
-    let mut exl3_dir = None;
-    let tok_dir = model_dir.join("tokenizer");
+/// The files that make up the main model. Loading and fingerprinting both use this one list, so a
+/// saved cache can't outlive a file that the fingerprint forgot about.
+#[derive(Debug, Clone)]
+pub struct ModelFiles {
+    pub gguf: PathBuf,
+    pub exl3_dir: PathBuf,
+    pub tokenizer_dir: PathBuf,
+}
 
-    for entry in std::fs::read_dir(model_dir)
-        .with_context(|| format!("failed to list model_dir {}", model_dir.display()))?
-    {
-        let entry = entry?;
-        let path = entry.path();
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if path.is_dir() && name.ends_with(".exl3") {
-            exl3_dir = Some(path);
-        } else if path.is_file()
-            && name.ends_with(".gguf")
-            && !name.contains("mmproj")
-            && !name.contains("DFlash")
-            && !name.contains("drafter")
+impl ModelFiles {
+    /// Expects one main `.gguf`, one `<name>.exl3/` directory and `tokenizer/` in `model_dir`.
+    pub fn find(model_dir: &Path) -> Result<Self> {
+        let mut ggufs = Vec::new();
+        let mut exl3_dirs = Vec::new();
+        for entry in std::fs::read_dir(model_dir)
+            .with_context(|| format!("failed to list model_dir {}", model_dir.display()))?
         {
-            gguf_path = Some(path);
+            let path = entry?.path();
+            let name = path.file_name().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
+            if path.is_dir() && name.ends_with(".exl3") {
+                exl3_dirs.push(path);
+            } else if path.is_file()
+                && name.ends_with(".gguf")
+                && !["mmproj", "dflash", "drafter"].iter().any(|k| name.contains(k))
+            {
+                ggufs.push(path);
+            }
         }
+        let only = |mut found: Vec<PathBuf>, what: &str| -> Result<PathBuf> {
+            found.sort();
+            ensure!(
+                found.len() <= 1,
+                "found {} candidates for {what} in {}: {found:?}; keep only one",
+                found.len(),
+                model_dir.display()
+            );
+            found.pop().with_context(|| format!("no {what} found in {}", model_dir.display()))
+        };
+        Ok(Self {
+            gguf: only(ggufs, "the main model .gguf")?,
+            exl3_dir: only(exl3_dirs, "the .exl3 directory")?,
+            tokenizer_dir: model_dir.join("tokenizer"),
+        })
     }
 
-    let gguf = gguf_path.with_context(|| format!("no main .gguf found in {}", model_dir.display()))?;
-    let exl3 = exl3_dir.with_context(|| format!("no .exl3 directory found in {}", model_dir.display()))?;
-    Ok((gguf, exl3, tok_dir))
+    /// Every file whose content affects the KV cache.
+    pub fn content_files(&self) -> Vec<PathBuf> {
+        let mut files = vec![
+            self.gguf.clone(),
+            self.exl3_dir.join("dense_exl3.txt"),
+            self.exl3_dir.join("dense.exl3"),
+            self.tokenizer_dir.join("vocab.json"),
+            self.tokenizer_dir.join("merges.txt"),
+        ];
+        let meta = self.tokenizer_dir.join("tokenizer.json");
+        if meta.exists() {
+            files.push(meta);
+        }
+        files
+    }
 }
 
 fn load_linear(
@@ -269,7 +304,7 @@ fn load_f32_vec_gpu(gguf: &GgufFile, name: &str, stream: &CudaStream) -> Result<
 }
 
 impl ModelWeights {
-    pub fn load(model_dir: &Path, stream: &CudaStream) -> Result<(Self, PathBuf)> {
+    pub fn load(model_dir: &Path, stream: &CudaStream) -> Result<Self> {
         Self::load_with_draft_vocab(model_dir, 0, stream)
     }
 
@@ -277,11 +312,11 @@ impl ModelWeights {
         model_dir: &Path,
         draft_vocab_req: usize,
         stream: &CudaStream,
-    ) -> Result<(Self, PathBuf)> {
+    ) -> Result<Self> {
         let t0 = Instant::now();
-        let (gguf_path, exl3_dir, tok_dir) = find_model_files(model_dir)?;
-        let gguf = GgufFile::open(&gguf_path)?;
-        let exl3 = Exl3Blob::open(&exl3_dir)?;
+        let files = ModelFiles::find(model_dir)?;
+        let gguf = GgufFile::open(&files.gguf)?;
+        let exl3 = Exl3Blob::open(&files.exl3_dir)?;
 
         let def = Glimmer15Config::DEFAULT;
         let get_u32 = |k: &str, fallback: usize| -> usize {
@@ -414,21 +449,19 @@ impl ModelWeights {
             q6k_cnt + 1
         );
 
-        Ok((
-            Self {
-                hparams,
-                gguf,
-                embd_span,
-                output_norm,
-                output_head,
-                draft_vocab,
-                perm_to_vocab,
-                vocab_to_perm,
-                layers,
-                total_vram_bytes,
-            },
-            tok_dir,
-        ))
+        Ok(Self {
+            files,
+            hparams,
+            gguf,
+            embd_span,
+            output_norm,
+            output_head,
+            draft_vocab,
+            perm_to_vocab,
+            vocab_to_perm,
+            layers,
+            total_vram_bytes,
+        })
     }
 
     #[inline]
@@ -539,5 +572,56 @@ impl ModelWeights {
             }
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn model_dir(tag: &str, files: &[&str]) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("glimmer-model-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for f in files {
+            let path = dir.join(f);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, f.as_bytes()).unwrap();
+        }
+        dir
+    }
+
+    const MODEL: &[&str] = &[
+        "Muse.gguf", "muse-DFLASH-2.gguf", "mmproj-Muse.gguf", "Muse.exl3/dense.exl3", "Muse.exl3/dense_exl3.txt",
+        "tokenizer/vocab.json", "tokenizer/merges.txt",
+    ];
+
+    #[test]
+    fn the_drafter_is_never_the_main_model() {
+        let dir = model_dir("pick", MODEL);
+        assert_eq!(ModelFiles::find(&dir).unwrap().gguf, dir.join("Muse.gguf"));
+        std::fs::write(dir.join("Other.GGUF"), b"x").unwrap();
+        let err = ModelFiles::find(&dir).unwrap_err().to_string();
+        assert!(err.contains("keep only one"), "{err}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_fingerprint_covers_every_file_the_loader_reads() {
+        let dir = model_dir("digest", MODEL);
+        let digest = |dir: &Path| {
+            let files = ModelFiles::find(dir).unwrap().content_files();
+            glimmer_core::digest::hash_files(files.iter().map(PathBuf::as_path))
+        };
+        let base = digest(&dir).unwrap();
+        for f in ["Muse.gguf", "Muse.exl3/dense.exl3", "Muse.exl3/dense_exl3.txt", "tokenizer/vocab.json"] {
+            let original = std::fs::read(dir.join(f)).unwrap();
+            std::fs::write(dir.join(f), b"changed").unwrap();
+            assert_ne!(digest(&dir).unwrap(), base, "{f}");
+            std::fs::write(dir.join(f), original).unwrap();
+        }
+        assert_eq!(digest(&dir).unwrap(), base);
+        std::fs::remove_file(dir.join("Muse.exl3/dense.exl3")).unwrap();
+        assert!(digest(&dir).is_err(), "a missing file must not be skipped");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

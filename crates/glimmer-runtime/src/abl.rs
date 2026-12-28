@@ -33,18 +33,19 @@ pub struct AblSwitch {
     pub vram_bytes: usize,
 }
 
-fn find_abl_file(model_dir: &Path) -> Option<PathBuf> {
-    let entries = std::fs::read_dir(model_dir).ok()?;
-    for entry in entries.flatten() {
-        let p = entry.path();
-        if p.is_file() {
-            let name = entry.file_name().to_string_lossy().to_lowercase();
-            if name.ends_with(".abl2") || name.ends_with(".abl3") || name.ends_with(".ablq") {
-                return Some(p);
-            }
-        }
-    }
-    None
+pub(crate) fn find_abl_file(model_dir: &Path) -> Option<PathBuf> {
+    let mut found: Vec<PathBuf> = std::fs::read_dir(model_dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            let name = p.to_string_lossy().to_lowercase();
+            p.is_file() && [".abl2", ".abl3", ".ablq"].iter().any(|ext| name.ends_with(ext))
+        })
+        .collect();
+    // Directory order is arbitrary; loading and fingerprinting must agree on the file.
+    found.sort();
+    found.into_iter().next()
 }
 
 fn read_i32_le(data: &[u8], off: &mut usize) -> Result<i32> {

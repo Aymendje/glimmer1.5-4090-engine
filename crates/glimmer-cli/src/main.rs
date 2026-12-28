@@ -1,7 +1,7 @@
 use anyhow::{ensure, Result};
 use clap::Parser;
-use glimmer_core::tokenizer::{parse_glimmer_reply, render_glimmer_chat_prompt, ChatMessage};
-use glimmer_runtime::{EngineOptions, GlimmerEngine, SampleParams};
+use glimmer_core::tokenizer::{ChatMessage, GlimmerStreamParser, ParsedGlimmerReply, StreamDelta};
+use glimmer_runtime::{DecodedImage, EngineOptions, GenerationStats, GlimmerEngine, SampleParams};
 use std::io::{self, Write};
 use std::path::PathBuf;
 
@@ -23,6 +23,10 @@ struct Args {
     /// Run built-in parity, CUDA Graph, prefill & DDR4 multi-slot KV parking verification suite
     #[arg(long)]
     parity_suite: bool,
+
+    /// Report a DFlash 2 / plain decoding difference in the parity suite instead of failing on it
+    #[arg(long)]
+    allow_parity_drift: bool,
 
     /// Single user chat message (rendered with Muse Glimmer 1.5 chat template)
     #[arg(long)]
@@ -89,47 +93,61 @@ struct Args {
     swa_q8: bool,
 }
 
+struct ChatRun {
+    reply: ParsedGlimmerReply,
+    tokens: Vec<u32>,
+    stats: GenerationStats,
+}
+
+fn user_message(text: &str) -> ChatMessage {
+    ChatMessage {
+        role: "user".to_string(),
+        content: Some(serde_json::Value::String(text.to_string())),
+        reasoning_content: None,
+        name: None,
+        tool_call_id: None,
+        tool_calls: None,
+    }
+}
+
+/// Generate a reply, using the same prompt renderer and parser as the server.
 fn run_chat(
     engine: &mut GlimmerEngine,
     slot: &str,
     messages: &[ChatMessage],
     effort: &str,
     max_tokens: usize,
-    temp: f32,
-    stream_stdout: bool,
-) -> Result<(glimmer_core::tokenizer::ParsedGlimmerReply, glimmer_runtime::GenerationStats)> {
-    let prompt_str = render_glimmer_chat_prompt(messages, None, Some(effort))?;
-    let tokens = engine.tokenizer.encode(&prompt_str, false)?;
-    let started_in_user = effort == "off" || effort == "none";
-
-    let params = SampleParams {
-        temperature: temp,
-        max_tokens,
-        ..Default::default()
-    };
-
-    let tok_arc = engine.tokenizer.clone();
-    let mut utf8_dec = glimmer_core::tokenizer::Utf8TokenDecoder::new();
-    let (gen_ids, stats) = engine.generate(slot, &tokens, &params, |tok| {
-        if stream_stdout {
-            let piece = utf8_dec.push_token(&tok_arc, tok);
-            if !piece.is_empty() {
-                print!("{piece}");
-                let _ = io::stdout().flush();
-            }
-        }
+) -> Result<ChatRun> {
+    let (tokens, _) = engine.tokenizer.encode_glimmer_chat_prompt(messages, None, Some(effort), None, false)?;
+    let params = SampleParams { temperature: 0.0, max_tokens, ..Default::default() };
+    let tokenizer = engine.tokenizer.clone();
+    let mut parser = GlimmerStreamParser::new(effort == "off" || effort == "none");
+    let (tokens, stats) = engine.generate(slot, &tokens, &params, |tok| {
+        parser.push_token_id(tok, &tokenizer);
         true
     })?;
-    if stream_stdout {
-        let tail = utf8_dec.flush();
-        if !tail.is_empty() {
-            print!("{tail}");
+    parser.flush_all();
+    Ok(ChatRun { reply: parser.finalize(), tokens, stats })
+}
+
+/// Position of the first token where two replies differ, or `None` if they are the same.
+fn first_difference(a: &[u32], b: &[u32]) -> Option<usize> {
+    let common = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+    (common < a.len().max(b.len())).then_some(common)
+}
+
+/// Print reply text as it arrives: the answer to stdout, reasoning to stderr.
+fn print_deltas(deltas: Vec<StreamDelta>) {
+    for d in deltas {
+        match d {
+            StreamDelta::Content(t) => {
+                print!("{t}");
+                let _ = io::stdout().flush();
+            }
+            StreamDelta::Reasoning(t) => eprint!("{t}"),
+            StreamDelta::ToolCall { arguments, .. } => eprint!("{arguments}"),
         }
-        println!();
     }
-    let raw = engine.tokenizer.decode(&gen_ids, false);
-    let parsed = parse_glimmer_reply(&raw, started_in_user);
-    Ok((parsed, stats))
 }
 
 fn fmt_dflash(s: &glimmer_runtime::GenerationStats) -> String {
@@ -166,17 +184,8 @@ fn main() -> Result<()> {
 
     if args.parity_suite {
         println!("\n=== [1/4] Greedy 52-Layer Parity Check ===");
-        let m1 = vec![ChatMessage {
-            role: "user".to_string(),
-            content: Some(serde_json::Value::String(
-                "What is 17 * 23? Answer with just the number.".to_string(),
-            )),
-            reasoning_content: None,
-            name: None,
-            tool_call_id: None,
-            tool_calls: None,
-        }];
-        let (r1, s1) = run_chat(&mut engine, "research", &m1, "low", 128, 0.0, false)?;
+        let m1 = vec![user_message("What is 17 * 23? Answer with just the number.")];
+        let ChatRun { reply: r1, stats: s1, .. } = run_chat(&mut engine, "research", &m1, "low", 128)?;
         println!(
             "  Prompt 1 (17*23): content={:?} | reasoning={:?}\n    prompt={} tok, gen={} tok, prefill={:.1} ms ({:.0} tok/s), decode={:.1} ms ({:.1} tok/s){}",
             r1.content.trim(),
@@ -195,17 +204,8 @@ fn main() -> Result<()> {
             r1.content
         );
 
-        let m2 = vec![ChatMessage {
-            role: "user".to_string(),
-            content: Some(serde_json::Value::String(
-                "What is the capital of France? One word.".to_string(),
-            )),
-            reasoning_content: None,
-            name: None,
-            tool_call_id: None,
-            tool_calls: None,
-        }];
-        let (r2, s2) = run_chat(&mut engine, "ha", &m2, "low", 128, 0.0, false)?;
+        let m2 = vec![user_message("What is the capital of France? One word.")];
+        let ChatRun { reply: r2, stats: s2, .. } = run_chat(&mut engine, "ha", &m2, "low", 128)?;
         println!(
             "  Prompt 2 (France): content={:?} | reasoning={:?}\n    prompt={} tok, gen={} tok, prefill={:.1} ms ({:.0} tok/s), decode={:.1} ms ({:.1} tok/s){}",
             r2.content.trim(),
@@ -226,19 +226,10 @@ fn main() -> Result<()> {
 
         if engine.dflash.is_some() {
             println!("\n=== [1b/4] Exact Lossless Parity Check: DFlash 2 vs Plain Decode (Code Generation) ===");
-            let code_msg = vec![ChatMessage {
-                role: "user".to_string(),
-                content: Some(serde_json::Value::String(
-                    "Write a clean, idiomatic Rust function implementing binary search on a sorted slice of i32 with unit tests.".to_string(),
-                )),
-                reasoning_content: None,
-                name: None,
-                tool_call_id: None,
-                tool_calls: None,
-            }];
+            let code_msg = vec![user_message("Write a clean, idiomatic Rust function implementing binary search on a sorted slice of i32 with unit tests.")];
             engine.kv.clear_active();
             engine.opts.use_dflash = true;
-            let (r_df, s_df) = run_chat(&mut engine, "code_df", &code_msg, "low", 256, 0.0, false)?;
+            let ChatRun { reply: r_df, stats: s_df, tokens: t_df } = run_chat(&mut engine, "code_df", &code_msg, "low", 256)?;
             println!(
                 "  DFlash 2: gen={} tok, decode={:.1} ms ({:.1} tok/s){}",
                 s_df.generated_tokens,
@@ -249,7 +240,7 @@ fn main() -> Result<()> {
 
             engine.kv.clear_active();
             engine.opts.use_dflash = false;
-            let (r_pl, s_pl) = run_chat(&mut engine, "code_pl", &code_msg, "low", 256, 0.0, false)?;
+            let ChatRun { reply: r_pl, stats: s_pl, tokens: t_pl } = run_chat(&mut engine, "code_pl", &code_msg, "low", 256)?;
             engine.opts.use_dflash = !args.no_dflash;
             println!(
                 "  Plain   : gen={} tok, decode={:.1} ms ({:.1} tok/s) | speedup = {:.2}x",
@@ -258,37 +249,34 @@ fn main() -> Result<()> {
                 s_pl.decode_tok_s(),
                 s_df.decode_tok_s() / s_pl.decode_tok_s().max(1e-6)
             );
-            let common_chars = r_df
-                .content
-                .chars()
-                .zip(r_pl.content.chars())
-                .take_while(|(a, b)| a == b)
-                .count();
             ensure!(
-                r_df.content.contains("fn binary_search") && common_chars >= 64,
-                "DFLASH 2 CODE PARITY FAIL (common_chars={common_chars})!\nDFlash: {:?}\nPlain : {:?}",
-                r_df.content,
-                r_pl.content
+                r_df.content.contains("fn binary_search"),
+                "DFLASH 2 CODE FAIL: no binary_search in {:?}",
+                r_df.content
             );
-            println!(
-                "  -> Verified coherent Rust binary_search + exact prefix agreement ({common_chars} chars; exact={})!",
-                r_df.content == r_pl.content
-            );
+            match first_difference(&t_df, &t_pl) {
+                None => println!("  -> Identical: all {} tokens match plain decoding", t_pl.len()),
+                Some(at) => {
+                    let report = format!(
+                        "token {at} of {} differs (DFlash 2 {:?}, plain {:?})\nDFlash: {:?}\nPlain : {:?}",
+                        t_pl.len(),
+                        t_df.get(at),
+                        t_pl.get(at),
+                        r_df.content,
+                        r_pl.content
+                    );
+                    ensure!(args.allow_parity_drift, "DFLASH 2 PARITY FAIL: {report}");
+                    println!("  -> WARNING (--allow-parity-drift): {report}");
+                }
+            }
         }
 
         println!("\n=== [2/4] Long-Prompt Prefill (2,048 tokens) + Sustained Decode ===");
         let filler = "The quick brown fox jumps over the lazy dog in a quiet autumn meadow. ".repeat(120);
-        let long_msg = vec![ChatMessage {
-            role: "user".to_string(),
-            content: Some(serde_json::Value::String(format!(
+        let long_msg = vec![user_message(&format!(
                 "Remember the secret project codename: OBSIDIAN-742.\n\n{filler}\n\nNow write a 2-sentence summary confirming the exact secret project codename."
-            ))),
-            reasoning_content: None,
-            name: None,
-            tool_call_id: None,
-            tool_calls: None,
-        }];
-        let (r3, s3) = run_chat(&mut engine, "research", &long_msg, "low", 192, 0.0, false)?;
+            ))];
+        let ChatRun { reply: r3, stats: s3, .. } = run_chat(&mut engine, "research", &long_msg, "low", 192)?;
         println!(
             "  Long NIAH reply: content={:?}\n    prompt={} tok (cached={}), gen={} tok, prefill={:.1} ms ({:.0} tok/s), decode={:.1} ms ({:.1} tok/s){}",
             r3.content.trim(),
@@ -308,7 +296,7 @@ fn main() -> Result<()> {
         );
 
         println!("\n=== [3/4] Multi-Slot DDR4 KV Parking (Research -> Home Assistant -> Research Restore!) ===");
-        let (r_ha, s_ha) = run_chat(&mut engine, "ha", &m2, "low", 96, 0.0, false)?;
+        let ChatRun { reply: r_ha, stats: s_ha, .. } = run_chat(&mut engine, "ha", &m2, "low", 96)?;
         println!(
             "  HA turn (parked research to DDR4 in {:.2} ms): content={:?} | decode={:.1} tok/s",
             s_ha.park_ms,
@@ -326,17 +314,8 @@ fn main() -> Result<()> {
             tool_call_id: None,
             tool_calls: None,
         });
-        followup.push(ChatMessage {
-            role: "user".to_string(),
-            content: Some(serde_json::Value::String(
-                "Repeat just the secret codename again.".to_string(),
-            )),
-            reasoning_content: None,
-            name: None,
-            tool_call_id: None,
-            tool_calls: None,
-        });
-        let (r4, s4) = run_chat(&mut engine, "research", &followup, "low", 192, 0.0, false)?;
+        followup.push(user_message("Repeat just the secret codename again."));
+        let ChatRun { reply: r4, stats: s4, .. } = run_chat(&mut engine, "research", &followup, "low", 192)?;
         println!(
             "  Research follow-up (restored from DDR4 in {:.2} ms, cached {}/{} tokens!): content={:?} | reasoning={:?}",
             s4.restore_ms,
@@ -363,17 +342,10 @@ fn main() -> Result<()> {
         // ~17 tokens per repeat
         let reps = (target_toks / 17).max(100);
         let filler = unit.repeat(reps);
-        let msgs = vec![ChatMessage {
-            role: "user".to_string(),
-            content: Some(serde_json::Value::String(format!(
+        let msgs = vec![user_message(&format!(
                 "Memorize this exact archival code: QUARTZ-8841.\n\n{filler}\n\nWhat is the exact archival code from the very beginning of this message? Answer with only the code."
-            ))),
-            reasoning_content: None,
-            name: None,
-            tool_call_id: None,
-            tool_calls: None,
-        }];
-        let (r, s) = run_chat(&mut engine, "long_ctx", &msgs, "low", 192, 0.0, false)?;
+            ))];
+        let ChatRun { reply: r, stats: s, .. } = run_chat(&mut engine, "long_ctx", &msgs, "low", 192)?;
         println!(
             "  Long-ctx NIAH ({} prompt tokens): content={:?}\n    prefill={:.1} ms ({:.0} tok/s) | decode ({} tok)={:.1} ms ({:.1} tok/s){}",
             s.prompt_tokens,
@@ -402,7 +374,7 @@ fn main() -> Result<()> {
 
         for img_path in &args.image {
             let bytes = std::fs::read(img_path)?;
-            let chunk = engine.encode_image_bytes(&bytes)?;
+            let chunk = engine.encode_image(&DecodedImage::decode(&bytes)?)?;
             media_chunks.push(chunk);
             parts.push(serde_json::json!({"type": "image"}));
         }
@@ -434,8 +406,8 @@ fn main() -> Result<()> {
             tool_call_id: None,
             tool_calls: None,
         }];
-        let prompt_str = render_glimmer_chat_prompt(&msgs, None, Some(&args.reasoning_effort))?;
-        let raw_tokens = engine.tokenizer.encode(&prompt_str, false)?;
+        let effort = args.reasoning_effort.as_str();
+        let (raw_tokens, _) = engine.tokenizer.encode_glimmer_chat_prompt(&msgs, None, Some(effort), None, false)?;
         let (tokens, vision_map) = GlimmerEngine::expand_multimodal_tokens(&raw_tokens, &media_chunks)?;
         let params = SampleParams {
             temperature: args.temperature,
@@ -443,25 +415,18 @@ fn main() -> Result<()> {
             ..Default::default()
         };
         let tok_arc = engine.tokenizer.clone();
-        let mut utf8_dec = glimmer_core::tokenizer::Utf8TokenDecoder::new();
+        let mut parser = GlimmerStreamParser::new(effort == "off" || effort == "none");
         let (_gen_ids, stats) = engine.generate_multimodal(
             "cli",
             &tokens,
             if vision_map.is_empty() { None } else { Some(&vision_map) },
             &params,
             |tok| {
-                let piece = utf8_dec.push_token(&tok_arc, tok);
-                if !piece.is_empty() {
-                    print!("{piece}");
-                    let _ = io::stdout().flush();
-                }
+                print_deltas(parser.push_token_id(tok, &tok_arc));
                 true
             },
         )?;
-        let tail = utf8_dec.flush();
-        if !tail.is_empty() {
-            print!("{tail}");
-        }
+        print_deltas(parser.flush_all());
         println!();
         eprintln!(
             "\n[stats] prompt={} (cached={}) prefill={:.1}ms ({:.0} tok/s) | gen={} decode={:.1}ms ({:.1} tok/s){}",
@@ -477,4 +442,17 @@ fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_reply_that_stops_early_is_a_difference() {
+        assert_eq!(first_difference(&[1, 2, 3], &[1, 2, 3]), None);
+        assert_eq!(first_difference(&[1, 2, 3], &[1, 9, 3]), Some(1));
+        assert_eq!(first_difference(&[1, 2], &[1, 2, 3]), Some(2));
+        assert_eq!(first_difference(&[], &[]), None);
+    }
 }

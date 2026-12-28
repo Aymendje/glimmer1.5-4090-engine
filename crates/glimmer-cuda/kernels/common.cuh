@@ -17,6 +17,7 @@
         if (_err != cudaSuccess) {                                                              \
             std::fprintf(stderr, "CUDA error %s:%d: %s\n", __FILE__, __LINE__,                  \
                          cudaGetErrorString(_err));                                             \
+            cudaGetLastError(); /* reported here, so don't report it again at the next sync */  \
             return -1;                                                                          \
         }                                                                                       \
     } while (0)
@@ -116,6 +117,23 @@ __device__ __forceinline__ float warp_reduce_max(float v) {
         v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, offset));
     }
     return v;
+}
+
+/// Angle of rotary pair `i` (0..63) at token `pos`, reduced to [0, 2*pi).
+/// A float holds the angle itself to only 0.008 rad at 131K tokens and 0.06 rad near 1M. Counting whole
+/// turns in double precision and dropping them keeps the result exact to float precision at any position.
+/// `step` is `rope_base^(-1/64)`, from `rope_step`.
+__host__ __device__ __forceinline__ float rope_angle(int pos, int i, double step) {
+    double freq = 1.0;
+    for (double p = step; i != 0; i >>= 1, p *= p) {
+        if (i & 1) freq *= p;
+    }
+    double turns = static_cast<double>(pos) * freq * 0.15915494309189535; // 1 / (2*pi)
+    return static_cast<float>((turns - floor(turns)) * 6.283185307179586);
+}
+
+inline double rope_step(float rope_base) {
+    return std::pow(static_cast<double>(rope_base), -1.0 / 64.0);
 }
 
 /// 100 MiB L2 cache flusher (> AD102's 72 MiB L2) so single-matrix timings reflect true cold-DRAM latency.

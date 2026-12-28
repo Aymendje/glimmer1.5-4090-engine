@@ -1,17 +1,18 @@
 use anyhow::{bail, Context, Result};
 use base64::Engine as _;
-use glimmer_core::json_fsm::SchemaNode;
+use glimmer_core::json_schema::CompiledSchema;
 use glimmer_core::tokenizer::{
-    extract_tool_param_types, strip_json_markdown_fence, ChatMessage, GlimmerStreamParser,
-    GlimmerTokenizer, ParsedGlimmerReply, StreamDelta, EOS_ID, EOT_ID,
+    extract_tool_param_types, ChatMessage, GlimmerStreamParser, GlimmerTokenizer,
+    ParsedGlimmerReply, StreamDelta, EOS_ID, EOT_ID,
 };
+use glimmer_runtime::external::{run_tool, Limits};
 use glimmer_runtime::{
     extract_and_transcribe_video_audio, extract_office_document_text, extract_video_frames_cpu,
-    hash_bytes_128, init_rng_state, transcribe_audio_bytes, EncodedMediaChunk,
+    hash_bytes_128, init_rng_state, transcribe_audio_bytes, DecodedImage, EncodedMediaChunk,
     ExtractedVideoFrames, GenerationStats, GlimmerEngine, GlimmerVisionEncoder, JsonChannelGuard,
-    MediaSpanIdentity, OffloadedBuf, PagedKvPool, PdfPageContent, PdfPageRaw, SampleParams,
-    SamplingGuards, TokenLogprob, ToolCallChannelGuard, VisionEmbeddingMap, MAX_DFLASH_SLOTS,
-    PAGE_SIZE,
+    MediaControl, MediaSpanIdentity, OffloadedBuf, PagedKvPool, PdfPageContent, PdfPageRaw,
+    SampleParams, SamplingGuards, TokenLogprob, ToolCallChannelGuard, VisionEmbeddingMap,
+    MAX_DFLASH_SLOTS, PAGE_SIZE,
 };
 use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
@@ -109,8 +110,8 @@ pub enum JobEvent {
     Finished {
         parsed: ParsedGlimmerReply,
         stats: GenerationStats,
-        hit_stop: bool,
-        streamed_tool_calls: bool,
+        /// OpenAI `finish_reason`.
+        finish_reason: &'static str,
         logprobs: Option<Vec<TokenLogprob>>,
     },
     Error(String),
@@ -120,7 +121,7 @@ pub enum JobEvent {
 /// so HTTP fetches, PDF rasterization, video `ffmpeg` extraction, Office unzip, and audio STT never
 /// stall active text SSE ITL!
 pub enum PreprocessedMedia {
-    ImageBytes(Vec<u8>),
+    Image(DecodedImage),
     Pdf {
         pdf_hash: u128,
         max_pages: usize,
@@ -164,9 +165,8 @@ pub struct JobRequest {
     pub require_tool_call: bool,
     pub params: SampleParams,
     pub logit_bias: Option<HashMap<u32, f32>>,
-    pub json_schema: Option<Arc<SchemaNode>>,
+    pub json_schema: Option<Arc<CompiledSchema>>,
     pub stop_sequences: Vec<String>,
-    pub is_json_mode: bool,
     pub started_in_user: bool,
     pub pre_encoded_chunks: Vec<EncodedMediaChunk>,
     pub preprocessed_media: Vec<PreprocessedMedia>,
@@ -200,16 +200,10 @@ pub struct SchedulerConfig {
     pub video_max_frames: usize,
     pub video_fps: f32,
     pub video_scene_threshold: f32,
-    pub pdf_max_pages: usize,
-    pub pdf_dpi: u32,
-    pub stt_url: String,
-    pub stt_api_key: Option<String>,
-    pub stt_model: String,
-    pub stt_language: String,
+    pub stt_enabled: bool,
     pub slot_snapshot_dir: Option<PathBuf>,
     pub paused_ddr4_budget_bytes: usize,
     pub adaptive_spec: bool,
-    pub allow_private_media_urls: bool,
 }
 
 pub struct SchedulerHandle {
@@ -228,6 +222,10 @@ struct PreparedJob {
     sys_snap_pos: usize,
     vision_map: VisionEmbeddingMap,
     media_spans: Vec<MediaSpanIdentity>,
+    /// A shared prefix of this job could not be prewarmed; admit it normally.
+    skip_prewarm: bool,
+    /// Pages that were available when this job last failed to fit. Retry once there are more.
+    blocked_at: Option<usize>,
 }
 
 struct ActiveJob {
@@ -265,6 +263,12 @@ struct ActiveJob {
     dflash_slot: Option<usize>,
     /// True if `dflash_slot` drafter ring is populated & synced for this job's KV prefix.
     dflash_synced: bool,
+    /// A prompt chunk was prefilled without being recorded for the drafter.
+    taps_gap: bool,
+    /// The model ended the reply itself, or a stop sequence matched.
+    ended: bool,
+    /// Set if the reply must be reported as an error instead of a result.
+    failure: Option<String>,
     /// Adaptive speculation rolling telemetry (`v2.10.0`)
     spec_ema_tok_per_step: f32,
     spec_steps_seen: usize,
@@ -285,6 +289,38 @@ struct PausedJob {
     paused_at: Instant,
 }
 
+/// A prefix shared by several queued requests, being prefilled once for all of them. It advances one
+/// chunk per scheduler tick, so running streams keep going.
+struct Prewarm {
+    tokens: Vec<u32>,
+    media_spans: Vec<MediaSpanIdentity>,
+    vision_map: VisionEmbeddingMap,
+    swa_slot: usize,
+    block_table: Vec<i32>,
+    /// Tokens already in the cache.
+    pos: usize,
+    swa_earliest_valid: usize,
+    abl_on: bool,
+    started: Instant,
+}
+
+impl Prewarm {
+    /// Whether `job` is waiting for this prefix.
+    fn serves(&self, job: &PreparedJob) -> bool {
+        let n = self.tokens.len();
+        !job.skip_prewarm
+            && job.prompt_tokens.len() > n
+            && job.prompt_tokens[..n] == self.tokens[..]
+            && spans_before(&job.media_spans, n) == self.media_spans
+    }
+}
+
+/// Media that starts before token `end`. This must match how the page pool identifies a prefix: media
+/// crossing the boundary counts, because its first tokens are inside.
+fn spans_before(spans: &[MediaSpanIdentity], end: usize) -> Vec<MediaSpanIdentity> {
+    spans.iter().copied().filter(|s| s.start_pos < end).collect()
+}
+
 const MAX_MEDIA_BYTES: usize = 104_857_600; // 100 MiB hard cap
 const MAX_MEDIA_REDIRECTS: usize = 5;
 
@@ -299,6 +335,8 @@ fn is_forbidden_media_ip(ip: std::net::IpAddr) -> bool {
                 || v4.is_broadcast()
                 || v4.is_multicast()
                 || v4.is_documentation()
+                || (o[0] == 192 && o[1] == 0 && o[2] == 0) // 192.0.0.0/24 protocol assignments
+                || (o[0] == 192 && o[1] == 88 && o[2] == 99) // 192.88.99.0/24 6to4 relays
                 || o[0] == 0 // 0.0.0.0/8 "this network"
                 || (o[0] == 100 && (o[1] & 0xC0) == 64) // 100.64.0.0/10 CGNAT / Tailscale
                 || (o[0] == 198 && (o[1] == 18 || o[1] == 19)) // 198.18.0.0/15 benchmark
@@ -309,15 +347,21 @@ fn is_forbidden_media_ip(ip: std::net::IpAddr) -> bool {
                 return is_forbidden_media_ip(std::net::IpAddr::V4(v4));
             }
             let segs = v6.segments();
-            // IPv4-compatible deprecated ::a.b.c.d
-            if segs[0..6] == [0, 0, 0, 0, 0, 0] && (segs[6] != 0 || segs[7] > 1) {
-                let v4 = std::net::Ipv4Addr::new(
-                    (segs[6] >> 8) as u8,
-                    (segs[6] & 0xff) as u8,
-                    (segs[7] >> 8) as u8,
-                    (segs[7] & 0xff) as u8,
-                );
-                return is_forbidden_media_ip(std::net::IpAddr::V4(v4));
+            let embedded = |hi: u16, lo: u16| {
+                let v4 = std::net::Ipv4Addr::from(u32::from(hi) << 16 | u32::from(lo));
+                is_forbidden_media_ip(std::net::IpAddr::V4(v4))
+            };
+            match segs {
+                // Deprecated IPv4-compatible ::a.b.c.d
+                [0, 0, 0, 0, 0, 0, hi, lo] if hi != 0 || lo > 1 => return embedded(hi, lo),
+                // NAT64 64:ff9b::a.b.c.d, and its local-use range
+                [0x64, 0xff9b, 0, 0, 0, 0, hi, lo] => return embedded(hi, lo),
+                [0x64, 0xff9b, 1, ..] => return true,
+                // 6to4 2002:a.b.c.d::/48
+                [0x2002, hi, lo, ..] => return embedded(hi, lo),
+                // Teredo 2001::/32 and documentation 2001:db8::/32
+                [0x2001, 0, ..] | [0x2001, 0xdb8, ..] => return true,
+                _ => {}
             }
             v6.is_loopback()
                 || v6.is_unspecified()
@@ -418,11 +462,41 @@ fn resolve_redirect_url(origin: &str, current_url: &str, location: &str) -> Resu
     if loc.contains("://") {
         bail!("blocked media redirect to unsupported scheme");
     }
-    let base = current_url.rsplit_once('/').map(|(b, _)| b).unwrap_or(origin);
-    Ok(format!("{base}/{loc}"))
+    // The rest is relative to the current path, without its query.
+    let path = current_url.strip_prefix(origin).unwrap_or("");
+    let path = &path[..path.find(['?', '#']).unwrap_or(path.len())];
+    if loc.starts_with('?') {
+        return Ok(format!("{origin}{path}{loc}"));
+    }
+    let dir = path.rsplit_once('/').map_or("", |(dir, _)| dir);
+    Ok(format!("{origin}{dir}/{loc}"))
 }
 
-fn fetch_media_bytes(url: &str, allow_private: bool) -> Result<Vec<u8>> {
+/// Command that fetches exactly `url`, from exactly the address that was checked.
+fn curl_fetch_command(
+    url: &str,
+    resolve: Option<&str>,
+    headers: &std::path::Path,
+    body: &std::path::Path,
+) -> Command {
+    let mut cmd = Command::new("curl");
+    // `-q` must come first. It skips ~/.curlrc, which, like proxy variables, could send the request
+    // somewhere else than the address that was checked. `-g` stops curl from expanding `[1-100]`.
+    cmd.args(["-q", "-g", "--noproxy", "*", "-sS", "--max-redirs", "0", "--proto", "=http,https"])
+        .args(["--max-time", "30", "--max-filesize", &MAX_MEDIA_BYTES.to_string()])
+        .arg("-D")
+        .arg(headers)
+        .arg("-o")
+        .arg(body)
+        .args(["-w", "%{http_code}"]);
+    if let Some(r) = resolve {
+        cmd.args(["--resolve", r]);
+    }
+    cmd.arg("--").arg(url);
+    cmd
+}
+
+fn fetch_media_bytes(url: &str, allow_private: bool, cancel: &AtomicBool) -> Result<Vec<u8>> {
     if let Some(rest) = url.strip_prefix("data:") {
         let (_meta, b64) = rest.split_once(',').context("invalid data: URI")?;
         let cleaned: String = b64.chars().filter(|c| !c.is_whitespace()).collect();
@@ -457,41 +531,15 @@ fn fetch_media_bytes(url: &str, allow_private: bool) -> Result<Vec<u8>> {
         for _hop in 0..=MAX_MEDIA_REDIRECTS {
             let (host, port, pinned_ip, origin) =
                 validate_and_resolve_http_url(&current_url, allow_private)?;
-            let mut cmd = Command::new("curl");
-            cmd.args([
-                "-sS",
-                "--max-redirs",
-                "0",
-                "--proto",
-                "=http,https",
-                "--max-time",
-                "30",
-                "--max-filesize",
-                "104857600",
-                "-D",
-            ]);
-            cmd.arg(&hdr_path);
-            cmd.args(["-o"]);
-            cmd.arg(&body_path);
-            cmd.args(["-w", "%{http_code}"]);
             // Pin DNS resolution for hostnames to eliminate DNS-rebinding TOCTOU between check and fetch.
-            if host.parse::<std::net::IpAddr>().is_err() {
-                let ip_fmt = match pinned_ip {
-                    std::net::IpAddr::V4(v4) => v4.to_string(),
-                    std::net::IpAddr::V6(v6) => format!("[{v6}]"),
-                };
-                cmd.args(["--resolve", &format!("{host}:{port}:{ip_fmt}")]);
-            }
-            cmd.arg("--").arg(&current_url);
-
-            let out = cmd.output().context("failed to execute curl to fetch media URL")?;
-            if !out.status.success() {
-                bail!("failed to fetch media URL: {}", String::from_utf8_lossy(&out.stderr));
-            }
-            let status_code: u16 = String::from_utf8_lossy(&out.stdout)
-                .trim()
-                .parse()
-                .unwrap_or(0);
+            let resolve = host.parse::<std::net::IpAddr>().is_err().then(|| match pinned_ip {
+                std::net::IpAddr::V4(v4) => format!("{host}:{port}:{v4}"),
+                std::net::IpAddr::V6(v6) => format!("{host}:{port}:[{v6}]"),
+            });
+            let mut cmd = curl_fetch_command(&current_url, resolve.as_deref(), &hdr_path, &body_path);
+            let limits = Limits { cancel: Some(cancel), ..Limits::new(35, 1024) };
+            let out = run_tool(&mut cmd, None, &limits)?.require_success("invalid media URL: failed to fetch it")?;
+            let status_code: u16 = String::from_utf8_lossy(&out).trim().parse().unwrap_or(0);
             if matches!(status_code, 301 | 302 | 303 | 307 | 308) {
                 let hdrs = std::fs::read_to_string(&hdr_path).unwrap_or_default();
                 let loc = hdrs
@@ -509,13 +557,13 @@ fn fetch_media_bytes(url: &str, allow_private: bool) -> Result<Vec<u8>> {
                 continue;
             }
             if !(200..=299).contains(&status_code) {
-                bail!("failed to fetch media URL: HTTP {status_code}");
+                bail!("invalid media URL: the server answered HTTP {status_code}");
             }
-            let bytes = std::fs::read(&body_path).context("failed to read fetched media body")?;
-            if bytes.len() > MAX_MEDIA_BYTES {
+            let size = std::fs::metadata(&body_path).map_or(0, |m| m.len());
+            if size > MAX_MEDIA_BYTES as u64 {
                 bail!("fetched media payload exceeds max size ({MAX_MEDIA_BYTES} bytes)");
             }
-            return Ok(bytes);
+            return std::fs::read(&body_path).context("failed to read fetched media body");
         }
         bail!("media URL exceeded maximum redirect hops ({MAX_MEDIA_REDIRECTS})")
     }
@@ -629,7 +677,7 @@ fn preprocess_messages_blocking(
                     "image" | "input_image" | "image_url" | "file" | "input_file" | "pdf_url" | "document" => {
                         let url = extract_media_url(part).context("missing media URL in image/file part")?;
                         let hint = extract_filename_hint(part, &url);
-                        let bytes = fetch_media_bytes(&url, cfg.allow_private_media_urls)?;
+                        let bytes = fetch_media_bytes(&url, cfg.allow_private_media_urls, cancel)?;
                         let is_pdf = url.starts_with("data:application/pdf")
                             || ptype == "pdf_url"
                             || hint.to_lowercase().ends_with(".pdf")
@@ -674,7 +722,7 @@ fn preprocess_messages_blocking(
                             }));
                         } else {
                             let idx = media_out.len();
-                            media_out.push(PreprocessedMedia::ImageBytes(bytes));
+                            media_out.push(PreprocessedMedia::Image(DecodedImage::decode(&bytes)?));
                             new_parts.push(serde_json::json!({
                                 "type": "preprocessed_media",
                                 "index": idx
@@ -682,38 +730,21 @@ fn preprocess_messages_blocking(
                         }
                     }
                     "audio" | "input_audio" | "audio_url" => {
-                        let (bytes, ext_hint) = if let Some(ia) = part.get("input_audio") {
+                        let bytes = if let Some(ia) = part.get("input_audio") {
                             let b64 = ia
                                 .get("data")
                                 .and_then(|v| v.as_str())
                                 .context("missing input_audio.data")?;
-                            let fmt = ia.get("format").and_then(|v| v.as_str()).unwrap_or("wav");
                             let cleaned: String = b64.chars().filter(|c| !c.is_whitespace()).collect();
-                            let decoded = base64::engine::general_purpose::STANDARD
+                            base64::engine::general_purpose::STANDARD
                                 .decode(cleaned)
-                                .context("invalid base64 input_audio.data")?;
-                            (decoded, fmt.to_string())
+                                .context("invalid base64 input_audio.data")?
                         } else {
                             let url = extract_media_url(part).context("missing audio_url in audio part")?;
-                            let hint = extract_filename_hint(part, &url);
-                            let ext = if hint.contains("mp3") || hint.contains("mpeg") {
-                                "mp3"
-                            } else if hint.contains("ogg") || hint.contains("opus") {
-                                "ogg"
-                            } else if hint.contains("m4a") || hint.contains("mp4") {
-                                "m4a"
-                            } else if hint.contains("flac") {
-                                "flac"
-                            } else if hint.contains("webm") {
-                                "webm"
-                            } else {
-                                "wav"
-                            };
-                            (fetch_media_bytes(&url, cfg.allow_private_media_urls)?, ext.to_string())
+                            fetch_media_bytes(&url, cfg.allow_private_media_urls, cancel)?
                         };
                         let transcript = transcribe_audio_bytes(
                             &bytes,
-                            &ext_hint,
                             &cfg.stt_url,
                             cfg.stt_api_key.as_deref(),
                             &cfg.stt_model,
@@ -726,7 +757,7 @@ fn preprocess_messages_blocking(
                     }
                     "video" | "input_video" | "video_url" => {
                         let url = extract_media_url(part).context("missing video_url.url in video part")?;
-                        let bytes = fetch_media_bytes(&url, cfg.allow_private_media_urls)?;
+                        let bytes = fetch_media_bytes(&url, cfg.allow_private_media_urls, cancel)?;
                         let video_hash = hash_bytes_128(&bytes);
                         if cancel.load(Ordering::Relaxed) {
                             bail!("request cancelled during video download");
@@ -739,6 +770,7 @@ fn preprocess_messages_blocking(
                             cfg.video_scene_threshold,
                             cfg.video_patch_hw,
                             cfg.video_max_frame_tokens,
+                            Some(cancel),
                         )?;
                         let transcript = if !cfg.stt_url.is_empty() {
                             match extract_and_transcribe_video_audio(
@@ -892,6 +924,7 @@ fn prepare_multimodal_prompt(
     eng: &mut GlimmerEngine,
     req: &mut JobRequest,
     cfg: &SchedulerConfig,
+    on_progress: &dyn Fn(),
 ) -> Result<(Vec<u32>, usize, VisionEmbeddingMap, Vec<MediaSpanIdentity>)> {
     // Fast path (Opt 5.4): already tokenized off-thread on an async CPU worker!
     if let Some((raw_tokens, sys_end_tok)) = req.pre_tokenized.take() {
@@ -906,6 +939,7 @@ fn prepare_multimodal_prompt(
         .drain(..)
         .map(Some)
         .collect();
+    let ctl = MediaControl { cancel: Some(&req.cancel), on_progress: Some(on_progress) };
 
     for msg in &req.messages {
         let mut m = msg.clone();
@@ -927,8 +961,9 @@ fn prepare_multimodal_prompt(
                             .and_then(|o| o.take())
                             .context("preprocessed_media index out of bounds or already consumed")?;
                         match item {
-                            PreprocessedMedia::ImageBytes(bytes) => {
-                                chunks.push(eng.encode_image_bytes(&bytes)?);
+                            PreprocessedMedia::Image(img) => {
+                                on_progress();
+                                chunks.push(eng.encode_image(&img)?);
                                 new_parts.push(serde_json::json!({"type": "image"}));
                             }
                             PreprocessedMedia::Pdf { pdf_hash, max_pages, dpi, pages: raw_pages } => {
@@ -937,7 +972,7 @@ fn prepare_multimodal_prompt(
                                     max_pages,
                                     dpi,
                                     raw_pages,
-                                    Some(&req.cancel),
+                                    &ctl,
                                 )?;
                                 for pg in pages {
                                     match pg {
@@ -965,7 +1000,7 @@ fn prepare_multimodal_prompt(
                                     cfg.video_fps,
                                     cfg.video_scene_threshold,
                                     &extracted,
-                                    Some(&req.cancel),
+                                    &ctl,
                                 )?;
                                 let n = vchunks.len();
                                 for (ci, vc) in vchunks.into_iter().enumerate() {
@@ -1024,149 +1059,6 @@ fn prepare_multimodal_prompt(
                             "time": time_str
                         }));
                     }
-                    "image" | "input_image" | "image_url" | "file" | "input_file" | "pdf_url" | "document" => {
-                        let url = extract_media_url(part).context("missing media URL in image/file part")?;
-                        let hint = extract_filename_hint(part, &url);
-                        let bytes = fetch_media_bytes(&url, cfg.allow_private_media_urls)?;
-                        let is_pdf = url.starts_with("data:application/pdf")
-                            || ptype == "pdf_url"
-                            || hint.to_lowercase().ends_with(".pdf")
-                            || bytes.starts_with(b"%PDF-");
-                        if is_pdf {
-                            let pages = eng.encode_pdf_hybrid_bytes(&bytes, cfg.pdf_max_pages, cfg.pdf_dpi)?;
-                            for pg in pages {
-                                match pg {
-                                    PdfPageContent::DigitalText { page, text } => {
-                                        new_parts.push(serde_json::json!({
-                                            "type": "text",
-                                            "text": format!("\n[PDF Page {page} (digital text)]\n{text}\n")
-                                        }));
-                                    }
-                                    PdfPageContent::EncodedImage { page, chunk } => {
-                                        new_parts.push(serde_json::json!({
-                                            "type": "text",
-                                            "text": format!("\n[PDF Page {page}]\n")
-                                        }));
-                                        new_parts.push(serde_json::json!({"type": "image"}));
-                                        chunks.push(chunk);
-                                    }
-                                }
-                            }
-                        } else if (ptype == "file" || ptype == "input_file" || ptype == "document")
-                            && is_office_or_text_doc(&bytes, &hint)
-                        {
-                            let extracted = extract_office_document_text(&bytes, &hint)?;
-                            let label = if hint.len() <= 80 && !hint.starts_with("data:") {
-                                hint
-                            } else {
-                                "attachment".to_string()
-                            };
-                            new_parts.push(serde_json::json!({
-                                "type": "text",
-                                "text": format!("\n[Document: {label}]\n{extracted}\n")
-                            }));
-                        } else {
-                            chunks.push(eng.encode_image_bytes(&bytes)?);
-                            new_parts.push(serde_json::json!({"type": "image"}));
-                        }
-                    }
-                    "audio" | "input_audio" | "audio_url" => {
-                        let (bytes, ext_hint) = if let Some(ia) = part.get("input_audio") {
-                            let b64 = ia
-                                .get("data")
-                                .and_then(|v| v.as_str())
-                                .context("missing input_audio.data")?;
-                            let fmt = ia.get("format").and_then(|v| v.as_str()).unwrap_or("wav");
-                            let cleaned: String = b64.chars().filter(|c| !c.is_whitespace()).collect();
-                            let decoded = base64::engine::general_purpose::STANDARD
-                                .decode(cleaned)
-                                .context("invalid base64 input_audio.data")?;
-                            (decoded, fmt.to_string())
-                        } else {
-                            let url = extract_media_url(part).context("missing audio_url in audio part")?;
-                            let hint = extract_filename_hint(part, &url);
-                            let ext = if hint.contains("mp3") || hint.contains("mpeg") {
-                                "mp3"
-                            } else if hint.contains("ogg") || hint.contains("opus") {
-                                "ogg"
-                            } else if hint.contains("m4a") || hint.contains("mp4") {
-                                "m4a"
-                            } else if hint.contains("flac") {
-                                "flac"
-                            } else if hint.contains("webm") {
-                                "webm"
-                            } else {
-                                "wav"
-                            };
-                            (fetch_media_bytes(&url, cfg.allow_private_media_urls)?, ext.to_string())
-                        };
-                        let transcript = transcribe_audio_bytes(
-                            &bytes,
-                            &ext_hint,
-                            &cfg.stt_url,
-                            cfg.stt_api_key.as_deref(),
-                            &cfg.stt_model,
-                            &cfg.stt_language,
-                        )?;
-                        new_parts.push(serde_json::json!({
-                            "type": "text",
-                            "text": format!("\n[Audio Transcript]\n{transcript}\n")
-                        }));
-                    }
-                    "video" | "input_video" | "video_url" => {
-                        let url = extract_media_url(part).context("missing video_url.url in video part")?;
-                        let bytes = fetch_media_bytes(&url, cfg.allow_private_media_urls)?;
-                        // Overlap video audio-track STT on CPU/network IN PARALLEL with GPU 50L ViT frame encoding!
-                        let stt_handle = if !cfg.stt_url.is_empty() {
-                            let b_clone = bytes.clone();
-                            let s_url = cfg.stt_url.clone();
-                            let s_key = cfg.stt_api_key.clone();
-                            let s_mod = cfg.stt_model.clone();
-                            let s_lang = cfg.stt_language.clone();
-                            Some(std::thread::spawn(move || {
-                                extract_and_transcribe_video_audio(
-                                    &b_clone,
-                                    &s_url,
-                                    s_key.as_deref(),
-                                    &s_mod,
-                                    &s_lang,
-                                )
-                            }))
-                        } else {
-                            None
-                        };
-                        let vchunks = eng.encode_video_bytes(
-                            &bytes,
-                            cfg.video_max_frames,
-                            cfg.video_fps,
-                            cfg.video_scene_threshold,
-                        )?;
-                        let n = vchunks.len();
-                        for (ci, vc) in vchunks.into_iter().enumerate() {
-                            new_parts.push(serde_json::json!({
-                                "type": "video",
-                                "chunk": ci,
-                                "chunks": n,
-                                "time": format!("{:.1}", vc.time_s)
-                            }));
-                            chunks.push(vc);
-                        }
-                        if let Some(h) = stt_handle {
-                            match h.join() {
-                                Ok(Ok(Some(transcript))) => {
-                                    new_parts.push(serde_json::json!({
-                                        "type": "text",
-                                        "text": format!("\n[Video Audio Transcript]\n{transcript}\n")
-                                    }));
-                                }
-                                Ok(Ok(None)) => {}
-                                Ok(Err(e)) => {
-                                    eprintln!("[glimmer-audio] Video audio STT skipped (visual frames intact): {e}");
-                                }
-                                Err(_) => {}
-                            }
-                        }
-                    }
                     _ => new_parts.push(part.clone()),
                 }
             }
@@ -1210,7 +1102,7 @@ fn snapshot_health(
     HealthSnapshot {
         status: "ok",
         loaded: true,
-        engine: "glimmer1.5-4090-engine-v2.15.0",
+        engine: concat!("glimmer1.5-4090-engine-v", env!("CARGO_PKG_VERSION")),
         model: cfg.model_name.clone(),
         max_ctx: cfg.max_ctx,
         max_batch: cfg.max_batch,
@@ -1225,7 +1117,7 @@ fn snapshot_health(
         adaptive_spec: cfg.adaptive_spec,
         vision_enabled: eng.vision.is_some(),
         vision_cache_entries: eng.vision_cache_len(),
-        stt_enabled: !cfg.stt_url.is_empty(),
+        stt_enabled: cfg.stt_enabled,
         abl_enabled: eng.abl.is_some(),
         slot_idle_ttl_secs: eng.opts.slot_idle_ttl_secs,
         active_slot: eng.kv.active_slot_id.clone(),
@@ -1262,6 +1154,9 @@ fn find_shared_prefix_candidate(pending: &VecDeque<PreparedJob>) -> Option<(usiz
     let mut best_len = 0usize;
     for i in 0..sample {
         for j in (i + 1)..sample {
+            if pending[i].skip_prewarm || pending[j].skip_prewarm {
+                continue;
+            }
             let l = lcp_len(&pending[i].prompt_tokens, &pending[j].prompt_tokens);
             let usable = l
                 .min(pending[i].prompt_tokens.len().saturating_sub(1))
@@ -1271,19 +1166,7 @@ fn find_shared_prefix_candidate(pending: &VecDeque<PreparedJob>) -> Option<(usiz
                 continue;
             }
             // Ensure media identities match within `0..aligned` so two different images don't share a prewarm!
-            let spans_i: Vec<MediaSpanIdentity> = pending[i]
-                .media_spans
-                .iter()
-                .copied()
-                .filter(|s| s.start_pos < aligned)
-                .collect();
-            let spans_j: Vec<MediaSpanIdentity> = pending[j]
-                .media_spans
-                .iter()
-                .copied()
-                .filter(|s| s.start_pos < aligned)
-                .collect();
-            if spans_i == spans_j {
+            if spans_before(&pending[i].media_spans, aligned) == spans_before(&pending[j].media_spans, aligned) {
                 best_len = aligned;
                 best_idx = i;
             }
@@ -1325,9 +1208,10 @@ fn build_sampling_guards(req: &JobRequest) -> Option<SamplingGuards> {
     };
     let allow_self = req.effort != "off" && req.effort != "none";
     let tool = req.tools.as_deref().and_then(|t| {
-        ToolCallChannelGuard::from_tools_opts(
+        ToolCallChannelGuard::new(
             t,
             req.forced_tool_prefix.as_deref(),
+            req.started_in_user,
             req.require_tool_call,
             allow_self,
         )
@@ -1337,6 +1221,169 @@ fn build_sampling_guards(req: &JobRequest) -> Option<SamplingGuards> {
     } else {
         None
     }
+}
+
+/// OpenAI `finish_reason`. A tool call that was cut off must not look like one that is ready to run.
+fn finish_reason(ended: bool, parsed: &ParsedGlimmerReply) -> &'static str {
+    if parsed.truncated_tool_call {
+        "length"
+    } else if !parsed.tool_calls.is_empty() {
+        "tool_calls"
+    } else if ended {
+        "stop"
+    } else {
+        "length" // `max_tokens` or the context limit
+    }
+}
+
+/// Report a failed request to its client and count it.
+fn report_error(req: &JobRequest, metrics: &RwLock<MetricsSnapshot>, msg: impl Into<String>) {
+    if let Ok(mut m) = metrics.write() {
+        m.requests_total += 1;
+        m.requests_errors_total += 1;
+    }
+    let _ = req.event_tx.send(JobEvent::Error(msg.into()));
+}
+
+/// Give back everything a job holds on the GPU.
+fn release_job(job: &mut ActiveJob, pool: &mut PagedKvPool, free_dflash_slots: &mut VecDeque<usize>) {
+    if let Some(ds) = job.dflash_slot.take() {
+        free_dflash_slots.push_back(ds);
+    }
+    pool.release_pages(&job.block_table);
+    job.block_table.clear();
+    pool.free_swa_slot(job.swa_slot);
+}
+
+fn fail_job(
+    mut job: ActiveJob,
+    msg: impl Into<String>,
+    pool: &mut PagedKvPool,
+    free_dflash_slots: &mut VecDeque<usize>,
+    metrics: &RwLock<MetricsSnapshot>,
+) {
+    release_job(&mut job, pool, free_dflash_slots);
+    report_error(&job.req, metrics, msg);
+}
+
+struct AcquiredPrefix {
+    len: usize,
+    block_table: Vec<i32>,
+    key: (u64, usize),
+    earliest_valid: usize,
+    /// Copied from another GPU slot rather than from RAM.
+    from_gpu: bool,
+    ms: f64,
+}
+
+/// Pin the longest cached prefix of `tokens` and load its sliding-window state into `swa_slot`.
+fn acquire_prefix(
+    engine: &GlimmerEngine,
+    pool: &mut PagedKvPool,
+    tokens: &[u32],
+    media_spans: &[MediaSpanIdentity],
+    abl_on: bool,
+    swa_slot: usize,
+) -> Option<AcquiredPrefix> {
+    let hit = pool.match_and_pin_prefix_ex(
+        tokens,
+        media_spans,
+        abl_on,
+        engine.kv.swa_ring,
+        engine.weights.hparams.swa_window,
+    );
+    let Some((len, block_table, key, live_slot, earliest_valid)) = hit else {
+        pool.invalidate_live_gpu_slot(swa_slot);
+        return None;
+    };
+    let t0 = Instant::now();
+    if live_slot != Some(swa_slot) {
+        pool.invalidate_live_gpu_slot(swa_slot);
+        let copied = match live_slot {
+            // #3 Direct GPU-to-GPU D2D SWA Forking (0.11 ms)
+            Some(src) => engine.kv.copy_swa_slot_d2d(src, swa_slot, &engine.stream).is_ok(),
+            None => pool
+                .get_swa_snapshot(&key)
+                .is_some_and(|snap| engine.kv.restore_swa_slot(swa_slot, snap, &engine.stream).is_ok()),
+        };
+        if !copied || engine.stream.sync().is_err() {
+            pool.release_pages(&block_table);
+            return None;
+        }
+        if live_slot.is_none() {
+            // Siblings admitted in this same tick can now fork from this slot instead of from RAM.
+            pool.set_live_gpu_slot(&key, swa_slot);
+        }
+    }
+    Some(AcquiredPrefix {
+        len,
+        block_table,
+        key,
+        earliest_valid,
+        from_gpu: live_slot.is_some(),
+        ms: t0.elapsed().as_secs_f64() * 1000.0,
+    })
+}
+
+/// Move a job off the GPU so it can continue later. Its global pages move too if `offload_global`.
+/// Returns the job unchanged if its state could not be copied.
+#[allow(clippy::too_many_arguments)]
+fn pause_job(
+    mut job: ActiveJob,
+    was_decoding: bool,
+    offload_global: bool,
+    engine: &mut GlimmerEngine,
+    pool: &mut PagedKvPool,
+    free_dflash_slots: &mut VecDeque<usize>,
+    paused: &mut VecDeque<PausedJob>,
+) -> std::result::Result<(), Box<ActiveJob>> {
+    let t0 = Instant::now();
+    let swa_pinned = match engine.kv.snapshot_swa_slot_pooled(job.swa_slot, &engine.stream) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("[glimmer-pause] Failed to snapshot job {}: {e}", job.id);
+            return Err(Box::new(job));
+        }
+    };
+    let mut global_offload = None;
+    if offload_global && !job.block_table.is_empty() {
+        match engine.kv.park_global_pages(&job.block_table, &engine.stream) {
+            Ok(buf) => {
+                global_offload = Some((OffloadedBuf::Pinned(buf), job.block_table.len()));
+                pool.release_pages(&job.block_table);
+                job.block_table.clear();
+            }
+            Err(e) => {
+                eprintln!("[glimmer-pause] Failed to offload pages of job {}: {e}", job.id);
+                engine.kv.recycle_swa_pinned(swa_pinned);
+                return Err(Box::new(job));
+            }
+        }
+    }
+    pool.invalidate_live_gpu_slot(job.swa_slot);
+    pool.free_swa_slot(job.swa_slot);
+    if let Some(ds) = job.dflash_slot.take() {
+        free_dflash_slots.push_back(ds);
+    }
+    job.dflash_synced = false;
+    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+    job.stats.park_ms += ms;
+    eprintln!(
+        "[glimmer-pause] Paused job {} (slot={}, seq_len={}, prio={}, global_offloaded={}) in {ms:.2} ms",
+        job.id,
+        job.swa_slot,
+        job.seq_len,
+        job.req.priority,
+        global_offload.is_some(),
+    );
+    paused.push_back(PausedJob {
+        job,
+        was_decoding,
+        swa_offload: OffloadedBuf::Pinned(swa_pinned),
+        global_offload,
+        paused_at: Instant::now(),
+    });
+    Ok(())
 }
 
 /// Finalize a completed job:
@@ -1358,7 +1405,8 @@ fn finalize_active_job(
     let was_cancelled = job.req.cancel.load(Ordering::Relaxed);
 
     if let Ok(mut m) = metrics.write() {
-        m.requests_total += 1;
+        // `report_error` counts the request itself if it failed.
+        m.requests_total += u64::from(job.failure.is_none());
         m.prompt_tokens_total += job.stats.prompt_tokens as u64;
         m.cached_tokens_total += job.stats.cached_tokens as u64;
         m.generated_tokens_total += job.stats.generated_tokens as u64;
@@ -1392,23 +1440,18 @@ fn finalize_active_job(
     } else {
         job.pending_content_logprobs.clear();
     }
-    let streamed_tool_calls = job.parser.streamed_tool_calls();
-    let mut parsed = job.parser.finalize();
-    if job.req.is_json_mode && !parsed.content.is_empty() {
-        parsed.content = strip_json_markdown_fence(&parsed.content);
+    match job.failure.take() {
+        Some(msg) => report_error(&job.req, metrics, msg),
+        None => {
+            let parsed = job.parser.finalize();
+            let _ = job.req.event_tx.send(JobEvent::Finished {
+                finish_reason: finish_reason(job.ended, &parsed),
+                parsed,
+                stats: job.stats.clone(),
+                logprobs: job.req.params.want_logprobs.then(|| std::mem::take(&mut job.content_logprobs)),
+            });
+        }
     }
-    let logprobs = if job.req.params.want_logprobs {
-        Some(job.content_logprobs)
-    } else {
-        None
-    };
-    let _ = job.req.event_tx.send(JobEvent::Finished {
-        parsed,
-        stats: job.stats,
-        hit_stop,
-        streamed_tool_calls,
-        logprobs,
-    });
 
     // Register completed conversation's full pages into warm Radix+SWA cache using pooled pinned DDR4!
     if !was_cancelled
@@ -1446,11 +1489,7 @@ fn finalize_active_job(
     for orphaned in pool.prune_orphaned_swa_snapshots() {
         engine.kv.recycle_swa_pinned(orphaned);
     }
-    if let Some(ds) = job.dflash_slot.take() {
-        free_dflash_slots.push_back(ds);
-    }
-    pool.release_pages(&job.block_table);
-    pool.free_swa_slot(job.swa_slot);
+    release_job(&mut job, pool, free_dflash_slots);
 }
 
 /// Drain byte-aligned `TokenLogprob` entries corresponding to an emitted `StreamDelta::Content` string.
@@ -1501,6 +1540,10 @@ fn push_and_check_finish(
     *job.token_counts.entry(tok).or_insert(0) += 1;
     if let Some(ref mut gd) = job.guards {
         gd.commit_token(tok, tokenizer);
+        if let Some(why) = gd.failure() {
+            job.failure = Some(why.to_string());
+            return true;
+        }
     }
     let was_content = job.parser.is_in_content_channel();
     if was_content && tok < 200_000 {
@@ -1533,9 +1576,8 @@ fn push_and_check_finish(
             return true;
         }
     }
-    job.parser.hit_stop()
-        || tok == EOS_ID
-        || tok == EOT_ID
+    job.ended = job.parser.hit_stop() || tok == EOS_ID || tok == EOT_ID;
+    job.ended
         || job.generated_count >= job.req.params.max_tokens
         || job.req.cancel.load(Ordering::Relaxed)
 }
@@ -1650,6 +1692,18 @@ fn free_vram_pages_from_paused(
     enforce_paused_ddr4_budget(paused, budget, paused_dir);
 }
 
+pub const SHUTDOWN_MESSAGE: &str = "the server is shutting down; please retry";
+
+/// First queued job that isn't waiting for the shared prefix now being prewarmed.
+fn next_admissible(pending: &VecDeque<PreparedJob>, prewarm: Option<&Prewarm>) -> Option<usize> {
+    pending.iter().position(|j| !prewarm.is_some_and(|pw| pw.serves(j)))
+}
+
+/// Which running job to pause when the cache is full: the lowest priority, then the newest.
+fn page_victim(jobs: impl Iterator<Item = (u8, u64)>) -> usize {
+    jobs.enumerate().min_by_key(|&(_, (prio, id))| (prio, std::cmp::Reverse(id))).map_or(0, |(i, _)| i)
+}
+
 /// Spawn the Unified Paged GPU Scheduler thread (`v2.1.0`)!
 ///
 /// Features:
@@ -1677,7 +1731,9 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
             let mut pool = PagedKvPool::new(cfg.max_ctx, engine.kv.max_batch);
             if let Some(ref snap_dir) = cfg.slot_snapshot_dir {
-                let _ = engine.kv.load_paged_radix_from_dir(&mut pool, snap_dir, &engine.stream);
+                if let Err(e) = engine.kv.load_paged_radix_from_dir(&mut pool, snap_dir, &engine.stream) {
+                    eprintln!("[glimmer-server] Warning: could not restore cache snapshots: {e}");
+                }
             }
             let paused_dir = cfg
                 .slot_snapshot_dir
@@ -1690,13 +1746,17 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
             let mut active_prefill: VecDeque<ActiveJob> = VecDeque::new();
             let mut active_decode: Vec<ActiveJob> = Vec::new();
             let mut paused: VecDeque<PausedJob> = VecDeque::new();
+            let mut prewarm: Option<Prewarm> = None;
             let mut free_dflash_slots: VecDeque<usize> = (0..MAX_DFLASH_SLOTS).collect();
             let mut d2d_swa_forks: u64 = 0;
             let mut h2d_swa_restores: u64 = 0;
             let mut total_pauses: u64 = 0;
             let mut shutdown_ack: Option<oneshot::Sender<()>> = None;
 
-            let update_health = |eng: &GlimmerEngine,
+            let heartbeat = || last_act_bg.store(unix_secs_now(), Ordering::Relaxed);
+            let mut health_written: Option<(Instant, [usize; 3])> = None;
+            let mut update_health = |eng: &GlimmerEngine,
+                                 now: bool,
                                  act: usize,
                                  q: usize,
                                  pz: usize,
@@ -1704,61 +1764,81 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                                  d2d: u64,
                                  h2d: u64,
                                  tp: u64| {
-                last_act_bg.store(unix_secs_now(), Ordering::Relaxed);
+                heartbeat();
+                // Building the report on every decode step would be wasted work. A changed load is always
+                // reported, because a lone long prefill passes here only once.
+                let load = [act, q, pz];
+                if !now && health_written.is_some_and(|(t, l)| l == load && t.elapsed() < Duration::from_millis(200)) {
+                    return;
+                }
+                health_written = Some((Instant::now(), load));
                 if let Ok(mut h) = health_bg.write() {
                     *h = snapshot_health(eng, &cfg, act, q, pz, rp, d2d, h2d, tp);
                 }
             };
 
-            let drain_cmds = |cmd_rx: &mut mpsc::UnboundedReceiver<SchedulerCmd>,
+            let handle_cmd = |cmd: SchedulerCmd,
                               eng: &mut GlimmerEngine,
                               pending: &mut VecDeque<PreparedJob>,
                               next_job_id: &mut u64,
                               shutdown_ack: &mut Option<oneshot::Sender<()>>| {
-                while let Ok(cmd) = cmd_rx.try_recv() {
-                    last_act_bg.store(unix_secs_now(), Ordering::Relaxed);
-                    match cmd {
-                        SchedulerCmd::Submit(mut req) => {
-                            if req.cancel.load(Ordering::Relaxed) {
-                                continue;
-                            }
-                            match prepare_multimodal_prompt(eng, &mut req, &cfg) {
-                                Ok((prompt_tokens, sys_snap_pos, vision_map, media_spans)) => {
-                                    let id = *next_job_id;
-                                    *next_job_id += 1;
-                                    enqueue_by_priority(
-                                        pending,
-                                        PreparedJob {
-                                            id,
-                                            req,
-                                            prompt_tokens,
-                                            sys_snap_pos,
-                                            vision_map,
-                                            media_spans,
-                                        },
-                                    );
-                                }
-                                Err(e) => {
-                                    if let Ok(mut m) = metrics_bg.write() {
-                                        m.requests_total += 1;
-                                        m.requests_errors_total += 1;
-                                    }
-                                    let _ = req.event_tx.send(JobEvent::Error(e.to_string()));
-                                }
-                            }
+                heartbeat();
+                match cmd {
+                    SchedulerCmd::Submit(req) if shutdown_ack.is_some() => {
+                        report_error(&req, &metrics_bg, SHUTDOWN_MESSAGE);
+                    }
+                    SchedulerCmd::Submit(mut req) => {
+                        if req.cancel.load(Ordering::Relaxed) {
+                            return;
                         }
-                        SchedulerCmd::EncodeStreamFrame {
-                            rgb,
-                            prev_rgb,
-                            width,
-                            height,
-                            content_hash,
-                            max_tokens,
-                            temporal_pair,
-                            time_s,
-                            reply,
-                        } => {
-                            let res = eng.encode_stream_rgb(
+                        match prepare_multimodal_prompt(eng, &mut req, &cfg, &heartbeat) {
+                            Ok((tokens, ..)) if tokens.len() >= cfg.max_ctx => {
+                                let msg = format!(
+                                    "prompt of {} tokens exceeds the context limit (max_ctx {})",
+                                    tokens.len(),
+                                    cfg.max_ctx
+                                );
+                                report_error(&req, &metrics_bg, msg);
+                            }
+                            Ok((prompt_tokens, sys_snap_pos, vision_map, media_spans)) => {
+                                let id = *next_job_id;
+                                *next_job_id += 1;
+                                enqueue_by_priority(
+                                    pending,
+                                    PreparedJob {
+                                        id,
+                                        req,
+                                        prompt_tokens,
+                                        sys_snap_pos,
+                                        vision_map,
+                                        media_spans,
+                                        skip_prewarm: false,
+                                        blocked_at: None,
+                                    },
+                                );
+                            }
+                            Err(e) => report_error(&req, &metrics_bg, e.to_string()),
+                        }
+                    }
+                    SchedulerCmd::EncodeStreamFrame {
+                        rgb,
+                        prev_rgb,
+                        width,
+                        height,
+                        content_hash,
+                        max_tokens,
+                        temporal_pair,
+                        time_s,
+                        reply,
+                    } => {
+                        // The connection may have closed while the frame was waiting.
+                        if reply.is_closed() {
+                            return;
+                        }
+                        let res = if shutdown_ack.is_some() {
+                            Err(anyhow::anyhow!(SHUTDOWN_MESSAGE))
+                        } else {
+                            eng.encode_stream_rgb(
                                 &rgb,
                                 prev_rgb.as_deref(),
                                 width,
@@ -1767,19 +1847,26 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                                 max_tokens,
                                 temporal_pair,
                                 time_s,
-                            );
-                            let _ = reply.send(res);
-                        }
-                        SchedulerCmd::Shutdown(tx) => {
-                            *shutdown_ack = Some(tx);
-                            break;
-                        }
+                            )
+                        };
+                        let _ = reply.send(res);
                     }
+                    SchedulerCmd::Shutdown(tx) => *shutdown_ack = Some(tx),
+                }
+            };
+            let drain_cmds = |cmd_rx: &mut mpsc::UnboundedReceiver<SchedulerCmd>,
+                              eng: &mut GlimmerEngine,
+                              pending: &mut VecDeque<PreparedJob>,
+                              next_job_id: &mut u64,
+                              shutdown_ack: &mut Option<oneshot::Sender<()>>| {
+                while let Ok(cmd) = cmd_rx.try_recv() {
+                    handle_cmd(cmd, eng, pending, next_job_id, shutdown_ack);
                 }
             };
 
             loop {
-                // Clean up any cancelled paused jobs immediately
+                // Clean up cancelled queued and paused jobs immediately
+                pending.retain(|j| !j.req.cancel.load(Ordering::Relaxed));
                 let mut pi = 0;
                 while pi < paused.len() {
                     if paused[pi].job.req.cancel.load(Ordering::Relaxed) {
@@ -1791,19 +1878,39 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                     }
                 }
 
+                // Shutdown: the server has already given running replies time to finish. Whatever is left
+                // ends here, so that saving the cache can start.
+                if shutdown_ack.is_some() {
+                    for j in pending.drain(..) {
+                        report_error(&j.req, &metrics_bg, SHUTDOWN_MESSAGE);
+                    }
+                    for j in active_prefill.drain(..) {
+                        fail_job(j, SHUTDOWN_MESSAGE, &mut pool, &mut free_dflash_slots, &metrics_bg);
+                    }
+                    for pj in paused.drain(..) {
+                        pool.release_pages(&pj.job.block_table);
+                        report_error(&pj.job.req, &metrics_bg, SHUTDOWN_MESSAGE);
+                    }
+                    for mut j in active_decode.drain(..) {
+                        // Finalizing keeps the conversation in the cache that is about to be saved.
+                        j.failure = Some(SHUTDOWN_MESSAGE.to_string());
+                        finalize_active_job(j, &mut engine, &mut pool, &mut free_dflash_slots, &metrics_bg);
+                    }
+                    break;
+                }
+
                 // 1. Block when completely idle until a command arrives
                 if pending.is_empty()
                     && active_prefill.is_empty()
                     && active_decode.is_empty()
                     && paused.is_empty()
+                    && prewarm.is_none()
                 {
-                    if shutdown_ack.is_some() {
-                        break;
-                    }
                     engine.kv.evict_expired();
                     sched_state_bg.store(SCHED_STATE_IDLE, Ordering::Relaxed);
                     update_health(
                         &engine,
+                        true,
                         0,
                         0,
                         0,
@@ -1814,98 +1921,35 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                     );
 
                     let recv_cmd = cmd_rx.blocking_recv();
+                    heartbeat();
                     sched_state_bg.store(SCHED_STATE_BUSY, Ordering::Relaxed);
-                    last_act_bg.store(unix_secs_now(), Ordering::Relaxed);
-                    match recv_cmd {
-                        Some(SchedulerCmd::Submit(mut req)) => {
-                            if !req.cancel.load(Ordering::Relaxed) {
-                                let prio = req.priority;
-                                match prepare_multimodal_prompt(&mut engine, &mut req, &cfg) {
-                                    Ok((prompt_tokens, sys_snap_pos, vision_map, media_spans)) => {
-                                        let id = next_job_id;
-                                        next_job_id += 1;
-                                        enqueue_by_priority(
-                                            &mut pending,
-                                            PreparedJob {
-                                                id,
-                                                req,
-                                                prompt_tokens,
-                                                sys_snap_pos,
-                                                vision_map,
-                                                media_spans,
-                                            },
-                                        );
-                                        // Brief 5 ms coalesce ONLY for normal-priority large prompts (>1024 tok)
-                                        // so parallel bursts land together without delaying HA!
-                                        if prio == 0
-                                            && pending.len() == 1
-                                            && pending[0].prompt_tokens.len() >= 1024
-                                            && engine.kv.max_batch > 1
-                                        {
-                                            std::thread::sleep(Duration::from_millis(5));
-                                        }
-                                    }
-                                    Err(e) => {
-                                        if let Ok(mut m) = metrics_bg.write() {
-                                            m.requests_total += 1;
-                                            m.requests_errors_total += 1;
-                                        }
-                                        let _ = req.event_tx.send(JobEvent::Error(e.to_string()));
-                                    }
-                                }
-                            }
-                            drain_cmds(&mut cmd_rx, &mut engine, &mut pending, &mut next_job_id, &mut shutdown_ack);
-                        }
-                        Some(SchedulerCmd::EncodeStreamFrame {
-                            rgb,
-                            prev_rgb,
-                            width,
-                            height,
-                            content_hash,
-                            max_tokens,
-                            temporal_pair,
-                            time_s,
-                            reply,
-                        }) => {
-                            let res = engine.encode_stream_rgb(
-                                &rgb,
-                                prev_rgb.as_deref(),
-                                width,
-                                height,
-                                content_hash,
-                                max_tokens,
-                                temporal_pair,
-                                time_s,
-                            );
-                            let _ = reply.send(res);
-                            drain_cmds(&mut cmd_rx, &mut engine, &mut pending, &mut next_job_id, &mut shutdown_ack);
-                        }
-                        Some(SchedulerCmd::Shutdown(tx)) => {
-                            shutdown_ack = Some(tx);
-                            break;
-                        }
-                        None => break,
+                    let Some(cmd) = recv_cmd else { break };
+                    handle_cmd(cmd, &mut engine, &mut pending, &mut next_job_id, &mut shutdown_ack);
+                    // Brief 5 ms coalesce ONLY for normal-priority large prompts (>1024 tok)
+                    // so parallel bursts land together without delaying HA!
+                    if engine.kv.max_batch > 1
+                        && pending.front().is_some_and(|j| j.req.priority == 0 && j.prompt_tokens.len() >= 1024)
+                    {
+                        std::thread::sleep(Duration::from_millis(5));
                     }
-                } else {
-                    drain_cmds(&mut cmd_rx, &mut engine, &mut pending, &mut next_job_id, &mut shutdown_ack);
                 }
-
-                if shutdown_ack.is_some()
-                    && active_prefill.is_empty()
-                    && active_decode.is_empty()
-                    && paused.is_empty()
-                {
-                    break;
+                drain_cmds(&mut cmd_rx, &mut engine, &mut pending, &mut next_job_id, &mut shutdown_ack);
+                if shutdown_ack.is_some() {
+                    continue;
                 }
 
                 // 2. #4 Priority Preemption via Pause-and-Offload (NOT discard!)
                 // If a high-priority request is waiting and all GPU SWA slots are full with lower-priority jobs,
                 // pause ONE victim job to DDR4 (2.1-3.9 ms!) so the high-priority job runs IMMEDIATELY!
-                while pending.front().is_some_and(|j| j.req.priority > 0)
-                    && pool.free_swa_slot_count() == 0
-                {
-                    let incoming_prio = pending.front().unwrap().req.priority;
-                    let incoming_pages = (pending.front().unwrap().prompt_tokens.len() + PAGE_SIZE - 1) / PAGE_SIZE;
+                while pool.free_swa_slot_count() == 0 {
+                    let Some(incoming) = next_admissible(&pending, prewarm.as_ref())
+                        .map(|i| &pending[i])
+                        .filter(|j| j.req.priority > 0)
+                    else {
+                        break;
+                    };
+                    let incoming_prio = incoming.req.priority;
+                    let incoming_pages = incoming.prompt_tokens.len().div_ceil(PAGE_SIZE);
 
                     // Pick lowest-priority victim from active_decode (smallest seq_len first), else active_prefill
                     let victim_dec_idx = active_decode
@@ -1914,7 +1958,6 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                         .filter(|(_, j)| j.req.priority < incoming_prio)
                         .min_by_key(|(_, j)| (j.req.priority, j.seq_len))
                         .map(|(idx, _)| idx);
-
                     let victim_opt = if let Some(idx) = victim_dec_idx {
                         Some((active_decode.remove(idx), true))
                     } else {
@@ -1926,61 +1969,24 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                             .map(|(idx, _)| idx);
                         pf_idx.and_then(|idx| active_prefill.remove(idx).map(|j| (j, false)))
                     };
-
-                    let Some((mut victim, was_decoding)) = victim_opt else {
+                    let Some((victim, was_decoding)) = victim_opt else {
                         break; // All active slots are already same or higher priority
                     };
 
-                    let t_pause = Instant::now();
-                    match engine.kv.snapshot_swa_slot_pooled(victim.swa_slot, &engine.stream) {
-                        Ok(swa_pinned) => {
-                            let old_slot = victim.swa_slot;
-                            pool.invalidate_live_gpu_slot(old_slot);
-                            pool.free_swa_slot(old_slot);
-                            if let Some(ds) = victim.dflash_slot.take() {
-                                free_dflash_slots.push_back(ds);
-                            }
-                            victim.dflash_synced = false;
-
-                            // Keep victim's Global KV pages in VRAM unless incoming request needs the pages!
-                            let mut global_offload = None;
-                            if !pool.can_alloc_pages(incoming_pages) && !victim.block_table.is_empty() {
-                                let n_pages = victim.block_table.len();
-                                if let Ok(g_pinned) = engine.kv.park_global_pages(&victim.block_table, &engine.stream) {
-                                    pool.release_pages(&victim.block_table);
-                                    victim.block_table.clear();
-                                    global_offload = Some((OffloadedBuf::Pinned(g_pinned), n_pages));
-                                }
-                            }
-
-                            let pause_ms = t_pause.elapsed().as_secs_f64() * 1000.0;
-                            victim.stats.park_ms += pause_ms;
+                    // Keep victim's Global KV pages in VRAM unless incoming request needs the pages!
+                    let offload = !pool.can_alloc_pages(incoming_pages);
+                    match pause_job(
+                        victim, was_decoding, offload, &mut engine, &mut pool, &mut free_dflash_slots, &mut paused,
+                    ) {
+                        Ok(()) => {
                             total_pauses += 1;
-                            eprintln!(
-                                "[glimmer-pause] Paused job {} (slot={}, seq_len={}, prio={}) -> DDR4 in {:.2} ms (global_offloaded={}) for priority={} request!",
-                                victim.id,
-                                old_slot,
-                                victim.seq_len,
-                                victim.req.priority,
-                                pause_ms,
-                                global_offload.is_some(),
-                                incoming_prio
-                            );
-                            paused.push_back(PausedJob {
-                                job: victim,
-                                was_decoding,
-                                swa_offload: OffloadedBuf::Pinned(swa_pinned),
-                                global_offload,
-                                paused_at: Instant::now(),
-                            });
                             enforce_paused_ddr4_budget(&mut paused, cfg.paused_ddr4_budget_bytes, &paused_dir);
                         }
-                        Err(e) => {
-                            eprintln!("[glimmer-pause] Failed to snapshot victim job {}: {e}", victim.id);
+                        Err(victim) => {
                             if was_decoding {
-                                active_decode.push(victim);
+                                active_decode.push(*victim);
                             } else {
-                                active_prefill.push_back(victim);
+                                active_prefill.push_back(*victim);
                             }
                             break;
                         }
@@ -1989,31 +1995,52 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
 
                 // 3. Shared Prefix Pre-Warming (#2 & #3): prefill shared prefix ONCE into Radix+SWA
                 //    with live_gpu_slot so all queued requests fork via 0.11 ms GPU-to-GPU D2D!
-                if pool.free_swa_slot_count() > 0 && pending.len() >= 2 {
+                //    Requests that share it wait in `pending`; everything else carries on.
+                if let Some(pw) = prewarm.take_if(|pw| !pending.iter().any(|j| pw.serves(j))) {
+                    // Every request that wanted this prefix has gone away.
+                    pool.release_pages(&pw.block_table);
+                    pool.free_swa_slot(pw.swa_slot);
+                }
+                if prewarm.is_none() && pool.free_swa_slot_count() > 0 {
                     if let Some((idx, prefix_len)) = find_shared_prefix_candidate(&pending) {
-                        let prewarm_abl = engine.abl.as_ref().is_some_and(|a| !a.has_gate());
-                        let prewarm_spans: Vec<MediaSpanIdentity> = pending[idx]
-                            .media_spans
-                            .iter()
-                            .copied()
-                            .filter(|s| s.start_pos + s.n_tokens <= prefix_len)
-                            .collect();
-                        let probe_slice = &pending[idx].prompt_tokens[..prefix_len + 1];
+                        let abl_on = engine.abl.as_ref().is_some_and(|a| !a.has_gate());
+                        let tokens = pending[idx].prompt_tokens[..prefix_len].to_vec();
+                        let media_spans = spans_before(&pending[idx].media_spans, prefix_len);
+                        // One token more than the prefix, because a match always leaves a token to run.
                         let already_cached = pool
                             .match_and_pin_prefix_ex(
-                                probe_slice,
-                                &prewarm_spans,
-                                prewarm_abl,
+                                &pending[idx].prompt_tokens[..prefix_len + 1],
+                                &media_spans,
+                                abl_on,
                                 engine.kv.swa_ring,
                                 engine.weights.hparams.swa_window,
                             )
-                            .map(|(m, pages, _, _, _)| {
+                            .is_some_and(|(len, pages, ..)| {
                                 pool.release_pages(&pages);
-                                m >= prefix_len
-                            })
-                            .unwrap_or(false);
+                                len >= prefix_len
+                            });
                         if !already_cached {
-                            let need_p = (prefix_len + PAGE_SIZE - 1) / PAGE_SIZE;
+                            let mut pw = Prewarm {
+                                tokens,
+                                media_spans,
+                                vision_map: pending[idx].vision_map.clone(),
+                                swa_slot: pool.alloc_swa_slot().expect("checked above"),
+                                block_table: Vec::new(),
+                                pos: 0,
+                                swa_earliest_valid: 0,
+                                abl_on,
+                                started: Instant::now(),
+                            };
+                            // Start after whatever part of the prefix is already cached.
+                            let cached = acquire_prefix(
+                                &engine, &mut pool, &pw.tokens, &pw.media_spans, abl_on, pw.swa_slot,
+                            );
+                            if let Some(c) = cached {
+                                pw.pos = c.len;
+                                pw.block_table = c.block_table;
+                                pw.swa_earliest_valid = c.earliest_valid;
+                            }
+                            let need_p = prefix_len.div_ceil(PAGE_SIZE) - pw.block_table.len();
                             free_vram_pages_from_paused(
                                 &mut paused,
                                 need_p,
@@ -2022,66 +2049,11 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                                 cfg.paused_ddr4_budget_bytes,
                                 &paused_dir,
                             );
-                            if pool.can_alloc_pages(need_p) {
-                                if let Some(tmp_slot) = pool.alloc_swa_slot() {
-                                    pool.invalidate_live_gpu_slot(tmp_slot);
-                                    let t0 = Instant::now();
-                                    let mut tmp_bt = Vec::new();
-                                    if pool.ensure_pages(&mut tmp_bt, prefix_len).is_ok() {
-                                        let tokens = pending[idx].prompt_tokens[..prefix_len].to_vec();
-                                        let vmap = if pending[idx].vision_map.is_empty() {
-                                            None
-                                        } else {
-                                            Some(pending[idx].vision_map.clone())
-                                        };
-                                        let mut ok = true;
-                                        let mut off = 0usize;
-                                        while off < prefix_len {
-                                            let clen = (prefix_len - off).min(engine.opts.ubatch);
-                                            if let Err(e) = engine.prefill_chunk_paged(
-                                                tmp_slot,
-                                                &tmp_bt,
-                                                off,
-                                                &tokens[off..off + clen],
-                                                vmap.as_ref(),
-                                                false,
-                                                false,
-                                                0,
-                                                prewarm_abl,
-                                                false,
-                                            ) {
-                                                eprintln!("[glimmer-batch] shared prefix prefill error: {e}");
-                                                ok = false;
-                                                break;
-                                            }
-                                            off += clen;
-                                        }
-                                        if ok {
-                                            if let Ok(swa_snap) = engine.kv.snapshot_swa_slot_pooled(tmp_slot, &engine.stream) {
-                                                let prewarm_earliest = prefix_len.saturating_sub(engine.kv.swa_ring);
-                                                if let Some(evicted) = pool.register_prefix_full(
-                                                    &tokens,
-                                                    &tmp_bt,
-                                                    swa_snap,
-                                                    Some(tmp_slot),
-                                                    None,
-                                                    prewarm_earliest,
-                                                    prewarm_abl,
-                                                    &prewarm_spans,
-                                                ) {
-                                                    engine.kv.recycle_swa_pinned(evicted);
-                                                }
-                                                eprintln!(
-                                                    "[glimmer-batch] Pre-warmed shared Radix+SWA prefix ({prefix_len} tok, live_slot={tmp_slot}, abl={prewarm_abl}, queued={}) in {:.1} ms",
-                                                    pending.len(),
-                                                    t0.elapsed().as_secs_f64() * 1000.0
-                                                );
-                                            }
-                                        }
-                                        pool.release_pages(&tmp_bt);
-                                    }
-                                    pool.free_swa_slot(tmp_slot);
-                                }
+                            if pool.ensure_pages(&mut pw.block_table, prefix_len).is_ok() {
+                                prewarm = Some(pw);
+                            } else {
+                                pool.release_pages(&pw.block_table);
+                                pool.free_swa_slot(pw.swa_slot);
                             }
                         }
                     }
@@ -2089,8 +2061,10 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
 
                 // 4. Admit High-Priority Pending -> Resume Paused Jobs -> Admit Normal Pending!
                 while pool.free_swa_slot_count() > 0 {
+                    let running = !active_prefill.is_empty() || !active_decode.is_empty() || prewarm.is_some();
                     // Decide whether to admit a high-priority pending job, resume a paused job, or admit normal pending!
-                    let top_pending_prio = pending.front().map(|j| j.req.priority);
+                    let next_pending = next_admissible(&pending, prewarm.as_ref());
+                    let top_pending_prio = next_pending.map(|i| pending[i].req.priority);
                     let top_paused_prio = paused.front().map(|p| p.job.req.priority);
 
                     let should_resume_paused = match (top_pending_prio, top_paused_prio) {
@@ -2101,9 +2075,21 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
 
                     if should_resume_paused {
                         let Some(mut pj) = paused.pop_front() else { break };
-                        if pj.job.req.cancel.load(Ordering::Relaxed) {
-                            pool.release_pages(&pj.job.block_table);
-                            continue;
+                        // Leave room to generate, or the job would be paused again right away.
+                        let want_p = (pj.job.seq_len + PAGE_SIZE * 4).min(cfg.max_ctx).div_ceil(PAGE_SIZE);
+                        let need_p = want_p.saturating_sub(pj.job.block_table.len());
+                        free_vram_pages_from_paused(
+                            &mut paused,
+                            need_p,
+                            &engine,
+                            &mut pool,
+                            cfg.paused_ddr4_budget_bytes,
+                            &paused_dir,
+                        );
+                        if running && !pool.can_alloc_pages(need_p) {
+                            // Running requests will finish and make room. New ones must not take it first.
+                            paused.push_front(pj);
+                            break;
                         }
                         let Some(swa_slot) = pool.alloc_swa_slot() else {
                             paused.push_front(pj);
@@ -2111,172 +2097,68 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                         };
                         let t_res = Instant::now();
                         pool.invalidate_live_gpu_slot(swa_slot);
+                        pj.job.swa_slot = swa_slot;
 
-                        // Restore Global KV pages if they were offloaded
-                        if let Some((g_off, n_pages)) = pj.global_offload.take() {
-                            free_vram_pages_from_paused(
-                                &mut paused,
-                                n_pages,
-                                &engine,
-                                &mut pool,
-                                cfg.paused_ddr4_budget_bytes,
-                                &paused_dir,
-                            );
-                            let mut new_bt = Vec::with_capacity(n_pages);
-                            let mut alloc_ok = true;
-                            for _ in 0..n_pages {
-                                match pool.alloc_page() {
-                                    Ok(pid) => new_bt.push(pid),
-                                    Err(e) => {
-                                        let _ = pj.job.req.event_tx.send(JobEvent::Error(e.to_string()));
-                                        alloc_ok = false;
-                                        break;
-                                    }
-                                }
+                        // Restore Global KV pages if they were offloaded, then the SWA ring
+                        let restored = (|| -> Result<()> {
+                            if let Some((g_off, n_pages)) = pj.global_offload.take() {
+                                pj.job.block_table = pool.alloc_pages(n_pages)?;
+                                let gb = g_off.into_pinned()?;
+                                engine.kv.restore_global_pages(&pj.job.block_table, &gb, &engine.stream)?;
                             }
-                            if !alloc_ok {
-                                pool.release_pages(&new_bt);
-                                pool.free_swa_slot(swa_slot);
-                                continue;
-                            }
-                            match g_off.into_pinned().and_then(|gb| engine.kv.restore_global_pages(&new_bt, &gb, &engine.stream)) {
-                                Ok(()) => {
-                                    pj.job.block_table = new_bt;
-                                }
-                                Err(e) => {
-                                    let _ = pj.job.req.event_tx.send(JobEvent::Error(e.to_string()));
-                                    pool.release_pages(&new_bt);
-                                    pool.free_swa_slot(swa_slot);
-                                    continue;
-                                }
-                            }
-                        }
-
-                        match pj.swa_offload.into_pinned().and_then(|sb| {
+                            let sb = pj.swa_offload.into_pinned()?;
                             engine.kv.restore_swa_slot(swa_slot, &sb, &engine.stream)?;
                             engine.stream.sync()?;
                             engine.kv.recycle_swa_pinned(sb);
                             Ok(())
-                        }) {
-                            Ok(()) => {
-                                let res_ms = t_res.elapsed().as_secs_f64() * 1000.0;
-                                pj.job.swa_slot = swa_slot;
-                                pj.job.stats.restore_ms += res_ms;
-                                let paused_dur_ms = pj.paused_at.elapsed().as_secs_f64() * 1000.0;
-                                eprintln!(
-                                    "[glimmer-pause] Resumed job {} into slot={swa_slot} (seq_len={}) in {:.2} ms after {:.0} ms paused!",
-                                    pj.job.id, pj.job.seq_len, res_ms, paused_dur_ms
-                                );
-                                if pj.was_decoding {
-                                    active_decode.push(pj.job);
-                                } else {
-                                    active_prefill.push_front(pj.job);
-                                }
-                            }
-                            Err(e) => {
-                                let _ = pj.job.req.event_tx.send(JobEvent::Error(e.to_string()));
-                                pool.release_pages(&pj.job.block_table);
-                                pool.free_swa_slot(swa_slot);
-                            }
+                        })();
+                        if let Err(e) = restored {
+                            fail_job(pj.job, e.to_string(), &mut pool, &mut free_dflash_slots, &metrics_bg);
+                            continue;
+                        }
+                        let res_ms = t_res.elapsed().as_secs_f64() * 1000.0;
+                        pj.job.stats.restore_ms += res_ms;
+                        eprintln!(
+                            "[glimmer-pause] Resumed job {} into slot={swa_slot} (seq_len={}) in {res_ms:.2} ms after {:.0} ms paused!",
+                            pj.job.id,
+                            pj.job.seq_len,
+                            pj.paused_at.elapsed().as_secs_f64() * 1000.0
+                        );
+                        if pj.was_decoding {
+                            active_decode.push(pj.job);
+                        } else {
+                            active_prefill.push_front(pj.job);
                         }
                         continue;
                     }
 
                     // Otherwise admit from `pending`
-                    let Some(job) = pending.pop_front() else { break };
-                    if job.req.cancel.load(Ordering::Relaxed) {
-                        continue;
+                    let Some(idx) = next_pending else { break };
+                    if running && pending[idx].blocked_at.is_some_and(|free| pool.unpinned_page_count() <= free) {
+                        break; // nothing has been freed since it last failed to fit
                     }
+                    let Some(mut job) = pending.remove(idx) else { break };
                     let Some(swa_slot) = pool.alloc_swa_slot() else {
-                        pending.push_front(job);
+                        pending.insert(idx, job);
                         break;
                     };
 
-                    let mut cached_len = 0usize;
-                    let mut swa_earliest_valid = 0usize;
-                    let mut block_table = Vec::new();
-                    let mut restore_ms = 0.0f64;
                     let initial_abl_on = engine.abl.as_ref().is_some_and(|a| !a.has_gate());
-                    let mut dflash_slot = if engine.opts.use_dflash && engine.dflash.is_some() {
-                        free_dflash_slots.pop_front()
-                    } else {
-                        None
-                    };
-                    let mut restored_dflash_ring = false;
-
-                    if let Some((p_len, pinned_pages, swa_key, live_slot, inherited_earliest)) =
-                        pool.match_and_pin_prefix_ex(
-                            &job.prompt_tokens,
-                            &job.media_spans,
-                            initial_abl_on,
-                            engine.kv.swa_ring,
-                            engine.weights.hparams.swa_window,
-                        )
-                    {
-                        let t_r = Instant::now();
-                        let restored = if let Some(src_slot) = live_slot {
-                            // #3 Direct GPU-to-GPU D2D SWA Forking (0.11 ms, or 0.00 ms if src == dst!)
-                            let ok = if src_slot == swa_slot {
-                                true
-                            } else {
-                                pool.invalidate_live_gpu_slot(swa_slot);
-                                engine.kv.copy_swa_slot_d2d(src_slot, swa_slot, &engine.stream).is_ok()
-                                    && engine.stream.sync().is_ok()
-                            };
-                            if ok {
+                    let cached =
+                        acquire_prefix(&engine, &mut pool, &job.prompt_tokens, &job.media_spans, initial_abl_on, swa_slot);
+                    let (cached_len, swa_earliest_valid, restore_ms, mut block_table, swa_key) = match cached {
+                        Some(c) => {
+                            if c.from_gpu {
                                 d2d_swa_forks += 1;
-                            }
-                            ok
-                        } else {
-                            pool.invalidate_live_gpu_slot(swa_slot);
-                            if let Some(snap) = pool.get_swa_snapshot(&swa_key) {
-                                let ok = engine.kv.restore_swa_slot(swa_slot, snap, &engine.stream).is_ok()
-                                    && engine.stream.sync().is_ok();
-                                if ok {
-                                    h2d_swa_restores += 1;
-                                    // Mark this freshly restored slot as live template so any sibling jobs
-                                    // admitted in THIS same tick fork via 0.11 ms D2D before we prefill!
-                                    pool.set_live_gpu_slot(&swa_key, swa_slot);
-                                }
-                                ok
                             } else {
-                                false
+                                h2d_swa_restores += 1;
                             }
-                        };
-                        if restored {
-                            restore_ms = t_r.elapsed().as_secs_f64() * 1000.0;
-                            cached_len = p_len;
-                            swa_earliest_valid = inherited_earliest;
-                            block_table = pinned_pages;
-                            // Restore cached 13.1 MiB DFlash 2 ring into this job's `dflash_slot` (~0.5 ms)
-                            // so Turn 2+ immediately hits full DFlash 2 speed on token #1!
-                            if let (Some(ds), Some(df), Some(df_buf)) = (
-                                dflash_slot,
-                                engine.dflash.as_mut(),
-                                pool.get_dflash_snapshot(&swa_key),
-                            ) {
-                                if df.restore_rings_slot(ds, df_buf, &engine.stream).is_ok() {
-                                    let _ = engine.stream.sync();
-                                    df.set_slot_valid_start(ds, 0);
-                                    restored_dflash_ring = true;
-                                }
-                            }
-                        } else {
-                            pool.release_pages(&pinned_pages);
+                            (c.len, c.earliest_valid, c.ms, c.block_table, Some(c.key))
                         }
-                    } else {
-                        pool.invalidate_live_gpu_slot(swa_slot);
-                    }
-                    // If we hold a DFlash slot without a restored ring, clear it & set valid_start = cached_len
-                    // so drafter attention NEVER reads stale K/V left behind by a previous occupant!
-                    if let (Some(ds), Some(ref mut df)) = (dflash_slot, engine.dflash.as_mut()) {
-                        if !restored_dflash_ring {
-                            let _ = df.reset_slot(ds, cached_len, &engine.stream);
-                        }
-                    }
+                        None => (0, 0, 0.0, Vec::new(), None),
+                    };
 
-                    let need_new_pages = ((job.prompt_tokens.len() + PAGE_SIZE - 1) / PAGE_SIZE)
-                        .saturating_sub(block_table.len());
+                    let need_new_pages = job.prompt_tokens.len().div_ceil(PAGE_SIZE).saturating_sub(block_table.len());
                     free_vram_pages_from_paused(
                         &mut paused,
                         need_new_pages,
@@ -2285,15 +2167,40 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                         cfg.paused_ddr4_budget_bytes,
                         &paused_dir,
                     );
-
                     if let Err(e) = pool.ensure_pages(&mut block_table, job.prompt_tokens.len()) {
-                        if let Some(ds) = dflash_slot.take() {
-                            free_dflash_slots.push_back(ds);
-                        }
                         pool.release_pages(&block_table);
                         pool.free_swa_slot(swa_slot);
-                        let _ = job.req.event_tx.send(JobEvent::Error(e.to_string()));
+                        if running {
+                            // The pages are held by running requests: wait for one of them to finish.
+                            job.blocked_at = Some(pool.unpinned_page_count());
+                            pending.insert(idx, job);
+                            break;
+                        }
+                        report_error(&job.req, &metrics_bg, e.to_string());
                         continue;
+                    }
+
+                    let dflash_slot = if engine.opts.use_dflash && engine.dflash.is_some() {
+                        free_dflash_slots.pop_front()
+                    } else {
+                        None
+                    };
+                    let mut restored_dflash_ring = false;
+                    if let (Some(ds), Some(df)) = (dflash_slot, engine.dflash.as_mut()) {
+                        // Restore cached 13.1 MiB DFlash 2 ring into this job's `dflash_slot` (~0.5 ms)
+                        // so Turn 2+ immediately hits full DFlash 2 speed on token #1!
+                        if let Some(df_buf) = swa_key.as_ref().and_then(|k| pool.get_dflash_snapshot(k)) {
+                            if df.restore_rings_slot(ds, df_buf, &engine.stream).is_ok() {
+                                let _ = engine.stream.sync();
+                                df.set_slot_valid_start(ds, 0);
+                                restored_dflash_ring = true;
+                            }
+                        }
+                        // If we hold a DFlash slot without a restored ring, clear it & set valid_start = cached_len
+                        // so drafter attention NEVER reads stale K/V left behind by a previous occupant!
+                        if !restored_dflash_ring {
+                            let _ = df.reset_slot(ds, cached_len, &engine.stream);
+                        }
                     }
 
                     let rng_state = init_rng_state(job.req.params.seed);
@@ -2344,6 +2251,9 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                         abl_prefix_clean: true,
                         dflash_slot,
                         dflash_synced: restored_dflash_ring && cached_len == prompt_len,
+                        taps_gap: false,
+                        ended: false,
+                        failure: None,
                         spec_ema_tok_per_step: 3.5,
                         spec_steps_seen: 0,
                         spec_cooldown: 0,
@@ -2359,6 +2269,7 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
 
                 update_health(
                     &engine,
+                    false,
                     active_prefill.len() + active_decode.len(),
                     pending.len(),
                     paused.len(),
@@ -2367,6 +2278,68 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                     h2d_swa_restores,
                     total_pauses,
                 );
+
+                // One chunk of the shared prefix per tick, in turn with prefill and decode below.
+                if let Some(mut pw) = prewarm.take() {
+                    let clen = (pw.tokens.len() - pw.pos).min(engine.opts.ubatch);
+                    pool.invalidate_live_gpu_slot(pw.swa_slot);
+                    let res = engine.prefill_chunk_paged(
+                        pw.swa_slot,
+                        &pw.block_table,
+                        pw.pos,
+                        &pw.tokens[pw.pos..pw.pos + clen],
+                        Some(&pw.vision_map).filter(|m| !m.is_empty()),
+                        false,
+                        false,
+                        0,
+                        pw.abl_on,
+                        false,
+                    );
+                    pw.pos += clen;
+                    pw.swa_earliest_valid = pw.swa_earliest_valid.max(pw.pos.saturating_sub(engine.kv.swa_ring));
+                    let finished = match res {
+                        Ok(()) if pw.pos < pw.tokens.len() => None,
+                        Ok(()) => Some(engine.kv.snapshot_swa_slot_pooled(pw.swa_slot, &engine.stream)),
+                        Err(e) => Some(Err(e)),
+                    };
+                    match finished {
+                        None => prewarm = Some(pw),
+                        Some(outcome) => {
+                            match outcome {
+                                Ok(swa_snap) => {
+                                    if let Some(evicted) = pool.register_prefix_full(
+                                        &pw.tokens,
+                                        &pw.block_table,
+                                        swa_snap,
+                                        Some(pw.swa_slot),
+                                        None,
+                                        pw.swa_earliest_valid,
+                                        pw.abl_on,
+                                        &pw.media_spans,
+                                    ) {
+                                        engine.kv.recycle_swa_pinned(evicted);
+                                    }
+                                    eprintln!(
+                                        "[glimmer-batch] Pre-warmed shared Radix+SWA prefix ({} tok, live_slot={}, abl={}, queued={}) in {:.1} ms",
+                                        pw.tokens.len(),
+                                        pw.swa_slot,
+                                        pw.abl_on,
+                                        pending.len(),
+                                        pw.started.elapsed().as_secs_f64() * 1000.0
+                                    );
+                                }
+                                Err(e) => {
+                                    eprintln!("[glimmer-batch] shared prefix prefill error: {e}");
+                                    for j in pending.iter_mut().filter(|j| pw.serves(j)) {
+                                        j.skip_prewarm = true;
+                                    }
+                                }
+                            }
+                            pool.release_pages(&pw.block_table);
+                            pool.free_swa_slot(pw.swa_slot);
+                        }
+                    }
+                }
 
                 // 5. #1 Short-Prefill Drain + Chunked Prefill!
                 //    - Drains short prefills (`remaining <= ubatch`, up to 2048 tokens/tick) so B=16 hits
@@ -2377,11 +2350,7 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
 
                 while let Some(mut job) = active_prefill.pop_front() {
                     if job.req.cancel.load(Ordering::Relaxed) {
-                        if let Some(ds) = job.dflash_slot.take() {
-                            free_dflash_slots.push_back(ds);
-                        }
-                        pool.release_pages(&job.block_table);
-                        pool.free_swa_slot(job.swa_slot);
+                        release_job(&mut job, &mut pool, &mut free_dflash_slots);
                         continue;
                     }
                     let rem = job.prompt_tokens.len() - job.prefill_pos;
@@ -2410,12 +2379,19 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                     // Populate this job's dedicated DFlash 2 ring slot (`0..4`) whenever total active <= 4!
                     let total_active_now = active_prefill.len() + active_decode.len() + 1;
                     let df_slot = job.dflash_slot.unwrap_or(0);
-                    let record_taps = job.dflash_slot.is_some()
-                        && total_active_now <= MAX_DFLASH_SLOTS
-                        && engine.opts.use_dflash
+                    let in_drafter_window = engine.opts.use_dflash
                         && engine.dflash.as_ref().is_some_and(|df| {
                             job.prefill_pos + clen > job.prompt_tokens.len().saturating_sub(df.swa_window)
                         });
+                    let record_taps =
+                        in_drafter_window && job.dflash_slot.is_some() && total_active_now <= MAX_DFLASH_SLOTS;
+                    if record_taps && job.taps_gap {
+                        // An earlier chunk was skipped: the drafter may only look back as far as this one.
+                        if let Some(ref mut df) = engine.dflash {
+                            let _ = df.reset_slot(df_slot, job.prefill_pos, &engine.stream);
+                        }
+                    }
+                    job.taps_gap = in_drafter_window && !record_taps;
 
                     // Writing new tokens to `job.swa_slot` invalidates any D2D template pointing to it!
                     pool.invalidate_live_gpu_slot(job.swa_slot);
@@ -2534,23 +2510,17 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                                         }
                                     }
                                     Err(e) => {
-                                        if let Some(ds) = job.dflash_slot.take() {
-                                            free_dflash_slots.push_back(ds);
-                                        }
-                                        if let Ok(mut m) = metrics_bg.write() {
-                                            m.requests_total += 1;
-                                            m.requests_errors_total += 1;
-                                        }
-                                        let _ = job.req.event_tx.send(JobEvent::Error(e.to_string()));
-                                        pool.release_pages(&job.block_table);
-                                        pool.free_swa_slot(job.swa_slot);
+                                        fail_job(job, e.to_string(), &mut pool, &mut free_dflash_slots, &metrics_bg);
                                     }
                                 }
                             } else if active_decode.is_empty() && active_prefill.is_empty() {
                                 // Bubble-free solo long prefill: keep streaming chunks without host-GPU sync!
                                 // Only yield if a high-priority or new pending request arrived.
                                 drain_cmds(&mut cmd_rx, &mut engine, &mut pending, &mut next_job_id, &mut shutdown_ack);
-                                if pending.is_empty() && !job.req.cancel.load(Ordering::Relaxed) {
+                                if pending.is_empty()
+                                    && shutdown_ack.is_none()
+                                    && !job.req.cancel.load(Ordering::Relaxed)
+                                {
                                     active_prefill.push_front(job);
                                     prefill_toks_this_tick = 0; // allow continuous async pipeline!
                                     continue;
@@ -2571,18 +2541,13 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                             }
                         }
                         Err(e) => {
-                            if let Some(ds) = job.dflash_slot.take() {
-                                free_dflash_slots.push_back(ds);
-                            }
-                            let _ = job.req.event_tx.send(JobEvent::Error(e.to_string()));
-                            pool.release_pages(&job.block_table);
-                            pool.free_swa_slot(job.swa_slot);
+                            fail_job(job, e.to_string(), &mut pool, &mut free_dflash_slots, &metrics_bg);
                         }
                     }
 
                     // Check if any high-priority job arrived while draining short prefills
                     drain_cmds(&mut cmd_rx, &mut engine, &mut pending, &mut next_job_id, &mut shutdown_ack);
-                    if pending.front().is_some_and(|j| j.req.priority > 0) {
+                    if shutdown_ack.is_some() || pending.front().is_some_and(|j| j.req.priority > 0) {
                         break;
                     }
                 }
@@ -2603,6 +2568,52 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                         } else {
                             i += 1;
                         }
+                    }
+
+                    // Reserve pages for the most rows a step can write (16), so that no path below can run out.
+                    // If running requests hold every page, pause one of them instead of failing it.
+                    let mut i = 0;
+                    while i < active_decode.len() {
+                        let target = (active_decode[i].seq_len + 16).min(cfg.max_ctx);
+                        let need_p = target.div_ceil(PAGE_SIZE).saturating_sub(active_decode[i].block_table.len());
+                        if need_p == 0 {
+                            i += 1;
+                            continue;
+                        }
+                        free_vram_pages_from_paused(
+                            &mut paused,
+                            need_p,
+                            &engine,
+                            &mut pool,
+                            cfg.paused_ddr4_budget_bytes,
+                            &paused_dir,
+                        );
+                        let Err(e) = pool.ensure_pages(&mut active_decode[i].block_table, target) else {
+                            i += 1;
+                            continue;
+                        };
+                        let others = active_decode.len() > 1 || !active_prefill.is_empty() || prewarm.is_some();
+                        let victim = page_victim(active_decode.iter().map(|j| (j.req.priority, j.id)));
+                        let job = active_decode.remove(victim);
+                        if !others {
+                            fail_job(job, e.to_string(), &mut pool, &mut free_dflash_slots, &metrics_bg);
+                            break;
+                        }
+                        match pause_job(
+                            job, true, true, &mut engine, &mut pool, &mut free_dflash_slots, &mut paused,
+                        ) {
+                            Ok(()) => {
+                                total_pauses += 1;
+                                enforce_paused_ddr4_budget(&mut paused, cfg.paused_ddr4_budget_bytes, &paused_dir);
+                            }
+                            Err(job) => {
+                                fail_job(*job, e.to_string(), &mut pool, &mut free_dflash_slots, &metrics_bg);
+                            }
+                        }
+                        i = 0;
+                    }
+                    if active_decode.is_empty() {
+                        continue;
                     }
 
                     // Opt 5.1: Keep speculative decoding active even while another prompt is chunk-prefilling
@@ -2634,23 +2645,6 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                                     && !(cfg.adaptive_spec && j.spec_cooldown > 0)
                             });
                         if let Some(u_idx) = unsynced_idx {
-                            let next_len = active_decode[u_idx].seq_len + 1;
-                            let need_p = ((next_len + PAGE_SIZE - 1) / PAGE_SIZE)
-                                .saturating_sub(active_decode[u_idx].block_table.len());
-                            free_vram_pages_from_paused(
-                                &mut paused, need_p, &engine, &mut pool,
-                                cfg.paused_ddr4_budget_bytes, &paused_dir,
-                            );
-                            if let Err(e) = pool.ensure_pages(&mut active_decode[u_idx].block_table, next_len) {
-                                let mut job = active_decode.swap_remove(u_idx);
-                                if let Some(ds) = job.dflash_slot.take() {
-                                    free_dflash_slots.push_back(ds);
-                                }
-                                let _ = job.req.event_tx.send(JobEvent::Error(e.to_string()));
-                                pool.release_pages(&job.block_table);
-                                pool.free_swa_slot(job.swa_slot);
-                                continue;
-                            }
                             pool.invalidate_live_gpu_slot(active_decode[u_idx].swa_slot);
                             let swa_slot = active_decode[u_idx].swa_slot;
                             let df_slot = active_decode[u_idx].dflash_slot.unwrap();
@@ -2692,24 +2686,14 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                                             }
                                         }
                                         Err(e) => {
-                                            let mut job = active_decode.swap_remove(u_idx);
-                                            if let Some(ds) = job.dflash_slot.take() {
-                                                free_dflash_slots.push_back(ds);
-                                            }
-                                            let _ = job.req.event_tx.send(JobEvent::Error(e.to_string()));
-                                            pool.release_pages(&job.block_table);
-                                            pool.free_swa_slot(job.swa_slot);
+                                            let job = active_decode.swap_remove(u_idx);
+                                            fail_job(job, e.to_string(), &mut pool, &mut free_dflash_slots, &metrics_bg);
                                         }
                                     }
                                 }
                                 Err(e) => {
-                                    let mut job = active_decode.swap_remove(u_idx);
-                                    if let Some(ds) = job.dflash_slot.take() {
-                                        free_dflash_slots.push_back(ds);
-                                    }
-                                    let _ = job.req.event_tx.send(JobEvent::Error(e.to_string()));
-                                    pool.release_pages(&job.block_table);
-                                    pool.free_swa_slot(job.swa_slot);
+                                    let job = active_decode.swap_remove(u_idx);
+                                    fail_job(job, e.to_string(), &mut pool, &mut free_dflash_slots, &metrics_bg);
                                 }
                             }
                             continue;
@@ -2761,27 +2745,6 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                             .max_tokens
                             .saturating_sub(active_decode[0].generated_count + 1);
                         let max_offer = room_ctx.min(room_gen).min(15);
-                        let target_len = active_decode[0].seq_len + max_offer + 1;
-                        let need_p = ((target_len + PAGE_SIZE - 1) / PAGE_SIZE)
-                            .saturating_sub(active_decode[0].block_table.len());
-                        free_vram_pages_from_paused(
-                            &mut paused,
-                            need_p,
-                            &engine,
-                            &mut pool,
-                            cfg.paused_ddr4_budget_bytes,
-                            &paused_dir,
-                        );
-                        if let Err(e) = pool.ensure_pages(&mut active_decode[0].block_table, target_len) {
-                            let mut job = active_decode.remove(0);
-                            if let Some(ds) = job.dflash_slot.take() {
-                                free_dflash_slots.push_back(ds);
-                            }
-                            let _ = job.req.event_tx.send(JobEvent::Error(e.to_string()));
-                            pool.release_pages(&job.block_table);
-                            pool.free_swa_slot(job.swa_slot);
-                            continue;
-                        }
                         pool.invalidate_live_gpu_slot(active_decode[0].swa_slot);
 
                         let swa_slot = active_decode[0].swa_slot;
@@ -2854,13 +2817,8 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                                 }
                             }
                             Err(e) => {
-                                let mut job = active_decode.remove(0);
-                                if let Some(ds) = job.dflash_slot.take() {
-                                    free_dflash_slots.push_back(ds);
-                                }
-                                let _ = job.req.event_tx.send(JobEvent::Error(e.to_string()));
-                                pool.release_pages(&job.block_table);
-                                pool.free_swa_slot(job.swa_slot);
+                                let job = active_decode.remove(0);
+                                fail_job(job, e.to_string(), &mut pool, &mut free_dflash_slots, &metrics_bg);
                             }
                         }
                     } else if can_batched_dflash {
@@ -2874,7 +2832,6 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                             _ => 3usize,
                         };
                         let mut max_offers = Vec::with_capacity(b);
-                        let mut page_ok = true;
                         for idx in 0..b {
                             let room_ctx = cfg.max_ctx.saturating_sub(active_decode[idx].seq_len + 1);
                             let room_gen = active_decode[idx]
@@ -2888,42 +2845,9 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                             } else {
                                 room_ctx.min(room_gen).min(per_seq_cap)
                             };
-                            // Under dynamic joint-frontier allocation, any active sequence may receive up to
-                            // `16 - (b - 1)` total nodes in the 16-row batch; ensure enough pages upfront!
-                            let max_alloc_nodes = if offer == 0 {
-                                1
-                            } else {
-                                (16 - (b - 1)).min(cfg.max_ctx.saturating_sub(active_decode[idx].seq_len)).max(1)
-                            };
-                            let target_len = active_decode[idx].seq_len + max_alloc_nodes;
-                            let need_p = ((target_len + PAGE_SIZE - 1) / PAGE_SIZE)
-                                .saturating_sub(active_decode[idx].block_table.len());
-                            free_vram_pages_from_paused(
-                                &mut paused,
-                                need_p,
-                                &engine,
-                                &mut pool,
-                                cfg.paused_ddr4_budget_bytes,
-                                &paused_dir,
-                            );
-                            if let Err(e) = pool.ensure_pages(&mut active_decode[idx].block_table, target_len) {
-                                let mut job = active_decode.swap_remove(idx);
-                                if let Some(ds) = job.dflash_slot.take() {
-                                    free_dflash_slots.push_back(ds);
-                                }
-                                let _ = job.req.event_tx.send(JobEvent::Error(e.to_string()));
-                                pool.release_pages(&job.block_table);
-                                pool.free_swa_slot(job.swa_slot);
-                                page_ok = false;
-                                break;
-                            }
                             pool.invalidate_live_gpu_slot(active_decode[idx].swa_slot);
                             max_offers.push(offer);
                         }
-                        if !page_ok {
-                            continue;
-                        }
-
                         let swa_slots: Vec<usize> = active_decode.iter().map(|j| j.swa_slot).collect();
                         let df_slots: Vec<usize> = active_decode.iter().map(|j| j.dflash_slot.unwrap()).collect();
                         let positions: Vec<usize> = active_decode.iter().map(|j| j.seq_len).collect();
@@ -3017,158 +2941,121 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                             }
                             Err(e) => {
                                 let msg = e.to_string();
-                                for mut job in active_decode.drain(..) {
-                                    if let Some(ds) = job.dflash_slot.take() {
-                                        free_dflash_slots.push_back(ds);
-                                    }
-                                    let _ = job.req.event_tx.send(JobEvent::Error(msg.clone()));
-                                    pool.release_pages(&job.block_table);
-                                    pool.free_swa_slot(job.swa_slot);
+                                for job in active_decode.drain(..) {
+                                    fail_job(job, msg.clone(), &mut pool, &mut free_dflash_slots, &metrics_bg);
                                 }
                             }
                         }
                     } else if !active_decode.is_empty() {
                         // 6c. Bucketed Batched Decode CUDA Graphs (`1 <= B <= 16`)!
-                        // Ensure 1 page room for each decoding sequence
-                        let mut idx = 0;
-                        while idx < active_decode.len() {
-                            let next_len = active_decode[idx].seq_len + 1;
-                            let need_p = ((next_len + PAGE_SIZE - 1) / PAGE_SIZE)
-                                .saturating_sub(active_decode[idx].block_table.len());
-                            free_vram_pages_from_paused(
-                                &mut paused,
-                                need_p,
-                                &engine,
-                                &mut pool,
-                                cfg.paused_ddr4_budget_bytes,
-                                &paused_dir,
-                            );
-                            if let Err(e) = pool.ensure_pages(&mut active_decode[idx].block_table, next_len) {
-                                let mut job = active_decode.swap_remove(idx);
-                                if let Some(ds) = job.dflash_slot.take() {
-                                    free_dflash_slots.push_back(ds);
+                        for job in &active_decode {
+                            pool.invalidate_live_gpu_slot(job.swa_slot);
+                        }
+                        // Bug 3 fix: Feed DFlash 2 residual taps for every job that ALREADY holds a synced
+                        // drafter slot so normal steps (B > 4 or cooldown) NEVER wipe its 2,048-token context!
+                        for j in &mut active_decode {
+                            if j.spec_cooldown > 0 {
+                                j.spec_cooldown -= 1;
+                                if j.spec_cooldown == 0 {
+                                    j.spec_ema_tok_per_step = 2.0; // re-probe speculation cleanly!
+                                    j.spec_steps_seen = 0;
                                 }
-                                let _ = job.req.event_tx.send(JobEvent::Error(e.to_string()));
-                                pool.release_pages(&job.block_table);
-                                pool.free_swa_slot(job.swa_slot);
+                            }
+                        }
+                        // Partition by `abl_on` so mixed batches NEVER contaminate each other!
+                        let mut finished_indices = Vec::new();
+                        let mut errored_indices: Vec<(usize, String)> = Vec::new();
+                        for group_abl in [false, true] {
+                            let grp: Vec<usize> = active_decode
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, j)| j.abl_on == group_abl)
+                                .map(|(i, _)| i)
+                                .collect();
+                            if grp.is_empty() {
                                 continue;
                             }
-                            pool.invalidate_live_gpu_slot(active_decode[idx].swa_slot);
-                            idx += 1;
-                        }
-
-                        if !active_decode.is_empty() {
-                            // Bug 3 fix: Feed DFlash 2 residual taps for every job that ALREADY holds a synced
-                            // drafter slot so normal steps (B > 4 or cooldown) NEVER wipe its 2,048-token context!
-                            for j in &mut active_decode {
-                                if j.spec_cooldown > 0 {
-                                    j.spec_cooldown -= 1;
-                                    if j.spec_cooldown == 0 {
-                                        j.spec_ema_tok_per_step = 2.0; // re-probe speculation cleanly!
-                                        j.spec_steps_seen = 0;
-                                    }
-                                }
-                            }
-                            // Partition by `abl_on` so mixed batches NEVER contaminate each other!
-                            let mut finished_indices = Vec::new();
-                            let mut errored_indices: Vec<(usize, String)> = Vec::new();
-                            for group_abl in [false, true] {
-                                let grp: Vec<usize> = active_decode
-                                    .iter()
-                                    .enumerate()
-                                    .filter(|(_, j)| j.abl_on == group_abl)
-                                    .map(|(i, _)| i)
-                                    .collect();
-                                if grp.is_empty() {
-                                    continue;
-                                }
-                                let slots: Vec<i32> = grp.iter().map(|&i| active_decode[i].swa_slot as i32).collect();
-                                let positions: Vec<i32> = grp.iter().map(|&i| active_decode[i].seq_len as i32).collect();
-                                let tokens: Vec<u32> = grp.iter().map(|&i| active_decode[i].next_tok).collect();
-                                let params_list: Vec<SampleParams> = grp.iter().map(|&i| active_decode[i].req.params).collect();
-                                let mut rng_states: Vec<u64> = grp.iter().map(|&i| active_decode[i].rng_state).collect();
-                                let df_tap_slots: Vec<i32> = grp
-                                    .iter()
-                                    .map(|&i| {
-                                        let j = &active_decode[i];
-                                        if j.dflash_synced {
-                                            j.dflash_slot.map(|s| s as i32).unwrap_or(-1)
-                                        } else {
-                                            -1
-                                        }
-                                    })
-                                    .collect();
-
-                                let step_res = {
-                                    let bt_refs: Vec<&[i32]> = grp.iter().map(|&i| active_decode[i].block_table.as_slice()).collect();
-                                    let cnt_refs: Vec<&HashMap<u32, u32>> = grp.iter().map(|&i| &active_decode[i].token_counts).collect();
-                                    let gd_refs: Vec<Option<&SamplingGuards>> = grp.iter().map(|&i| active_decode[i].guards.as_ref()).collect();
-                                    let lb_refs: Vec<Option<&HashMap<u32, f32>>> = grp.iter().map(|&i| active_decode[i].req.logit_bias.as_ref()).collect();
-                                    engine.decode_batched_paged(
-                                        &slots,
-                                        &positions,
-                                        &bt_refs,
-                                        &tokens,
-                                        &params_list,
-                                        &mut rng_states,
-                                        &cnt_refs,
-                                        &gd_refs,
-                                        &lb_refs,
-                                        group_abl,
-                                        Some(&df_tap_slots),
-                                    )
-                                };
-
-                                match step_res {
-                                    Ok(new_tokens) => {
-                                        for (gi, (tok, lp)) in new_tokens.into_iter().enumerate() {
-                                            let idx = grp[gi];
-                                            if df_tap_slots[gi] < 0 {
-                                                active_decode[idx].dflash_synced = false;
-                                            }
-                                            let fed_tok = active_decode[idx].next_tok;
-                                            active_decode[idx].all_tokens.push(fed_tok);
-                                            active_decode[idx].rng_state = rng_states[gi];
-                                            active_decode[idx].seq_len += 1;
-                                            active_decode[idx].swa_earliest_valid = active_decode[idx]
-                                                .swa_earliest_valid
-                                                .max(active_decode[idx].seq_len.saturating_sub(engine.kv.swa_ring));
-                                            let done = push_and_check_finish(&mut active_decode[idx], tok, lp, &engine.tokenizer);
-                                            if done {
-                                                finished_indices.push(idx);
-                                            } else {
-                                                active_decode[idx].next_tok = tok;
-                                            }
-                                        }
-                                    }
-                                    Err(e) => {
-                                        let msg = e.to_string();
-                                        for &idx in &grp {
-                                            errored_indices.push((idx, msg.clone()));
-                                        }
-                                    }
-                                }
-                            }
-                            if !errored_indices.is_empty() || !finished_indices.is_empty() {
-                                let mut to_remove: Vec<(usize, Option<String>)> = finished_indices
-                                    .into_iter()
-                                    .map(|i| (i, None))
-                                    .chain(errored_indices.into_iter().map(|(i, m)| (i, Some(m))))
-                                    .collect();
-                                to_remove.sort_unstable_by(|a, b| b.0.cmp(&a.0));
-                                to_remove.dedup_by_key(|(i, _)| *i);
-                                for (idx, err_opt) in to_remove {
-                                    let mut job = active_decode.remove(idx);
-                                    if let Some(msg) = err_opt {
-                                        if let Some(ds) = job.dflash_slot.take() {
-                                            free_dflash_slots.push_back(ds);
-                                        }
-                                        let _ = job.req.event_tx.send(JobEvent::Error(msg));
-                                        pool.release_pages(&job.block_table);
-                                        pool.free_swa_slot(job.swa_slot);
+                            let slots: Vec<i32> = grp.iter().map(|&i| active_decode[i].swa_slot as i32).collect();
+                            let positions: Vec<i32> = grp.iter().map(|&i| active_decode[i].seq_len as i32).collect();
+                            let tokens: Vec<u32> = grp.iter().map(|&i| active_decode[i].next_tok).collect();
+                            let params_list: Vec<SampleParams> = grp.iter().map(|&i| active_decode[i].req.params).collect();
+                            let mut rng_states: Vec<u64> = grp.iter().map(|&i| active_decode[i].rng_state).collect();
+                            let df_tap_slots: Vec<i32> = grp
+                                .iter()
+                                .map(|&i| {
+                                    let j = &active_decode[i];
+                                    if j.dflash_synced {
+                                        j.dflash_slot.map(|s| s as i32).unwrap_or(-1)
                                     } else {
-                                        finalize_active_job(job, &mut engine, &mut pool, &mut free_dflash_slots, &metrics_bg);
+                                        -1
                                     }
+                                })
+                                .collect();
+
+                            let step_res = {
+                                let bt_refs: Vec<&[i32]> = grp.iter().map(|&i| active_decode[i].block_table.as_slice()).collect();
+                                let cnt_refs: Vec<&HashMap<u32, u32>> = grp.iter().map(|&i| &active_decode[i].token_counts).collect();
+                                let gd_refs: Vec<Option<&SamplingGuards>> = grp.iter().map(|&i| active_decode[i].guards.as_ref()).collect();
+                                let lb_refs: Vec<Option<&HashMap<u32, f32>>> = grp.iter().map(|&i| active_decode[i].req.logit_bias.as_ref()).collect();
+                                engine.decode_batched_paged(
+                                    &slots,
+                                    &positions,
+                                    &bt_refs,
+                                    &tokens,
+                                    &params_list,
+                                    &mut rng_states,
+                                    &cnt_refs,
+                                    &gd_refs,
+                                    &lb_refs,
+                                    group_abl,
+                                    Some(&df_tap_slots),
+                                )
+                            };
+
+                            match step_res {
+                                Ok(new_tokens) => {
+                                    for (gi, (tok, lp)) in new_tokens.into_iter().enumerate() {
+                                        let idx = grp[gi];
+                                        if df_tap_slots[gi] < 0 {
+                                            active_decode[idx].dflash_synced = false;
+                                        }
+                                        let fed_tok = active_decode[idx].next_tok;
+                                        active_decode[idx].all_tokens.push(fed_tok);
+                                        active_decode[idx].rng_state = rng_states[gi];
+                                        active_decode[idx].seq_len += 1;
+                                        active_decode[idx].swa_earliest_valid = active_decode[idx]
+                                            .swa_earliest_valid
+                                            .max(active_decode[idx].seq_len.saturating_sub(engine.kv.swa_ring));
+                                        let done = push_and_check_finish(&mut active_decode[idx], tok, lp, &engine.tokenizer);
+                                        if done {
+                                            finished_indices.push(idx);
+                                        } else {
+                                            active_decode[idx].next_tok = tok;
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    let msg = e.to_string();
+                                    for &idx in &grp {
+                                        errored_indices.push((idx, msg.clone()));
+                                    }
+                                }
+                            }
+                        }
+                        if !errored_indices.is_empty() || !finished_indices.is_empty() {
+                            let mut to_remove: Vec<(usize, Option<String>)> = finished_indices
+                                .into_iter()
+                                .map(|i| (i, None))
+                                .chain(errored_indices.into_iter().map(|(i, m)| (i, Some(m))))
+                                .collect();
+                            to_remove.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+                            to_remove.dedup_by_key(|(i, _)| *i);
+                            for (idx, err_opt) in to_remove {
+                                let job = active_decode.remove(idx);
+                                if let Some(msg) = err_opt {
+                                    fail_job(job, msg, &mut pool, &mut free_dflash_slots, &metrics_bg);
+                                } else {
+                                    finalize_active_job(job, &mut engine, &mut pool, &mut free_dflash_slots, &metrics_bg);
                                 }
                             }
                         }
@@ -3315,5 +3202,157 @@ mod tests {
         // When explicitly opted in, private IP literals are permitted (userinfo still rejected).
         assert!(validate_and_resolve_http_url("http://127.0.0.1:8080/img.png", true).is_ok());
         assert!(validate_and_resolve_http_url("http://user@127.0.0.1/img.png", true).is_err());
+    }
+
+    #[test]
+    fn ssrf_filter_sees_through_ipv6_forms_of_ipv4_addresses() {
+        let forbidden = |ip: &str| is_forbidden_media_ip(ip.parse().unwrap());
+        for ip in [
+            "64:ff9b::127.0.0.1", "64:ff9b::a9fe:a9fe", "64:ff9b:1::1", "2002:7f00:1::", "2002:c0a8:101::1",
+            "2001:0:4136:e378:8000:63bf:3fff:fdd2", "2001:db8::1", "::ffff:10.0.0.1", "::7f00:1", "192.0.0.8",
+        ] {
+            assert!(forbidden(ip), "{ip}");
+        }
+        for ip in ["64:ff9b::8.8.8.8", "2002:808:808::1", "2606:4700:4700::1111", "2001:4860:4860::8888", "1.1.1.1"] {
+            assert!(!forbidden(ip), "{ip}");
+        }
+    }
+
+    #[test]
+    fn relative_redirects_follow_the_path_not_the_query() {
+        let go = |current: &str, loc: &str| {
+            let (.., origin) = parse_http_url_parts(current).unwrap();
+            resolve_redirect_url(&origin, current, loc).unwrap()
+        };
+        assert_eq!(go("https://a.com", "x.png"), "https://a.com/x.png");
+        assert_eq!(go("https://a.com?u=b/c", "x.png"), "https://a.com/x.png");
+        assert_eq!(go("https://a.com/d/e.png?u=b/c#f/g", "x.png"), "https://a.com/d/x.png");
+        assert_eq!(go("https://a.com/d/e.png", "?v=2"), "https://a.com/d/e.png?v=2");
+        assert_eq!(go("https://a.com/d/e", "/x"), "https://a.com/x");
+        assert_eq!(go("https://a.com/d/e", "//b.com/x"), "https://b.com/x");
+        assert_eq!(go("https://a.com/d/e", "http://b.com/x"), "http://b.com/x");
+    }
+
+    #[test]
+    fn curl_is_confined_to_the_checked_address() {
+        let cmd = curl_fetch_command(
+            "http://a.com/[1-5].png",
+            Some("a.com:80:1.2.3.4"),
+            std::path::Path::new("h"),
+            std::path::Path::new("b"),
+        );
+        let args: Vec<_> = cmd.get_args().map(|a| a.to_str().unwrap()).collect();
+        assert_eq!(args[0], "-q", "only honoured as the first option");
+        assert!(args.contains(&"-g"));
+        assert!(args.windows(2).any(|w| w == ["--noproxy", "*"]));
+        assert!(args.windows(2).any(|w| w == ["--resolve", "a.com:80:1.2.3.4"]));
+        assert!(args.windows(2).any(|w| w == ["--max-redirs", "0"]));
+        assert_eq!(args[args.len() - 2..], ["--", "http://a.com/[1-5].png"]);
+    }
+
+    fn queued(id: u64, tokens: Vec<u32>, media_spans: Vec<MediaSpanIdentity>) -> PreparedJob {
+        let (event_tx, _) = mpsc::unbounded_channel();
+        PreparedJob {
+            id,
+            req: JobRequest {
+                slot_id: String::new(),
+                priority: 0,
+                messages: Vec::new(),
+                tools: None,
+                effort: "off".into(),
+                rf_instruction: None,
+                forced_tool_name: None,
+                forced_tool_prefix: None,
+                require_tool_call: false,
+                params: SampleParams::default(),
+                logit_bias: None,
+                json_schema: None,
+                stop_sequences: Vec::new(),
+                started_in_user: true,
+                pre_encoded_chunks: Vec::new(),
+                preprocessed_media: Vec::new(),
+                pre_tokenized: None,
+                cancel: Arc::new(AtomicBool::new(false)),
+                event_tx,
+            },
+            prompt_tokens: tokens,
+            sys_snap_pos: 0,
+            vision_map: VisionEmbeddingMap::new(),
+            media_spans,
+            skip_prewarm: false,
+            blocked_at: None,
+        }
+    }
+
+    fn prewarm_for(job: &PreparedJob, len: usize) -> Prewarm {
+        Prewarm {
+            tokens: job.prompt_tokens[..len].to_vec(),
+            media_spans: spans_before(&job.media_spans, len),
+            vision_map: VisionEmbeddingMap::new(),
+            swa_slot: 0,
+            block_table: Vec::new(),
+            pos: 0,
+            swa_earliest_valid: 0,
+            abl_on: false,
+            started: Instant::now(),
+        }
+    }
+
+    #[test]
+    fn a_prewarmed_prefix_matches_the_requests_it_was_made_for() {
+        // An image from token 200 to 400, and a shared prefix that ends inside it, at 320.
+        let span = MediaSpanIdentity { start_pos: 200, n_tokens: 200, identity: 7 };
+        let tokens = |tail: u32| (0..321u32).chain([tail]).collect::<Vec<_>>();
+        let mut pending: VecDeque<PreparedJob> =
+            [queued(1, tokens(9001), vec![span]), queued(2, tokens(9002), vec![span])].into();
+        let (idx, len) = find_shared_prefix_candidate(&pending).unwrap();
+        assert_eq!(len, 320);
+        let pw = prewarm_for(&pending[idx], len);
+        assert_eq!(pw.media_spans, [span], "an image that crosses the boundary is part of the prefix");
+
+        // The pool must find the saved entry again for the real request.
+        let mut pool = PagedKvPool::new(64 * 64, 1);
+        let mut bt = Vec::new();
+        pool.ensure_pages(&mut bt, len).unwrap();
+        let buf = glimmer_cuda_buf();
+        pool.register_prefix_full(&pw.tokens, &bt, buf, None, None, 0, false, &pw.media_spans);
+        let hit = pool.match_and_pin_prefix_ex(&pending[1].prompt_tokens, &[span], false, 2560, 2048);
+        assert_eq!(hit.map(|h| h.0), Some(320));
+
+        // Requests that share the prefix wait for it; others don't.
+        assert!(pending.iter().all(|j| pw.serves(j)));
+        let other_image = MediaSpanIdentity { identity: 8, ..span };
+        pending.push_back(queued(3, tokens(9003), vec![other_image]));
+        assert_eq!(next_admissible(&pending, Some(&pw)), Some(2));
+        assert_eq!(next_admissible(&pending, None), Some(0));
+        pending[1].skip_prewarm = true;
+        assert_eq!(next_admissible(&pending, Some(&pw)), Some(1));
+        assert!(find_shared_prefix_candidate(&pending).is_none());
+    }
+
+    fn glimmer_cuda_buf() -> glimmer_runtime::PinnedHostBuf {
+        glimmer_runtime::PinnedHostBuf::empty_for_test()
+    }
+
+    #[test]
+    fn the_newest_low_priority_job_makes_room_first() {
+        assert_eq!(page_victim([(0, 1), (0, 5), (1, 9)].into_iter()), 1);
+        assert_eq!(page_victim([(1, 1), (1, 2)].into_iter()), 1);
+        assert_eq!(page_victim([(1, 3)].into_iter()), 0);
+    }
+
+    #[test]
+    fn finish_reasons_follow_openai() {
+        let reply = |calls: usize, truncated_tool_call| ParsedGlimmerReply {
+            tool_calls: (0..calls)
+                .map(|_| serde_json::from_value(serde_json::json!({"function": {"name": "t", "arguments": "{}"}})).unwrap())
+                .collect(),
+            truncated_tool_call,
+            ..Default::default()
+        };
+        assert_eq!(finish_reason(true, &reply(0, false)), "stop");
+        assert_eq!(finish_reason(false, &reply(0, false)), "length", "including the context limit");
+        assert_eq!(finish_reason(true, &reply(1, false)), "tool_calls");
+        assert_eq!(finish_reason(false, &reply(1, true)), "length", "half a call must not be executed");
     }
 }

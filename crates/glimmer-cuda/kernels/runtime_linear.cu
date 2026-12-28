@@ -1105,8 +1105,8 @@ __global__ void rt_exl3_dequant_i8_kernel(
     constexpr int WORDS = K2 * 4;
     constexpr int TN_BLK = 4;
     constexpr int ROW_U4 = (TN_BLK * WORDS) / 4;
-    __shared__ uint32_t smem_T[TN_BLK][WORDS];
-    __shared__ int8_t smem_W[TN_BLK][16][16];
+    __shared__ __align__(16) uint32_t smem_T[TN_BLK][WORDS];
+    __shared__ __align__(16) int8_t smem_W[TN_BLK][16][16];
 
     int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
     int group_id = lane >> 2, tig = lane & 3;
@@ -1391,14 +1391,14 @@ int run_exl3_k2(
     } else {
         // v2.10.0: Switchable short-prefill EXL3 dispatch via GLIMMER_EXL3_BM32:
         //   0 = BM=64 everywhere (v2.9.0 control)
-        //   1 = BM=32 for M<=96, BM=64 for M>96
-        //   2 = Hybrid (default): BM=32 for 17..32 & 65..96, BM=64+ks2 for 33..64 (1x weight read, 0 tail wave!)
+        //   1 = BM=32 for M<=96, BM=64 for M>96 (default: fastest in the project's own A/B tests)
+        //   2 = Hybrid: BM=32 for 17..32 & 65..96, BM=64+ks2 for 33..64 (measured 3.3 ms slower than 1)
         //   3 = BM=32 for 17..32, BM=64+tail-split for M>=33
         static int bm32_mode = -1;
         if (bm32_mode < 0) {
             const char* env = std::getenv("GLIMMER_EXL3_BM32");
             if (env == nullptr || env[0] == '\0') {
-                bm32_mode = 2;
+                bm32_mode = 1;
             } else {
                 bm32_mode = std::atoi(env);
             }

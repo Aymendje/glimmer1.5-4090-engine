@@ -1,6 +1,9 @@
 pub mod config;
+pub mod digest;
 pub mod exl3;
 pub mod gguf;
 pub mod json_fsm;
+pub mod json_schema;
 pub mod roofline;
 pub mod tokenizer;
+pub mod tool_fsm;

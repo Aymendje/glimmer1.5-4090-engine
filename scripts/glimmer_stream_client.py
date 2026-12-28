@@ -16,7 +16,9 @@ import argparse
 import base64
 import json
 import os
+import select
 import socket
+import ssl
 import struct
 import subprocess
 import sys
@@ -26,22 +28,33 @@ import time
 import urllib.parse
 
 
+def apply_mask(payload: bytes, mask: bytes) -> bytes:
+    """XOR `payload` with the repeating 4-byte mask, as one big integer (fast on whole images)."""
+    n = len(payload)
+    key = (mask * (n // 4 + 1))[:n]
+    return (int.from_bytes(payload, "little") ^ int.from_bytes(key, "little")).to_bytes(n, "little")
+
+
 class WsClient:
     def __init__(self, url: str, api_key: str = ""):
         u = urllib.parse.urlparse(url)
+        if u.scheme not in ("ws", "wss") or not u.hostname:
+            raise ValueError(f"expected a ws:// or wss:// address, got {url!r}")
         host = u.hostname
         port = u.port or (443 if u.scheme == "wss" else 80)
         path = u.path or "/"
         if u.query:
             path += "?" + u.query
         self.sock = socket.create_connection((host, port), timeout=30.0)
-        self.sock.settimeout(None)
+        if u.scheme == "wss":
+            # Checks the server's certificate and host name.
+            self.sock = ssl.create_default_context().wrap_socket(self.sock, server_hostname=host)
         self.lock = threading.Lock()
         key = base64.b64encode(os.urandom(16)).decode()
         auth_hdr = f"Authorization: Bearer {api_key}\r\n" if api_key else ""
         req = (
             f"GET {path} HTTP/1.1\r\n"
-            f"Host: {host}:{port}\r\n"
+            f"Host: {f'[{host}]' if ':' in host else host}:{port}\r\n"
             f"Upgrade: websocket\r\n"
             f"Connection: Upgrade\r\n"
             f"Sec-WebSocket-Key: {key}\r\n"
@@ -59,10 +72,36 @@ class WsClient:
         if b"101 " not in hdr.splitlines()[0]:
             raise RuntimeError(f"WebSocket handshake failed: {hdr.decode(errors='replace')}")
         self.buf = bytearray(rest)
+        self.io_lock = threading.Lock()
+        self.sock.setblocking(False)
+
+    def _io(self, op, writing: bool):
+        """Run one non-blocking socket call, waiting (without the lock) until it can proceed.
+
+        One thread sends frames while another receives, and a TLS connection must not be used by two
+        threads at the same moment.
+        """
+        while True:
+            try:
+                with self.io_lock:
+                    return op()
+            except ssl.SSLWantReadError:
+                wait_to_write = False
+            except ssl.SSLWantWriteError:
+                wait_to_write = True
+            except BlockingIOError:
+                wait_to_write = writing
+            select.select([] if wait_to_write else [self.sock], [self.sock] if wait_to_write else [], [], 1.0)
+
+    def _send_all(self, data: bytes):
+        rest = memoryview(data)
+        while rest:
+            sent = self._io(lambda: self.sock.send(rest), writing=True)
+            rest = rest[sent:]
 
     def _recv_exact(self, n: int) -> bytes:
         while len(self.buf) < n:
-            chunk = self.sock.recv(65536)
+            chunk = self._io(lambda: self.sock.recv(65536), writing=False)
             if not chunk:
                 raise EOFError("WebSocket closed")
             self.buf.extend(chunk)
@@ -83,9 +122,9 @@ class WsClient:
             hdr.append(0x80 | 127)
             hdr.extend(struct.pack("!Q", n))
         hdr.extend(mask)
-        masked = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
+        masked = apply_mask(payload, mask)
         with self.lock:
-            self.sock.sendall(bytes(hdr) + masked)
+            self._send_all(bytes(hdr) + masked)
 
     def send_json(self, obj: dict):
         self._send_frame(0x1, json.dumps(obj).encode("utf-8"))
@@ -106,7 +145,7 @@ class WsClient:
             mask = self._recv_exact(4) if masked else None
             payload = self._recv_exact(length)
             if mask:
-                payload = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
+                payload = apply_mask(payload, mask)
             if opcode == 0x9:
                 self._send_frame(0xA, payload)
                 continue
@@ -145,10 +184,12 @@ def capture_screen_jpeg(display: int = 1) -> bytes:
 
 def iter_ffmpeg_jpegs(source: str, fps: float):
     """Yield raw JPEG frames from an RTSP/HTTP/device/file source via ffmpeg MJPEG pipe."""
+    # FFmpeg refuses to start if an RTSP-only option is given for another kind of source.
+    is_rtsp = source.lower().startswith(("rtsp://", "rtsps://"))
     cmd = [
         "ffmpeg",
         "-loglevel", "error",
-        "-rtsp_transport", "tcp",
+        *(["-rtsp_transport", "tcp"] if is_rtsp else []),
         "-i", source,
         "-vf", f"fps={fps}",
         "-q:v", "4",

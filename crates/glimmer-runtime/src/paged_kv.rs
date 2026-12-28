@@ -169,7 +169,11 @@ impl Drop for OffloadedBuf {
 struct PageMeta {
     ref_count: u32,
     prefix_hash: Option<u64>,
-    last_used: Instant,
+    /// Pool clock when the page was last pinned, released or registered. Pages touched by the same
+    /// operation share one value.
+    last_used: u64,
+    /// Index within the prefix that registered the page.
+    depth: u32,
 }
 
 struct RadixEntry {
@@ -203,6 +207,9 @@ pub struct PagedKvPool {
     pub total_pages: usize,
     pub max_swa_slots: usize,
     pages: Vec<PageMeta>,
+    /// Pages with `ref_count > 0`.
+    n_pinned: usize,
+    clock: u64,
     free_pages: Vec<i32>,
     radix: HashMap<u64, RadixEntry>,
     free_swa_slots: VecDeque<usize>,
@@ -213,13 +220,8 @@ pub struct PagedKvPool {
 impl PagedKvPool {
     pub fn new(max_ctx: usize, max_swa_slots: usize) -> Self {
         let total_pages = max_ctx / PAGE_SIZE;
-        let now = Instant::now();
         let pages = (0..total_pages)
-            .map(|_| PageMeta {
-                ref_count: 0,
-                prefix_hash: None,
-                last_used: now,
-            })
+            .map(|_| PageMeta { ref_count: 0, prefix_hash: None, last_used: 0, depth: 0 })
             .collect();
         let free_pages = (0..total_pages as i32).rev().collect();
         let free_swa_slots = (0..max_swa_slots).collect();
@@ -227,6 +229,8 @@ impl PagedKvPool {
             total_pages,
             max_swa_slots,
             pages,
+            n_pinned: 0,
+            clock: 0,
             free_pages,
             radix: HashMap::new(),
             free_swa_slots,
@@ -236,12 +240,11 @@ impl PagedKvPool {
     }
 
     pub fn reset(&mut self) {
-        let now = Instant::now();
         for p in &mut self.pages {
             p.ref_count = 0;
             p.prefix_hash = None;
-            p.last_used = now;
         }
+        self.n_pinned = 0;
         self.free_pages.clear();
         for id in (0..self.total_pages as i32).rev() {
             self.free_pages.push(id);
@@ -269,7 +272,7 @@ impl PagedKvPool {
     }
 
     pub fn pinned_page_count(&self) -> usize {
-        self.pages.iter().filter(|p| p.ref_count > 0).count()
+        self.n_pinned
     }
 
     /// Number of pages currently available immediately OR evictable from unpinned Radix entries.
@@ -306,7 +309,8 @@ impl PagedKvPool {
         let Some(&end_h) = hashes.last() else { return false };
         self.swa_snapshots
             .get(&(end_h, prefix_len))
-            .is_some_and(|s| s.abl_on == abl_on)
+            // After an eviction the snapshot is still here, but useless until its pages are back.
+            .is_some_and(|s| s.abl_on == abl_on && s.page_hashes.iter().all(|h| self.radix.contains_key(h)))
     }
 
     /// Evict any SWA ring snapshot whose underlying Global Radix pages have been evicted from `self.radix`,
@@ -344,46 +348,63 @@ impl PagedKvPool {
         }
     }
 
-    /// Allocate one physical 64-token page (evicting the LRU unpinned Radix page if `free_pages` is empty).
-    pub fn alloc_page(&mut self) -> Result<i32> {
-        if let Some(pid) = self.free_pages.pop() {
-            let meta = &mut self.pages[pid as usize];
-            meta.ref_count = 1;
-            meta.prefix_hash = None;
-            meta.last_used = Instant::now();
-            return Ok(pid);
-        }
-        let victim = self
-            .pages
-            .iter()
-            .enumerate()
-            .filter(|(_, m)| m.ref_count == 0)
-            .min_by_key(|(_, m)| m.last_used)
-            .map(|(i, _)| i);
-        let Some(vid) = victim else {
+    fn tick(&mut self) -> u64 {
+        self.clock += 1;
+        self.clock
+    }
+
+    /// Allocate `n` physical pages, or none. Uses free pages first, then evicts cached ones in a single
+    /// pass: least recently used first and, within one conversation, from the end. (Without its start,
+    /// the rest of a cached conversation could never be matched again.)
+    pub fn alloc_pages(&mut self, n: usize) -> Result<Vec<i32>> {
+        if !self.can_alloc_pages(n) {
             bail!(
-                "PagedKvPool exhausted all {} pages ({} tokens pinned by active batch!)",
-                self.total_pages,
-                self.total_pages * PAGE_SIZE
+                "PagedKvPool exhausted: need {n} more pages ({} available out of {})",
+                self.unpinned_page_count(),
+                self.total_pages
             );
-        };
-        if let Some(old_h) = self.pages[vid].prefix_hash.take() {
-            self.radix.remove(&old_h);
         }
-        self.pages[vid].ref_count = 1;
-        self.pages[vid].last_used = Instant::now();
-        Ok(vid as i32)
+        let from_free = n.min(self.free_pages.len());
+        let mut out: Vec<i32> = self.free_pages.drain(self.free_pages.len() - from_free..).rev().collect();
+        let evict = n - from_free;
+        if evict > 0 {
+            let mut cached: Vec<(u64, std::cmp::Reverse<u32>, i32)> = self
+                .pages
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| m.ref_count == 0 && m.prefix_hash.is_some())
+                .map(|(i, m)| (m.last_used, std::cmp::Reverse(m.depth), i as i32))
+                .collect();
+            ensure!(cached.len() >= evict, "internal error: page pool lost track of its free pages");
+            cached.select_nth_unstable(evict - 1);
+            out.extend(cached[..evict].iter().map(|c| c.2));
+        }
+        let now = self.tick();
+        for &pid in &out {
+            let meta = &mut self.pages[pid as usize];
+            if let Some(h) = meta.prefix_hash.take() {
+                self.radix.remove(&h);
+            }
+            meta.ref_count = 1;
+            meta.last_used = now;
+        }
+        self.n_pinned += n;
+        Ok(out)
     }
 
     /// Decrement refcount on all pages owned by a finished or offloaded sequence.
     pub fn release_pages(&mut self, block_table: &[i32]) {
+        let now = self.tick();
         for &pid in block_table {
             let meta = &mut self.pages[pid as usize];
             if meta.ref_count > 0 {
                 meta.ref_count -= 1;
-                meta.last_used = Instant::now();
-                if meta.ref_count == 0 && meta.prefix_hash.is_none() {
-                    self.free_pages.push(pid);
+                meta.last_used = now;
+                if meta.ref_count == 0 {
+                    self.n_pinned -= 1;
+                    if meta.prefix_hash.is_none() {
+                        self.free_pages.push(pid);
+                    }
                 }
             }
         }
@@ -447,7 +468,7 @@ impl PagedKvPool {
             .filter(|m| m.start_pos < prefix_len)
             .collect();
         let hashes = compute_page_hashes_ex(&tokens[..prefix_len], &clamped_media, abl_on);
-        let now = Instant::now();
+        let now = self.tick();
         for p in 0..n_full {
             let h = hashes[p];
             let pid = block_table[p];
@@ -460,6 +481,7 @@ impl PagedKvPool {
                 if meta.prefix_hash.is_none() {
                     meta.prefix_hash = Some(h);
                     meta.last_used = now;
+                    meta.depth = p as u32;
                     self.radix.insert(
                         h,
                         RadixEntry {
@@ -506,7 +528,7 @@ impl PagedKvPool {
                 swa_pinned,
                 dflash_pinned,
                 live_gpu_slot,
-                last_used: now,
+                last_used: Instant::now(),
             },
         ) {
             if evicted_buf.is_none() {
@@ -619,15 +641,16 @@ impl PagedKvPool {
                 }
             }
             if all_ok {
-                let now = Instant::now();
+                let now = self.tick();
                 for &pid in &matched_pages {
                     let meta = &mut self.pages[pid as usize];
+                    self.n_pinned += usize::from(meta.ref_count == 0);
                     meta.ref_count += 1;
                     meta.last_used = now;
                 }
                 let (live_slot, inherited_earliest) =
                     if let Some(snap) = self.swa_snapshots.get_mut(&swa_key) {
-                        snap.last_used = now;
+                        snap.last_used = Instant::now();
                         (snap.live_gpu_slot, snap.earliest_valid_pos)
                     } else {
                         (None, 0)
@@ -647,32 +670,14 @@ impl PagedKvPool {
     }
 
     /// Ensure `block_table` has enough allocated physical pages to cover `total_tokens` positions.
-    /// Atomic: rolls back any newly allocated pages on failure so zero pages leak!
+    /// On failure, allocates nothing.
     pub fn ensure_pages(&mut self, block_table: &mut Vec<i32>, total_tokens: usize) -> Result<()> {
         let needed = (total_tokens + PAGE_SIZE - 1) / PAGE_SIZE;
         ensure!(needed <= self.total_pages, "sequence length {total_tokens} exceeds max_ctx");
         if block_table.len() >= needed {
             return Ok(());
         }
-        let add = needed - block_table.len();
-        if !self.can_alloc_pages(add) {
-            bail!(
-                "PagedKvPool exhausted: need {add} more pages ({} available out of {})",
-                self.unpinned_page_count(),
-                self.total_pages
-            );
-        }
-        let mut newly_alloc = Vec::with_capacity(add);
-        for _ in 0..add {
-            match self.alloc_page() {
-                Ok(pid) => newly_alloc.push(pid),
-                Err(e) => {
-                    self.release_pages(&newly_alloc);
-                    return Err(e);
-                }
-            }
-        }
-        block_table.extend_from_slice(&newly_alloc);
+        block_table.extend(self.alloc_pages(needed - block_table.len())?);
         Ok(())
     }
 
@@ -835,5 +840,86 @@ mod tests {
             .expect("matching media identity and abl_on must hit");
         assert_eq!(hit.0, 256);
         pool.release_pages(&hit.1);
+    }
+
+    fn register(pool: &mut PagedKvPool, tokens: &[u32]) -> Vec<i32> {
+        let mut bt = Vec::new();
+        pool.ensure_pages(&mut bt, tokens.len()).unwrap();
+        pool.register_prefix_full(tokens, &bt, PinnedHostBuf::empty_for_test(), None, None, 0, false, &[]);
+        bt
+    }
+
+    #[test]
+    fn eviction_removes_the_oldest_chat_first_and_from_its_end() {
+        let mut pool = PagedKvPool::new(8 * 64, 1);
+        let old: Vec<u32> = (0..4 * 64).collect();
+        let new: Vec<u32> = (1000..1000 + 4 * 64).collect();
+        let old_bt = register(&mut pool, &old);
+        pool.release_pages(&old_bt);
+        let new_bt = register(&mut pool, &new);
+        pool.release_pages(&new_bt);
+
+        let taken = pool.alloc_pages(3).unwrap();
+        let mut want = old_bt[1..].to_vec();
+        want.sort_unstable();
+        let mut got = taken.clone();
+        got.sort_unstable();
+        assert_eq!(got, want, "the start of the old chat and all of the new one must survive");
+        assert_eq!(pool.pinned_page_count(), 3);
+        // The old chat's first page can still be matched with a snapshot of that length.
+        assert!(pool.radix.contains_key(&compute_page_hashes(&old)[0]));
+        pool.release_pages(&taken);
+        assert_eq!(pool.pinned_page_count(), 0);
+    }
+
+    #[test]
+    fn a_prompt_is_saved_again_after_its_pages_were_evicted() {
+        let mut pool = PagedKvPool::new(4 * 64, 1);
+        let tokens: Vec<u32> = (0..4 * 64).collect();
+        let bt = register(&mut pool, &tokens);
+        assert!(pool.has_exact_swa_snapshot(&tokens, &[], false));
+        pool.release_pages(&bt);
+        let taken = pool.alloc_pages(1).unwrap();
+        assert!(!pool.has_exact_swa_snapshot(&tokens, &[], false), "a snapshot without its pages is useless");
+        pool.release_pages(&taken);
+    }
+
+    #[test]
+    fn pinned_count_matches_a_full_scan() {
+        let mut pool = PagedKvPool::new(64 * 64, 2);
+        let mut held: Vec<Vec<i32>> = Vec::new();
+        let mut seed = 5u64;
+        for step in 0..2000u32 {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            let r = (seed >> 33) as usize;
+            match r % 4 {
+                0 if !held.is_empty() => {
+                    let bt = held.swap_remove(r / 4 % held.len());
+                    pool.release_pages(&bt);
+                }
+                1 => {
+                    // Few distinct prompts, so that pages are shared between requests.
+                    let start = (r / 4 % 5) as u32 * 10_000;
+                    let tokens: Vec<u32> = (start..start + 65 + (r / 32 % 400) as u32).collect();
+                    if let Some(hit) = pool.match_and_pin_prefix_ex(&tokens, &[], false, 2560, 2048) {
+                        held.push(hit.1);
+                    } else if pool.can_alloc_pages(tokens.len().div_ceil(64)) {
+                        held.push(register(&mut pool, &tokens));
+                    }
+                }
+                _ => {
+                    let n = r / 4 % 9;
+                    let before = pool.unpinned_page_count();
+                    match pool.alloc_pages(n) {
+                        Ok(bt) => held.push(bt),
+                        Err(_) => assert!(before < n),
+                    }
+                }
+            }
+            let scan = pool.pages.iter().filter(|p| p.ref_count > 0).count();
+            assert_eq!(pool.pinned_page_count(), scan, "step {step}");
+            let cached = pool.pages.iter().filter(|p| p.ref_count == 0 && p.prefix_hash.is_some()).count();
+            assert_eq!(pool.free_pages.len() + cached + scan, pool.total_pages, "step {step}: a page was lost");
+        }
     }
 }

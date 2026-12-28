@@ -268,7 +268,7 @@ __global__ void exl3_gemv_v2_sm89_kernel(
     constexpr int ROW_WORDS = TN_BLK * WORDS; // 96, 112, 128, 160 u32 (all multiples of 16 u32 -> exact uint4!)
     constexpr int ROW_U4 = ROW_WORDS / 4;     // 24, 28, 32, 40 uint4 per tk row!
 
-    __shared__ uint32_t smem_T[TK_BLK][TN_BLK][WORDS];
+    __shared__ __align__(16) uint32_t smem_T[TK_BLK][TN_BLK][WORDS];
 
     int tid = threadIdx.x;    // 0..127
     int warp_id = tid >> 5;   // 0..3
@@ -365,8 +365,8 @@ __global__ void exl3_tc_gemm_v2_sm89_kernel(
     constexpr int ROW_WORDS = TN_BLK * WORDS;
     constexpr int ROW_U4 = ROW_WORDS / 4; // 24, 28, 32, 40
 
-    __shared__ __half smem_X[BM][32 + 8];
-    __shared__ uint32_t smem_T[TK_BLK][TN_BLK][WORDS];
+    __shared__ __align__(16) __half smem_X[BM][32 + 8];
+    __shared__ __align__(16) uint32_t smem_T[TK_BLK][TN_BLK][WORDS];
 
     int tid = threadIdx.x;
     int warp_id = tid >> 5;
@@ -612,8 +612,8 @@ __global__ void exl3_dequant_to_i8_kernel(
     constexpr int TN_BLK = 4;
     constexpr int ROW_U4 = (TN_BLK * WORDS) / 4; // 24, 28, 32, 40
 
-    __shared__ uint32_t smem_T[TN_BLK][WORDS];
-    __shared__ int8_t smem_W[TN_BLK][16][16]; // [dn][c=0..15][r=0..15] -> 16B per row = 1 uint4!
+    __shared__ __align__(16) uint32_t smem_T[TN_BLK][WORDS];
+    __shared__ __align__(16) int8_t smem_W[TN_BLK][16][16]; // [dn][c=0..15][r=0..15] -> 16B per row = 1 uint4!
 
     int tid = threadIdx.x;    // 0..127
     int warp_id = tid >> 5;   // 0..3

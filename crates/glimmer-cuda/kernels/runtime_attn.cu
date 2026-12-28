@@ -91,8 +91,8 @@ __global__ void rt_swa_decode_splitk_f16_kernel(
     float m1 = -1e30f, l1 = 0.0f, o1_0 = 0, o1_1 = 0, o1_2 = 0, o1_3 = 0;
 
     constexpr int T_TILE = 32;
-    __shared__ __half smem_K[T_TILE][RT_D];
-    __shared__ __half smem_V[T_TILE][RT_D];
+    __shared__ __align__(16) __half smem_K[T_TILE][RT_D];
+    __shared__ __align__(16) __half smem_V[T_TILE][RT_D];
 
     const __half* k_base = K_ring + static_cast<size_t>(kvh) * swa_ring * RT_D;
     const __half* v_base = V_ring + static_cast<size_t>(kvh) * swa_ring * RT_D;
@@ -830,8 +830,8 @@ __global__ void rt_global_decode_v1_kernel(
     float m1 = -1e30f, l1 = 0.0f, o1_0 = 0, o1_1 = 0, o1_2 = 0, o1_3 = 0;
 
     constexpr int T_TILE = 32;
-    __shared__ __half smem_K[T_TILE][RT_D];
-    __shared__ __half smem_V[T_TILE][RT_D];
+    __shared__ __align__(16) __half smem_K[T_TILE][RT_D];
+    __shared__ __align__(16) __half smem_V[T_TILE][RT_D];
 
     const size_t head_base = static_cast<size_t>(kvh) * max_ctx * 4;
     const uint4* kq_base = K_qs + head_base;
@@ -902,9 +902,9 @@ __global__ void rt_global_decode_v2_tc_kernel(
     int group_id = lane >> 2, tig = lane & 3;
 
     constexpr int T_TILE = 64;
-    __shared__ __half smem_Q[RT_GQA][RT_D + 8];
-    __shared__ __half smem_K[T_TILE][RT_D + 8];
-    __shared__ __half smem_V[T_TILE][RT_D + 8];
+    __shared__ __align__(16) __half smem_Q[RT_GQA][RT_D + 8];
+    __shared__ __align__(16) __half smem_K[T_TILE][RT_D + 8];
+    __shared__ __align__(16) __half smem_V[T_TILE][RT_D + 8];
 
     const float scale = rsqrtf(static_cast<float>(RT_D));
     for (int idx = tid; idx < RT_GQA * RT_D; idx += 128) {
@@ -2635,8 +2635,8 @@ __global__ void rt_global_decode_q4_paged_batched_kernel(
     float m1 = -1e30f, l1 = 0.0f, o1_0 = 0, o1_1 = 0, o1_2 = 0, o1_3 = 0;
 
     constexpr int T_TILE = 32;
-    __shared__ __half smem_K[T_TILE][RT_D];
-    __shared__ __half smem_V[T_TILE][RT_D];
+    __shared__ __align__(16) __half smem_K[T_TILE][RT_D];
+    __shared__ __align__(16) __half smem_V[T_TILE][RT_D];
 
     const size_t head_base = static_cast<size_t>(kvh) * max_ctx * 4;
     const uint4* kq_base = K_qs + head_base;
@@ -3262,8 +3262,8 @@ __global__ void rt_swa_decode_splitk_q8_kernel(
     float m1 = -1e30f, l1 = 0.0f, o1_0 = 0, o1_1 = 0, o1_2 = 0, o1_3 = 0;
 
     constexpr int T_TILE = 32;
-    __shared__ __half smem_K[T_TILE][RT_D];
-    __shared__ __half smem_V[T_TILE][RT_D];
+    __shared__ __align__(16) __half smem_K[T_TILE][RT_D];
+    __shared__ __align__(16) __half smem_V[T_TILE][RT_D];
 
     size_t h_sc = static_cast<size_t>(kvh) * swa_ring * 4;
     const int8_t* kq_b = K_qs + h_sc * 32;
@@ -3521,8 +3521,8 @@ __global__ void rt_swa_decode_batched_splitk_q8_kernel(
     float m1 = -1e30f, l1 = 0.0f, o1_0 = 0, o1_1 = 0, o1_2 = 0, o1_3 = 0;
 
     constexpr int T_TILE = 32;
-    __shared__ __half smem_K[T_TILE][RT_D];
-    __shared__ __half smem_V[T_TILE][RT_D];
+    __shared__ __align__(16) __half smem_K[T_TILE][RT_D];
+    __shared__ __align__(16) __half smem_V[T_TILE][RT_D];
 
     size_t slot_sc_stride = static_cast<size_t>(RT_HKV) * swa_ring * 4;
     size_t h_sc = static_cast<size_t>(slot_idx) * slot_sc_stride + static_cast<size_t>(kvh) * swa_ring * 4;
@@ -3768,24 +3768,14 @@ int glimmer_rt_swa_attn_tree(
     return 0;
 }
 
-int glimmer_rt_swa_attn_dyn(
-    void* stream, const float* Q, const float* K, const float* V,
-    void* K_ring, void* V_ring, float* part_O, float* part_m, float* part_l, float* O,
-    int start_pos, const int* d_pos, const int* d_slot, int seq_len, int swa_ring, int window
-) {
-    return glimmer_rt_swa_attn_tree(
-        stream, Q, K, V, K_ring, V_ring, part_O, part_m, part_l, O,
-        start_pos, d_pos, d_slot, nullptr, nullptr, seq_len, swa_ring, window);
-}
-
 int glimmer_rt_swa_attn(
     void* stream, const float* Q, const float* K, const float* V,
     void* K_ring, void* V_ring, float* part_O, float* part_m, float* part_l, float* O,
     int start_pos, const int* d_pos, int seq_len, int swa_ring, int window
 ) {
-    return glimmer_rt_swa_attn_dyn(
+    return glimmer_rt_swa_attn_tree(
         stream, Q, K, V, K_ring, V_ring, part_O, part_m, part_l, O,
-        start_pos, d_pos, nullptr, seq_len, swa_ring, window);
+        start_pos, d_pos, nullptr, nullptr, nullptr, seq_len, swa_ring, window);
 }
 
 int glimmer_rt_global_attn_q4(

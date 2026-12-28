@@ -10,7 +10,7 @@ members = [
 ]
 
 [workspace.package]
-version = "2.15.0"
+version = "2.16.0"
 edition = "2021"
 license = "MIT"
 
@@ -21,12 +21,13 @@ serde_json = { version = "1.0", features = ["preserve_order"] }
 clap = { version = "4.5", features = ["derive"] }
 memmap2 = "0.9"
 fancy-regex = "0.14"
-tokio = { version = "1.44", features = ["rt-multi-thread", "macros", "sync", "signal", "time"] }
+tokio = { version = "1.44", features = ["rt-multi-thread", "macros", "sync", "signal", "time", "net", "io-util"] }
 axum = { version = "0.8", features = ["ws"] }
 futures-util = "0.3"
 tokio-stream = "0.1"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
 base64 = "0.22"
+zip = { version = "9.10", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [profile.release]
 opt-level = 3

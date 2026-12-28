@@ -65,7 +65,9 @@ pub fn inspect_exl3_dir(dir: &Path) -> Result<Exl3Inventory> {
 
         blob_file.seek(SeekFrom::Start(offset))?;
         let mut hdr = [0u8; 16];
-        blob_file.read_exact(&mut hdr)?;
+        blob_file
+            .read_exact(&mut hdr)
+            .with_context(|| format!("record {name} at offset {offset} is past the end of dense.exl3"))?;
         if &hdr[0..4] != b"EXL3" {
             bail!(
                 "record {name} at offset {offset} has invalid magic {:?}",
@@ -134,20 +136,20 @@ impl Exl3Blob {
         let Some(rec) = self.records.get(name) else {
             return Ok(None);
         };
-        let off = rec.offset as usize;
         let k = rec.k as usize;
         let n = rec.n as usize;
-        let suh_start = off + 16;
-        let suh_end = suh_start + 2 * k;
-        let svh_end = suh_end + 2 * n;
-        let tile_words = (rec.k2 as usize) * 4;
-        let tr_bytes = (k / 16) * (n / 16) * tile_words * 4;
-        let tr_end = svh_end + tr_bytes;
+        // Sizes come from the file, so compute in u128: it can't overflow.
+        let suh_start = u128::from(rec.offset) + 16;
+        let suh_end = suh_start + 2 * k as u128;
+        let svh_end = suh_end + 2 * n as u128;
+        let tile_words = u128::from(rec.k2) * 4;
+        let tr_end = svh_end + (k as u128 / 16) * (n as u128 / 16) * tile_words * 4;
         ensure!(
-            tr_end <= self.mmap.len(),
+            tr_end <= self.mmap.len() as u128,
             "EXL3 tensor {name} out of bounds ({tr_end} > {})",
             self.mmap.len()
         );
+        let [suh_start, suh_end, svh_end, tr_end] = [suh_start, suh_end, svh_end, tr_end].map(|v| v as usize);
         Ok(Some(Exl3TensorSlices {
             k2: rec.k2,
             cb: rec.cb,

@@ -234,12 +234,6 @@ extern "C" {
         part_o: *mut c_float, part_m: *mut c_float, part_l: *mut c_float, o: *mut c_float,
         start_pos: c_int, d_pos: *const c_int, seq_len: c_int, swa_ring: c_int, window: c_int,
     ) -> c_int;
-    pub fn glimmer_rt_swa_attn_dyn(
-        stream: *mut c_void, q: *const c_float, k: *const c_float, v: *const c_float,
-        k_ring: *mut c_void, v_ring: *mut c_void,
-        part_o: *mut c_float, part_m: *mut c_float, part_l: *mut c_float, o: *mut c_float,
-        start_pos: c_int, d_pos: *const c_int, d_slot: *const c_int, seq_len: c_int, swa_ring: c_int, window: c_int,
-    ) -> c_int;
     pub fn glimmer_rt_swa_attn_tree(
         stream: *mut c_void, q: *const c_float, k: *const c_float, v: *const c_float,
         k_ring: *mut c_void, v_ring: *mut c_void,

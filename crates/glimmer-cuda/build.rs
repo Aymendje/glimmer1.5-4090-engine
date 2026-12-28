@@ -20,6 +20,7 @@ fn main() {
         "kernels/runtime_vision.cu",
     ];
 
+    println!("cargo:rerun-if-env-changed=CUDA_HOME");
     println!("cargo:rerun-if-changed=kernels/common.cuh");
     let mut objs = Vec::new();
     for src in &kernels {

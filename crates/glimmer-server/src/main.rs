@@ -1,5 +1,7 @@
 mod scheduler;
 mod stream_vision;
+#[cfg(test)]
+mod e2e_tests;
 
 use anyhow::Result;
 use axum::{
@@ -14,12 +16,12 @@ use axum::{
     Json, Router,
 };
 use clap::Parser;
-use glimmer_core::json_fsm::SchemaNode;
+use glimmer_core::json_schema::{CompiledSchema, SchemaOptions};
 use glimmer_core::tokenizer::{ChatMessage, StreamDelta};
 use glimmer_runtime::{EngineOptions, GlimmerEngine, SampleParams};
 use scheduler::{
     preprocess_job_media, spawn_scheduler, IngestConfig, JobEvent, JobRequest, SchedulerCmd,
-    SchedulerConfig, SchedulerHandle, SCHED_STATE_BUSY, SCHED_STATE_DEAD,
+    SchedulerConfig, SchedulerHandle, SCHED_STATE_BUSY, SCHED_STATE_DEAD, SHUTDOWN_MESSAGE,
 };
 use stream_vision::{
     http_config_vision_stream, http_delete_vision_stream, http_list_vision_streams,
@@ -31,15 +33,16 @@ use std::convert::Infallible;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, oneshot, Semaphore};
 use tokio_stream::wrappers::ReceiverStream;
 
 static REQ_SEQ: AtomicU64 = AtomicU64::new(1);
 
-struct CancelOnDrop(Option<Arc<AtomicBool>>);
+/// Sets a cancel flag when dropped, i.e. when the client that wanted the work goes away.
+pub(crate) struct CancelOnDrop(Option<Arc<AtomicBool>>);
 impl CancelOnDrop {
-    fn new(flag: Arc<AtomicBool>) -> Self {
+    pub(crate) fn new(flag: Arc<AtomicBool>) -> Self {
         Self(Some(flag))
     }
     fn defuse(&mut self) {
@@ -216,7 +219,14 @@ pub(crate) struct AppState {
     /// TODO(security): When unset, assumes trusted localhost / private Tailscale gateway isolation
     /// behind LiteLLM, which also handles rate limiting and external TLS termination.
     pub(crate) api_key: Option<String>,
+    /// Set when shutdown begins: running replies may finish, new work is refused.
+    pub(crate) shutting_down: AtomicBool,
 }
+
+/// How long running replies get to finish on shutdown before they are cut off. Together with the
+/// time to save the cache, this must stay under Docker's `stop_grace_period` (30 s).
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(6);
+const SHUTDOWN_SAVE: Duration = Duration::from_secs(20);
 
 #[derive(Deserialize, Default)]
 struct StreamOptions {
@@ -289,30 +299,33 @@ fn unix_ts() -> u64 {
 }
 
 fn openai_error_response(status: StatusCode, err_type: &str, msg: impl Into<String>) -> Response {
-    (
-        status,
-        Json(serde_json::json!({
-            "error": {
-                "message": msg.into(),
-                "type": err_type,
-                "param": null,
-                "code": null
-            }
-        })),
-    )
-        .into_response()
+    (status, Json(openai_error_body(err_type, msg))).into_response()
 }
 
-fn is_client_error_message(msg: &str) -> bool {
+/// HTTP status and OpenAI error type for a failure reported by the scheduler.
+fn classify_error(msg: &str) -> (StatusCode, &'static str) {
+    if msg == SHUTDOWN_MESSAGE {
+        return (StatusCode::SERVICE_UNAVAILABLE, "server_error");
+    }
     let m = msg.to_ascii_lowercase();
-    m.contains("max_ctx")
-        || m.contains("too long")
-        || m.contains("exceeds")
-        || m.contains("invalid")
-        || m.contains("missing")
-        || m.contains("unsupported")
-        || m.contains("blocked")
-        || m.contains("cancelled")
+    let client = ["max_ctx", "too long", "exceeds", "invalid", "missing", "unsupported", "blocked", "cancelled"];
+    if client.iter().any(|k| m.contains(k)) {
+        (StatusCode::BAD_REQUEST, "invalid_request_error")
+    } else {
+        (StatusCode::INTERNAL_SERVER_ERROR, "server_error")
+    }
+}
+
+fn openai_error_body(err_type: &str, msg: impl Into<String>) -> serde_json::Value {
+    serde_json::json!({
+        "error": { "message": msg.into(), "type": err_type, "param": null, "code": null }
+    })
+}
+
+/// A configured secret without stray whitespace, or `None` if it is empty. A newline copied along with
+/// a key would otherwise lock everyone out.
+fn clean_secret(raw: Option<String>) -> Option<String> {
+    raw.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
 }
 
 fn ct_eq(a: &[u8], b: &[u8]) -> bool {
@@ -345,6 +358,14 @@ fn check_api_auth(expected_key: Option<&str>, headers: &HeaderMap) -> Result<(),
     }
 }
 
+/// Refuse new work once shutdown has begun. Clients on open connections could otherwise keep sending.
+async fn drain_middleware(State(state): State<Arc<AppState>>, req: Request, next: Next) -> Response {
+    if state.shutting_down.load(Ordering::Relaxed) && req.uri().path().starts_with("/v1/") {
+        return openai_error_response(StatusCode::SERVICE_UNAVAILABLE, "server_error", SHUTDOWN_MESSAGE);
+    }
+    next.run(req).await
+}
+
 async fn security_headers_middleware(req: Request, next: Next) -> Response {
     let mut resp = next.run(req).await;
     let h = resp.headers_mut();
@@ -373,12 +394,26 @@ fn is_ha_model(model: &str) -> bool {
     m == "ha" || m.ends_with("-ha") || m.ends_with("/ha")
 }
 
-async fn health(State(state): State<Arc<AppState>>) -> Response {
+/// Anyone may ask whether the server is up (Docker's health check does). If an API key is set, the
+/// details need it.
+async fn health(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     let sched_state = state.scheduler.scheduler_state.load(Ordering::Relaxed);
     let last_act = state.scheduler.last_activity_unix.load(Ordering::Relaxed);
     let now = unix_ts();
     let stale_busy = sched_state == SCHED_STATE_BUSY && now.saturating_sub(last_act) > 120;
     let unhealthy = sched_state == SCHED_STATE_DEAD || stale_busy;
+
+    let status = if sched_state == SCHED_STATE_DEAD {
+        "dead"
+    } else if stale_busy {
+        "stalled"
+    } else {
+        "ok"
+    };
+    let code = if unhealthy { StatusCode::SERVICE_UNAVAILABLE } else { StatusCode::OK };
+    if check_api_auth(state.api_key.as_deref(), &headers).is_err() {
+        return (code, Json(serde_json::json!({ "status": status }))).into_response();
+    }
 
     let snap = state.scheduler.health.read().unwrap().clone();
     let mut val = serde_json::to_value(snap).unwrap_or_else(|_| serde_json::json!({"status": "ok"}));
@@ -389,18 +424,15 @@ async fn health(State(state): State<Arc<AppState>>) -> Response {
             serde_json::json!(state.streams.active_count()),
         );
         obj.insert("scheduler_heartbeat_age_secs".to_string(), serde_json::json!(now.saturating_sub(last_act)));
-        if unhealthy {
-            obj.insert(
-                "status".to_string(),
-                serde_json::json!(if sched_state == SCHED_STATE_DEAD { "dead" } else { "stalled" }),
-            );
-            return (StatusCode::SERVICE_UNAVAILABLE, Json(val)).into_response();
-        }
+        obj.insert("status".to_string(), serde_json::json!(status));
     }
-    (StatusCode::OK, Json(val)).into_response()
+    (code, Json(val)).into_response()
 }
 
-async fn prometheus_metrics(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+async fn prometheus_metrics(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Err(resp) = check_api_auth(state.api_key.as_deref(), &headers) {
+        return resp;
+    }
     let h = state.scheduler.health.read().unwrap().clone();
     let m = state.scheduler.metrics.read().unwrap().clone();
     let uptime_s = m.start_time.elapsed().as_secs_f64();
@@ -514,6 +546,7 @@ async fn prometheus_metrics(State(state): State<Arc<AppState>>) -> impl IntoResp
         [(header::CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")],
         body,
     )
+        .into_response()
 }
 
 async fn list_models(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
@@ -622,7 +655,7 @@ fn normalize_effort(raw: &str) -> String {
 
 async fn build_response_format_instruction(
     rf: Option<&serde_json::Value>,
-) -> Result<(Option<String>, bool, bool, Option<Arc<SchemaNode>>), String> {
+) -> Result<(Option<String>, bool, bool, Option<Arc<CompiledSchema>>), String> {
     let Some(rf) = rf else {
         return Ok((None, false, false, None));
     };
@@ -650,18 +683,20 @@ async fn build_response_format_instruction(
             let schema_str = schema_val
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| "{}".to_string());
+            // `strict: true` promises that unlisted keys are never generated. Otherwise, follow JSON
+            // Schema: they are allowed unless `additionalProperties` says otherwise.
+            let opts = SchemaOptions {
+                closed_by_default: js.get("strict").and_then(|v| v.as_bool()) == Some(true),
+                lenient: false,
+            };
             let compiled = if let Some(sv) = schema_val {
-                if schema_str.len() > 2048 {
-                    let owned = sv.clone();
-                    let node = tokio::task::spawn_blocking(move || {
-                        SchemaNode::try_from_json_schema(&owned).map_err(|e| e.to_string())
-                    })
-                    .await
-                    .map_err(|e| format!("schema compiler worker failed: {e}"))??;
-                    Some(node)
-                } else {
-                    Some(SchemaNode::try_from_json_schema(sv).map_err(|e| e.to_string())?)
-                }
+                let owned = sv.clone();
+                let node = tokio::task::spawn_blocking(move || {
+                    CompiledSchema::compile_with(&owned, opts).map_err(|e| e.to_string())
+                })
+                .await
+                .map_err(|e| format!("schema compiler worker failed: {e}"))??;
+                Some(node)
             } else {
                 None
             };
@@ -707,6 +742,27 @@ fn extract_forced_tool_name(tool_choice: Option<&serde_json::Value>) -> Option<S
     None
 }
 
+fn tool_name(tool: &serde_json::Value) -> Option<&str> {
+    tool.get("function").unwrap_or(tool).get("name")?.as_str().filter(|n| !n.is_empty())
+}
+
+/// A `tool_choice` that can't be satisfied is a mistake in the request, not something to guess about.
+fn check_tool_choice(
+    mode: Option<&str>,
+    forced: Option<&str>,
+    tools: &[serde_json::Value],
+) -> Result<(), String> {
+    if mode == Some("required") && tools.is_empty() {
+        return Err("invalid tool_choice: \"required\" needs at least one tool in `tools`".to_string());
+    }
+    match forced {
+        Some(name) if !tools.iter().any(|t| tool_name(t) == Some(name)) => {
+            Err(format!("invalid tool_choice: \"{name}\" is not declared in `tools`"))
+        }
+        _ => Ok(()),
+    }
+}
+
 async fn chat_completions(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -747,20 +803,14 @@ async fn chat_completions(
         req.tools
     };
     let mut forced_tool_name = extract_forced_tool_name(req.tool_choice.as_ref());
+    if let Err(msg) = check_tool_choice(tc_str, forced_tool_name.as_deref(), tools.as_deref().unwrap_or(&[])) {
+        return openai_error_response(StatusCode::BAD_REQUEST, "invalid_request_error", msg);
+    }
     let mut require_tool_call = false;
     if tc_str == Some("required") {
         if let Some(ref tlist) = tools {
             if tlist.len() == 1 {
-                if let Some(name) = tlist[0]
-                    .get("function")
-                    .and_then(|f| f.get("name"))
-                    .or_else(|| tlist[0].get("name"))
-                    .and_then(|n| n.as_str())
-                {
-                    if !name.is_empty() {
-                        forced_tool_name = Some(name.to_string());
-                    }
-                }
+                forced_tool_name = tool_name(&tlist[0]).map(str::to_string);
             } else if tlist.len() > 1 {
                 require_tool_call = true;
                 let req_note = "TOOL USE REQUIREMENT: You MUST invoke one of the declared tools in this turn; do not reply directly to the user without calling a tool.";
@@ -841,7 +891,6 @@ async fn chat_completions(
         logit_bias,
         json_schema,
         stop_sequences,
-        is_json_mode,
         started_in_user,
         pre_encoded_chunks: Vec::new(),
         preprocessed_media: Vec::new(),
@@ -882,16 +931,7 @@ async fn chat_completions(
         while let Some(ev) = event_rx.recv().await {
             match ev {
                 JobEvent::Delta { .. } => {}
-                JobEvent::Finished { parsed, stats, hit_stop, logprobs, .. } => {
-                    let finish_reason = if !parsed.tool_calls.is_empty() {
-                        "tool_calls"
-                    } else if hit_stop {
-                        "stop"
-                    } else if stats.generated_tokens >= params.max_tokens {
-                        "length"
-                    } else {
-                        "stop"
-                    };
+                JobEvent::Finished { parsed, stats, finish_reason, logprobs } => {
                     let mut msg = serde_json::json!({
                         "role": "assistant",
                         "content": if parsed.content.is_empty() && !parsed.tool_calls.is_empty() {
@@ -946,11 +986,7 @@ async fn chat_completions(
                     .into_response();
                 }
                 JobEvent::Error(err) => {
-                    let (st, ty) = if is_client_error_message(&err) {
-                        (StatusCode::BAD_REQUEST, "invalid_request_error")
-                    } else {
-                        (StatusCode::INTERNAL_SERVER_ERROR, "server_error")
-                    };
+                    let (st, ty) = classify_error(&err);
                     return openai_error_response(st, ty, err);
                 }
             }
@@ -967,7 +1003,13 @@ async fn chat_completions(
     tokio::spawn(async move {
         let _cancel_guard = CancelOnDrop::new(cancel);
         let mut sent_role = false;
-        while let Some(ev) = event_rx.recv().await {
+        loop {
+            // During a long prefill there is nothing to send, so also watch for the client leaving.
+            let ev = tokio::select! {
+                ev = event_rx.recv() => ev,
+                () = sse_tx.closed() => break,
+            };
+            let Some(ev) = ev else { break };
             match ev {
                 JobEvent::Delta { delta, logprobs } => {
                     let mut delta_json = match delta {
@@ -977,7 +1019,7 @@ async fn chat_completions(
                             let tc = if id.is_some() || name.is_some() {
                                 serde_json::json!({
                                     "index": index,
-                                    "id": id.unwrap_or_else(|| format!("call_{}", index + 1)),
+                                    "id": id.unwrap_or_default(),
                                     "type": "function",
                                     "function": {
                                         "name": name.unwrap_or_default(),
@@ -1020,46 +1062,10 @@ async fn chat_completions(
                         break;
                     }
                 }
-                JobEvent::Finished { parsed, stats, hit_stop, streamed_tool_calls, .. } => {
-                    let finish_reason = if !parsed.tool_calls.is_empty() {
-                        if !streamed_tool_calls {
-                            let indexed_tcs: Vec<serde_json::Value> = parsed
-                                .tool_calls
-                                .iter()
-                                .enumerate()
-                                .map(|(i, tc)| {
-                                    serde_json::json!({
-                                        "index": i,
-                                        "id": tc.id,
-                                        "type": tc.kind,
-                                        "function": {
-                                            "name": tc.function.name,
-                                            "arguments": tc.function.arguments
-                                        }
-                                    })
-                                })
-                                .collect();
-                            let tc_chunk = serde_json::json!({
-                                "id": req_id,
-                                "object": "chat.completion.chunk",
-                                "created": created,
-                                "model": model_name,
-                                "choices": [{
-                                    "index": 0,
-                                    "delta": { "tool_calls": indexed_tcs },
-                                    "finish_reason": null
-                                }]
-                            });
-                            let _ = sse_tx.send(Ok(Event::default().data(tc_chunk.to_string()))).await;
-                        }
-                        "tool_calls"
-                    } else if hit_stop {
-                        "stop"
-                    } else if stats.generated_tokens >= params.max_tokens {
-                        "length"
-                    } else {
-                        "stop"
-                    };
+                JobEvent::Finished { stats, finish_reason, .. } => {
+                    // An empty reply still has to say who it is from.
+                    let last_delta =
+                        if sent_role { serde_json::json!({}) } else { serde_json::json!({ "role": "assistant", "content": "" }) };
                     let usage_val = serde_json::json!({
                         "prompt_tokens": stats.prompt_tokens,
                         "completion_tokens": stats.generated_tokens,
@@ -1074,7 +1080,7 @@ async fn chat_completions(
                             "model": model_name,
                             "choices": [{
                                 "index": 0,
-                                "delta": {},
+                                "delta": last_delta,
                                 "finish_reason": finish_reason
                             }]
                         });
@@ -1096,7 +1102,7 @@ async fn chat_completions(
                             "model": model_name,
                             "choices": [{
                                 "index": 0,
-                                "delta": {},
+                                "delta": last_delta,
                                 "finish_reason": finish_reason
                             }],
                             "usage": usage_val
@@ -1107,11 +1113,8 @@ async fn chat_completions(
                     break;
                 }
                 JobEvent::Error(err) => {
-                    let _ = sse_tx
-                        .send(Ok(Event::default().data(
-                            serde_json::json!({"error": err}).to_string(),
-                        )))
-                        .await;
+                    let body = openai_error_body(classify_error(&err).1, err.as_str());
+                    let _ = sse_tx.send(Ok(Event::default().data(body.to_string()))).await;
                     break;
                 }
             }
@@ -1154,6 +1157,24 @@ fn resolve_exact_prefill(exact_flag: bool, int8_flag: bool, env_val: Option<&str
         Some(v) => !(v.trim() == "0" || v.trim().eq_ignore_ascii_case("false")),
         None => true,
     }
+}
+
+fn build_router(state: Arc<AppState>) -> Router {
+    Router::new()
+        .route("/health", get(health))
+        .route("/metrics", get(prometheus_metrics))
+        .route("/v1/models", get(list_models))
+        .route("/v1/chat/completions", post(chat_completions))
+        .route("/v1/stream/vision", get(ws_vision_stream))
+        .route("/v1/stream/vision/sessions", get(http_list_vision_streams))
+        .route("/v1/stream/vision/{session_id}/config", post(http_config_vision_stream))
+        .route("/v1/stream/vision/{session_id}/frame", post(http_push_vision_frame))
+        .route("/v1/stream/vision/{session_id}/query", post(http_query_vision_stream))
+        .route("/v1/stream/vision/{session_id}", delete(http_delete_vision_stream))
+        .layer(middleware::from_fn_with_state(Arc::clone(&state), drain_middleware))
+        .layer(middleware::from_fn(security_headers_middleware))
+        .layer(DefaultBodyLimit::max(128 * 1024 * 1024))
+        .with_state(state)
 }
 
 #[tokio::main]
@@ -1216,12 +1237,11 @@ async fn main() -> Result<()> {
     };
 
     let mut engine = GlimmerEngine::load(&args.model_dir, opts)?;
-    if let Some(ref snap_dir) = args.slot_snapshot_dir {
-        if let Err(e) = engine.kv.load_slots_from_dir(snap_dir) {
-            eprintln!(
-                "[glimmer-server] Warning: failed to load slot snapshots from {}: {e}",
-                snap_dir.display()
-            );
+    let mut slot_snapshot_dir = args.slot_snapshot_dir;
+    if slot_snapshot_dir.is_some() {
+        if let Err(e) = engine.enable_snapshots(&args.model_dir) {
+            eprintln!("[glimmer-server] Warning: cache snapshots are off, because the model files could not be hashed: {e:#}");
+            slot_snapshot_dir = None;
         }
     }
 
@@ -1232,13 +1252,8 @@ async fn main() -> Result<()> {
     let stt_url = std::env::var("GLIMMER_STT_URL").unwrap_or_else(|_| args.stt_url.clone());
     let stt_model = std::env::var("GLIMMER_STT_MODEL").unwrap_or_else(|_| args.stt_model.clone());
     let stt_language = std::env::var("GLIMMER_STT_LANGUAGE").unwrap_or_else(|_| args.stt_language.clone());
-    let stt_api_key = std::env::var("GLIMMER_STT_API_KEY")
-        .ok()
-        .filter(|s| !s.trim().is_empty());
-    let api_key = args
-        .api_key
-        .or_else(|| std::env::var("GLIMMER_API_KEY").ok())
-        .filter(|s| !s.trim().is_empty());
+    let stt_api_key = clean_secret(std::env::var("GLIMMER_STT_API_KEY").ok());
+    let api_key = clean_secret(args.api_key).or_else(|| clean_secret(std::env::var("GLIMMER_API_KEY").ok()));
     let allow_private_media_urls = args.allow_private_media_urls
         || std::env::var("GLIMMER_ALLOW_PRIVATE_MEDIA_URLS")
             .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
@@ -1248,6 +1263,7 @@ async fn main() -> Result<()> {
         .as_ref()
         .map(|v| v.video_grid_params())
         .unwrap_or((56, 112, args.video_max_frames));
+    let stt_enabled = !stt_url.is_empty();
     let ingest_cfg = IngestConfig {
         pdf_max_pages: args.pdf_max_pages,
         pdf_dpi: args.pdf_dpi,
@@ -1256,10 +1272,10 @@ async fn main() -> Result<()> {
         video_scene_threshold: args.video_scene_threshold,
         video_patch_hw,
         video_max_frame_tokens,
-        stt_url: stt_url.clone(),
-        stt_api_key: stt_api_key.clone(),
-        stt_model: stt_model.clone(),
-        stt_language: stt_language.clone(),
+        stt_url,
+        stt_api_key,
+        stt_model,
+        stt_language,
         allow_private_media_urls,
         tokenizer: Arc::clone(&engine.tokenizer),
     };
@@ -1274,16 +1290,10 @@ async fn main() -> Result<()> {
             video_max_frames: args.video_max_frames,
             video_fps: args.video_fps,
             video_scene_threshold: args.video_scene_threshold,
-            pdf_max_pages: args.pdf_max_pages,
-            pdf_dpi: args.pdf_dpi,
-            stt_url,
-            stt_api_key,
-            stt_model,
-            stt_language,
-            slot_snapshot_dir: args.slot_snapshot_dir,
+            stt_enabled,
+            slot_snapshot_dir,
             paused_ddr4_budget_bytes,
             adaptive_spec,
-            allow_private_media_urls,
         },
     );
 
@@ -1291,11 +1301,15 @@ async fn main() -> Result<()> {
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(16);
-    let stream_api_key = std::env::var("GLIMMER_STREAM_API_KEY")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| api_key.clone());
-    let streams = Arc::new(StreamRegistry::new(stream_max_sessions, stream_api_key));
+    let stream_api_key =
+        clean_secret(std::env::var("GLIMMER_STREAM_API_KEY").ok()).or_else(|| api_key.clone());
+    let allowed_origins = std::env::var("GLIMMER_ALLOWED_ORIGINS")
+        .unwrap_or_default()
+        .split(',')
+        .map(|o| o.trim().trim_end_matches('/').to_ascii_lowercase())
+        .filter(|o| !o.is_empty())
+        .collect();
+    let streams = Arc::new(StreamRegistry::new(stream_max_sessions, stream_api_key, allowed_origins));
 
     let state = Arc::new(AppState {
         scheduler,
@@ -1305,36 +1319,42 @@ async fn main() -> Result<()> {
         max_ctx: args.max_ctx,
         model_name,
         api_key,
+        shutting_down: AtomicBool::new(false),
     });
 
-    let app = Router::new()
-        .route("/health", get(health))
-        .route("/metrics", get(prometheus_metrics))
-        .route("/v1/models", get(list_models))
-        .route("/v1/chat/completions", post(chat_completions))
-        .route("/v1/stream/vision", get(ws_vision_stream))
-        .route("/v1/stream/vision/sessions", get(http_list_vision_streams))
-        .route("/v1/stream/vision/{session_id}/config", post(http_config_vision_stream))
-        .route("/v1/stream/vision/{session_id}/frame", post(http_push_vision_frame))
-        .route("/v1/stream/vision/{session_id}/query", post(http_query_vision_stream))
-        .route("/v1/stream/vision/{session_id}", delete(http_delete_vision_stream))
-        .layer(middleware::from_fn(security_headers_middleware))
-        .layer(DefaultBodyLimit::max(128 * 1024 * 1024))
-        .with_state(Arc::clone(&state));
-
+    let app = build_router(Arc::clone(&state));
     let addr = format!("{}:{}", args.host, args.port);
     eprintln!(
         "[glimmer-server] Listening on http://{addr} (OpenAI-compatible API + WS/HTTP Push Vision Stream, max_ctx={}, max_batch={max_batch})",
         args.max_ctx
     );
     let listener = tokio::net::TcpListener::bind(&addr).await?;
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    let (stopping_tx, stopping_rx) = oneshot::channel::<()>();
+    let on_signal = {
+        let state = Arc::clone(&state);
+        async move {
+            shutdown_signal().await;
+            eprintln!("[glimmer-server] Shutting down: refusing new requests, finishing running ones...");
+            state.shutting_down.store(true, Ordering::Relaxed);
+            state.streams.close_all();
+            let _ = stopping_tx.send(());
+        }
+    };
+    let server = axum::serve(listener, app).with_graceful_shutdown(on_signal);
+    tokio::select! {
+        res = server => res?,
+        // A long reply can take minutes. Docker would kill the process before the cache is saved.
+        () = async {
+            let _ = stopping_rx.await;
+            tokio::time::sleep(SHUTDOWN_GRACE).await;
+        } => eprintln!("[glimmer-server] Cutting off the remaining replies to save the cache"),
+    }
 
     let (ack_tx, ack_rx) = oneshot::channel();
     let _ = state.scheduler.cmd_tx.send(SchedulerCmd::Shutdown(ack_tx));
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(20), ack_rx).await;
+    if tokio::time::timeout(SHUTDOWN_SAVE, ack_rx).await.is_err() {
+        eprintln!("[glimmer-server] Warning: gave up waiting for the cache to be saved");
+    }
     Ok(())
 }
 
@@ -1375,6 +1395,51 @@ mod tests {
 
         h.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer secret-123"));
         assert!(check_api_auth(Some("secret-123"), &h).is_ok());
+    }
+
+    #[test]
+    fn tool_choice_must_name_a_declared_tool() {
+        let tools = [serde_json::json!({"type": "function", "function": {"name": "read"}})];
+        assert!(check_tool_choice(None, Some("read"), &tools).is_ok());
+        assert!(check_tool_choice(None, Some("write"), &tools).is_err());
+        assert!(check_tool_choice(Some("required"), None, &tools).is_ok());
+        assert!(check_tool_choice(Some("required"), None, &[]).is_err());
+        assert!(check_tool_choice(Some("auto"), None, &[]).is_ok());
+    }
+
+    #[test]
+    fn secrets_are_trimmed_and_errors_are_classified() {
+        assert_eq!(clean_secret(Some(" key\n".into())).as_deref(), Some("key"));
+        assert_eq!(clean_secret(Some(" \n".into())), None);
+        assert_eq!(classify_error(SHUTDOWN_MESSAGE).0, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(classify_error("invalid image: failed to decode it").0, StatusCode::BAD_REQUEST);
+        assert_eq!(classify_error("internal error: positions 1..2").0, StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[test]
+    fn shutdown_fits_in_the_container_grace_period() {
+        assert!(SHUTDOWN_GRACE + SHUTDOWN_SAVE < Duration::from_secs(30));
+    }
+
+    #[tokio::test]
+    async fn strict_schemas_are_closed_and_others_follow_the_standard() {
+        for (strict, extra_allowed) in [(true, false), (false, true)] {
+            let rf = serde_json::json!({
+                "type": "json_schema",
+                "json_schema": { "name": "x", "strict": strict, "schema": {
+                    "type": "object", "properties": { "a": { "type": "integer" } }
+                }}
+            });
+            let schema = build_response_format_instruction(Some(&rf)).await.unwrap().3.unwrap();
+            let mut fsm = glimmer_core::json_fsm::JsonFsm::from_schema(schema);
+            assert_eq!(fsm.advance_bytes(br#"{"b": 1}"#), extra_allowed, "strict = {strict}");
+        }
+        // The schema that used to crash the server.
+        let looped = serde_json::json!({
+            "type": "json_schema",
+            "json_schema": { "name": "x", "schema": { "anyOf": [{ "$ref": "#" }, { "type": "string" }] } }
+        });
+        assert!(build_response_format_instruction(Some(&looped)).await.is_err());
     }
 
     #[tokio::test]

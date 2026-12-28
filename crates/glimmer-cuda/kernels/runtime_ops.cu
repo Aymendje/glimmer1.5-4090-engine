@@ -59,8 +59,8 @@ __global__ void rt_rmsnorm_f32_kernel(
 __global__ void rt_postnorm_res_add_f32_kernel(
     const float* __restrict__ branch,
     const float* __restrict__ w,
-    const float* __restrict__ residual,
-    float* __restrict__ out,
+    const float* residual, // may be the same buffer as `out`
+    float* out,
     int dim,
     float eps
 ) {
@@ -109,9 +109,9 @@ __global__ void rt_postnorm_res_add_f32_kernel(
 __global__ void rt_postnorm_abl_res_add_f32_kernel(
     const float* __restrict__ branch,
     const float* __restrict__ w,
-    const float* __restrict__ residual,
+    const float* residual, // may be the same buffer as `out`
     const float* __restrict__ Q,
-    float* __restrict__ out,
+    float* out,
     int dim,
     int kk,
     int k_stride,
@@ -227,7 +227,7 @@ __global__ void rt_qk_norm_rope_f32_kernel(
     const int* __restrict__ d_pos,         // nullable; if non-null, overrides start_pos (CUDA Graph friendly!)
     const int* __restrict__ d_tree_depths, // nullable; if non-null, per-row depth offset for DDTree verify!
     int apply_rope,
-    float rope_base,
+    double rope_step_f64,
     float eps
 ) {
     int h = blockIdx.x; // 0..31 -> Q, 32..33 -> K
@@ -258,8 +258,7 @@ __global__ void rt_qk_norm_rope_f32_kernel(
     if (apply_rope) {
         int dt = (d_tree_depths != nullptr) ? d_tree_depths[t] : t;
         int pos = (d_pos != nullptr) ? (*d_pos + dt) : (start_pos + dt);
-        float inv_freq = powf(rope_base, -static_cast<float>(pair * 2) / 128.0f);
-        float angle = static_cast<float>(pos) * inv_freq;
+        float angle = rope_angle(pos, pair, rope_step_f64);
         float c, s;
         __sincosf(angle, &s, &c);
         float r0 = v0 * c - v1 * s;
@@ -280,7 +279,7 @@ __global__ void rt_qk_norm_rope_batched_f32_kernel(
     const float* __restrict__ k_w,  // [128]
     const int* __restrict__ d_positions, // [B]
     int apply_rope,
-    float rope_base,
+    double rope_step_f64,
     float eps
 ) {
     int h = blockIdx.x; // 0..31 -> Q, 32..33 -> K
@@ -310,8 +309,7 @@ __global__ void rt_qk_norm_rope_batched_f32_kernel(
     v1 = v1 * inv_rms * __ldg(w + pair * 2 + 1);
 
     if (apply_rope) {
-        float inv_freq = powf(rope_base, -static_cast<float>(pair * 2) / 128.0f);
-        float angle = static_cast<float>(pos) * inv_freq;
+        float angle = rope_angle(pos, pair, rope_step_f64);
         float c, s;
         __sincosf(angle, &s, &c);
         float r0 = v0 * c - v1 * s;
@@ -503,9 +501,20 @@ int glimmer_cuda_stream_create(void** out_stream) {
     return 0;
 }
 
+/// `kernel<<<...>>>(...)` returns nothing, so a launch that fails (bad grid, out of resources) is silent
+/// until someone asks. Every step ends in a sync, which makes this the place to ask.
+static int check_launches() {
+    cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess && err != cudaErrorNotReady) {
+        std::fprintf(stderr, "CUDA kernel launch failed: %s\n", cudaGetErrorString(err));
+        return -1;
+    }
+    return 0;
+}
+
 int glimmer_cuda_stream_sync(void* stream) {
     CUDA_CHECK(cudaStreamSynchronize(static_cast<cudaStream_t>(stream)));
-    return 0;
+    return check_launches();
 }
 
 int glimmer_cuda_stream_destroy(void* stream) {
@@ -562,10 +571,11 @@ int glimmer_graph_end_capture(void* stream, void** out_exec) {
     cudaGraph_t graph = nullptr;
     cudaGraphExec_t exec = nullptr;
     CUDA_CHECK(cudaStreamEndCapture(static_cast<cudaStream_t>(stream), &graph));
-    CUDA_CHECK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
-    CUDA_CHECK(cudaGraphDestroy(graph));
+    cudaError_t err = cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0);
+    cudaGraphDestroy(graph); // not needed once instantiated, and leaked if instantiation failed
+    CUDA_CHECK(err);
     *out_exec = exec;
-    return 0;
+    return check_launches();
 }
 
 int glimmer_graph_launch(void* exec, void* stream) {
@@ -618,7 +628,7 @@ int glimmer_rt_qk_norm_rope(
 ) {
     dim3 g(34, seq_len);
     rt_qk_norm_rope_f32_kernel<<<g, 64, 0, static_cast<cudaStream_t>(stream)>>>(
-        Q, K, q_w, k_w, start_pos, d_pos, nullptr, apply_rope, rope_base, eps);
+        Q, K, q_w, k_w, start_pos, d_pos, nullptr, apply_rope, rope_step(rope_base), eps);
     return 0;
 }
 
@@ -628,7 +638,7 @@ int glimmer_rt_qk_norm_rope_tree(
 ) {
     dim3 g(34, seq_len);
     rt_qk_norm_rope_f32_kernel<<<g, 64, 0, static_cast<cudaStream_t>(stream)>>>(
-        Q, K, q_w, k_w, start_pos, d_pos, d_tree_depths, apply_rope, rope_base, eps);
+        Q, K, q_w, k_w, start_pos, d_pos, d_tree_depths, apply_rope, rope_step(rope_base), eps);
     return 0;
 }
 
@@ -638,7 +648,7 @@ int glimmer_rt_qk_norm_rope_batched(
 ) {
     dim3 g(34, batch);
     rt_qk_norm_rope_batched_f32_kernel<<<g, 64, 0, static_cast<cudaStream_t>(stream)>>>(
-        Q, K, q_w, k_w, d_positions, apply_rope, rope_base, eps);
+        Q, K, q_w, k_w, d_positions, apply_rope, rope_step(rope_base), eps);
     return 0;
 }
 

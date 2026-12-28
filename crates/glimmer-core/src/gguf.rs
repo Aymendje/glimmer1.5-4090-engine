@@ -115,7 +115,7 @@ impl<'a> Cursor<'a> {
         Self { buf, pos: 0 }
     }
     fn read_bytes(&mut self, n: usize) -> Result<&'a [u8]> {
-        ensure!(self.pos + n <= self.buf.len(), "GGUF unexpected EOF at {}", self.pos);
+        ensure!(n <= self.buf.len() - self.pos, "GGUF unexpected EOF at {}", self.pos);
         let s = &self.buf[self.pos..self.pos + n];
         self.pos += n;
         Ok(s)
@@ -135,7 +135,8 @@ impl<'a> Cursor<'a> {
         let bytes = self.read_bytes(len)?;
         Ok(String::from_utf8_lossy(bytes).into_owned())
     }
-    fn skip_val(&mut self, vt: u32) -> Result<()> {
+    fn skip_val(&mut self, vt: u32, depth: u32) -> Result<()> {
+        ensure!(depth < 8, "GGUF arrays are nested too deeply");
         match vt {
             0 | 1 | 7 => { self.read_bytes(1)?; }
             2 | 3 => { self.read_bytes(2)?; }
@@ -145,7 +146,7 @@ impl<'a> Cursor<'a> {
             9 => {
                 let et = self.u32()?;
                 let cnt = self.u64()? as usize;
-                for _ in 0..cnt { self.skip_val(et)?; }
+                for _ in 0..cnt { self.skip_val(et, depth + 1)?; }
             }
             other => bail!("unknown GGUF value type {other}"),
         }
@@ -177,7 +178,7 @@ impl<'a> Cursor<'a> {
                     for _ in 0..cnt { out.push(self.i32()?); }
                     GgufValue::I32Array(out)
                 } else {
-                    for _ in 0..cnt { self.skip_val(et)?; }
+                    for _ in 0..cnt { self.skip_val(et, 0)?; }
                     GgufValue::SkippedArray(cnt)
                 }
             }
@@ -189,7 +190,11 @@ impl<'a> Cursor<'a> {
 impl GgufFile {
     pub fn open(path: &Path) -> Result<Self> {
         let file = File::open(path).with_context(|| format!("failed to open GGUF {}", path.display()))?;
-        let mmap = unsafe { Mmap::map(&file)? };
+        let mmap = unsafe { Mmap::map(&file) }.with_context(|| format!("failed to map GGUF {}", path.display()))?;
+        Self::parse(mmap).with_context(|| format!("invalid GGUF file {}", path.display()))
+    }
+
+    fn parse(mmap: Mmap) -> Result<Self> {
         let mut cur = Cursor::new(&mmap);
 
         let magic = cur.read_bytes(4)?;
@@ -199,7 +204,8 @@ impl GgufFile {
         let n_tensors = cur.u64()? as usize;
         let n_kv = cur.u64()? as usize;
 
-        let mut kv = HashMap::with_capacity(n_kv);
+        // A corrupt count runs into the end of the file; don't allocate for it up front.
+        let mut kv = HashMap::with_capacity(n_kv.min(4096));
         let mut alignment = 32usize;
         for _ in 0..n_kv {
             let k = cur.string()?;
@@ -213,14 +219,19 @@ impl GgufFile {
             kv.insert(k, v);
         }
 
-        let mut tensors = HashMap::with_capacity(n_tensors);
+        ensure!(alignment.is_power_of_two(), "invalid GGUF alignment {alignment}");
+
+        let mut tensors = HashMap::with_capacity(n_tensors.min(65_536));
         for _ in 0..n_tensors {
             let name = cur.string()?;
             let ndim = cur.u32()? as usize;
+            ensure!(ndim <= 8, "GGUF tensor {name} has {ndim} dimensions");
             let mut dims = Vec::with_capacity(ndim);
             for _ in 0..ndim {
                 dims.push(cur.u64()?);
             }
+            let elements = dims.iter().try_fold(1u64, |n, &d| n.checked_mul(d));
+            ensure!(elements.is_some_and(|n| n < 1 << 48), "GGUF tensor {name} has impossible dimensions {dims:?}");
             let dtype = GgmlType::from_u32(cur.u32()?);
             let offset = cur.u64()?;
             tensors.insert(
@@ -235,11 +246,22 @@ impl GgufFile {
 
     pub fn tensor_bytes(&self, name: &str) -> Result<(&GgufTensorInfo, &[u8])> {
         let info = self.tensors.get(name).with_context(|| format!("missing GGUF tensor {name}"))?;
-        let nbytes = info.byte_size()?;
-        let start = self.data_offset + info.offset as usize;
-        let end = start + nbytes;
-        ensure!(end <= self.mmap.len(), "tensor {name} out of bounds ({end} > {})", self.mmap.len());
-        Ok((info, &self.mmap[start..end]))
+        let span = self.span(info, info.byte_size()?)?;
+        Ok((info, &self.mmap[span]))
+    }
+
+    fn span(&self, info: &GgufTensorInfo, nbytes: usize) -> Result<std::ops::Range<usize>> {
+        let start = self.data_offset.checked_add(info.offset as usize);
+        let end = start.and_then(|s| s.checked_add(nbytes)).filter(|&e| e <= self.mmap.len());
+        match (start, end) {
+            (Some(start), Some(end)) => Ok(start..end),
+            _ => bail!(
+                "tensor {} is out of bounds (offset {}, {nbytes} bytes, file {} bytes)",
+                info.name,
+                info.offset,
+                self.mmap.len()
+            ),
+        }
     }
 
     #[inline]
@@ -254,9 +276,8 @@ impl GgufFile {
         let rows = info.dims[1] as usize;
         let (bs, bb) = info.dtype.block_size_and_bytes()?;
         let row_bytes = (cols / bs) * bb;
-        let start = self.data_offset + info.offset as usize;
-        let end = start + rows * row_bytes;
-        ensure!(end <= self.mmap.len(), "tensor {name} out of bounds ({end} > {})", self.mmap.len());
+        let nbytes = rows.checked_mul(row_bytes).with_context(|| format!("tensor {name} is too large"))?;
+        let start = self.span(info, nbytes)?.start;
         Ok((info.dtype, start, row_bytes, rows, cols))
     }
 
@@ -586,6 +607,61 @@ mod tests {
             let h = f32_to_f16_bits(v);
             let back = f16_bits_to_f32(h);
             assert!((back - v).abs() <= v.abs() * 1e-3 + 1e-6, "v={v} back={back}");
+        }
+    }
+
+    /// A small valid file: two metadata entries and one F32 tensor.
+    fn sample() -> Vec<u8> {
+        let mut b = b"GGUF".to_vec();
+        let text = |b: &mut Vec<u8>, s: &str| {
+            b.extend((s.len() as u64).to_le_bytes());
+            b.extend(s.as_bytes());
+        };
+        b.extend(3u32.to_le_bytes());
+        b.extend(1u64.to_le_bytes()); // tensors
+        b.extend(2u64.to_le_bytes()); // metadata
+        text(&mut b, "general.alignment");
+        b.extend(4u32.to_le_bytes());
+        b.extend(32u32.to_le_bytes());
+        text(&mut b, "names");
+        b.extend(9u32.to_le_bytes());
+        b.extend(8u32.to_le_bytes());
+        b.extend(2u64.to_le_bytes());
+        text(&mut b, "x");
+        text(&mut b, "yz");
+        text(&mut b, "t");
+        b.extend(2u32.to_le_bytes());
+        b.extend(4u64.to_le_bytes());
+        b.extend(2u64.to_le_bytes());
+        b.extend(0u32.to_le_bytes()); // F32
+        b.extend(0u64.to_le_bytes());
+        b.resize(b.len().next_multiple_of(32), 0);
+        b.extend([1.5f32; 8].iter().flat_map(|v| v.to_le_bytes()));
+        b
+    }
+
+    fn open(bytes: &[u8]) -> Result<Vec<f32>> {
+        let mut map = memmap2::MmapMut::map_anon(bytes.len().max(1))?;
+        map[..bytes.len()].copy_from_slice(bytes);
+        let g = GgufFile::parse(map.make_read_only()?)?;
+        g.tensor_data_span("t")?;
+        g.read_f32_vec("t")
+    }
+
+    #[test]
+    fn damaged_files_are_errors_not_crashes() {
+        let good = sample();
+        assert_eq!(open(&good).unwrap(), vec![1.5; 8]);
+        for len in 0..good.len() {
+            assert!(open(&good[..len]).is_err(), "truncated to {len} bytes");
+        }
+        // Any single damaged byte may or may not matter, but it must never panic.
+        for i in 0..good.len() {
+            for v in [0x00, 0x01, 0x7F, 0x80, 0xFF] {
+                let mut bad = good.clone();
+                bad[i] = v;
+                let _ = open(&bad);
+            }
         }
     }
 }

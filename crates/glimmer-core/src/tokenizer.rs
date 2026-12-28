@@ -1,3 +1,4 @@
+use crate::tool_fsm::{schema_types, tool_properties, TypeSet};
 use anyhow::{bail, Context, Result};
 use fancy_regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -5,6 +6,8 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 pub const BOS_ID: u32 = 200_000;
 pub const EOS_ID: u32 = 200_001;
@@ -33,16 +36,88 @@ struct TokenizerMeta {
 }
 
 pub struct GlimmerTokenizer {
-    vocab: HashMap<String, u32>,
     id_to_piece: Vec<String>,
     /// Flat raw BPE byte storage for non-special tokens (`id < 200_000`),
     /// indexed by `id_byte_spans[id] = (start, len)` for O(1) zero-allocation lookup.
     token_bytes_pool: Vec<u8>,
     id_byte_spans: Vec<(u32, u32)>,
-    special_tokens: Vec<(String, u32)>,
-    merges: HashMap<(String, String), usize>,
-    byte_to_char: [char; 256],
+    /// `(left, right)` symbol pair -> `(rank, merged symbol)`.
+    merges: HashMap<(u32, u32), (u32, u32), BuildPairHasher>,
+    /// Starting symbol for each byte.
+    byte_symbol: [u32; 256],
+    /// Token ID of each merge symbol. Symbols below `id_to_piece.len()` are token IDs already;
+    /// later ones are intermediate results without a token of their own.
+    n_token_symbols: u32,
+    /// `TOKEN_*` flags per normal token.
+    token_flags: Vec<u8>,
+    /// Encodings of common pre-token chunks (words, punctuation runs).
+    chunk_cache: Mutex<HashMap<Box<str>, Box<[u32]>>>,
     pre_regex: Regex,
+}
+
+/// The token's bytes can be appended to a JSON string without escaping.
+pub const TOKEN_PLAIN_JSON: u8 = 1;
+/// The token contains no `<`, so it can't open or close an ATEM tag.
+pub const TOKEN_NO_TAG: u8 = 2;
+
+const NO_SYMBOL: u32 = u32::MAX;
+const CHUNK_CACHE_ENTRIES: usize = 65_536;
+const CHUNK_CACHE_MAX_BYTES: usize = 64;
+
+/// Multiply-shift hash for symbol pairs. The keys come from the model's own merge list, so there is
+/// nothing to gain from a hash that resists collisions.
+#[derive(Clone, Copy, Default)]
+struct PairHasher(u64);
+type BuildPairHasher = std::hash::BuildHasherDefault<PairHasher>;
+
+impl std::hash::Hasher for PairHasher {
+    fn finish(&self) -> u64 {
+        self.0 ^ (self.0 >> 32)
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        bytes.iter().for_each(|&b| self.write_u32(u32::from(b)));
+    }
+    fn write_u32(&mut self, v: u32) {
+        self.0 = (self.0.rotate_left(29) ^ u64::from(v)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+}
+
+fn token_flags(bytes: &[u8]) -> u8 {
+    let mut f = 0;
+    if crate::json_fsm::is_plain_json_text(bytes) {
+        f |= TOKEN_PLAIN_JSON;
+    }
+    if !bytes.is_empty() && !bytes.contains(&b'<') {
+        f |= TOKEN_NO_TAG;
+    }
+    f
+}
+
+/// Translate text merges into symbol-ID merges.
+fn build_merges<'a>(
+    vocab: &HashMap<String, u32>,
+    n_tokens: u32,
+    byte_to_char: &[char; 256],
+    merges: impl Iterator<Item = (u32, &'a str, &'a str)>,
+) -> (HashMap<(u32, u32), (u32, u32), BuildPairHasher>, [u32; 256]) {
+    let mut extra: HashMap<String, u32> = HashMap::new();
+    let mut symbol = |s: &str| -> u32 {
+        if let Some(&id) = vocab.get(s) {
+            return id;
+        }
+        let next = n_tokens + extra.len() as u32;
+        *extra.entry(s.to_string()).or_insert(next)
+    };
+    let mut byte_symbol = [NO_SYMBOL; 256];
+    for (b, ch) in byte_to_char.iter().enumerate() {
+        byte_symbol[b] = symbol(ch.encode_utf8(&mut [0u8; 4]));
+    }
+    let mut table: HashMap<(u32, u32), (u32, u32), BuildPairHasher> = HashMap::default();
+    for (rank, a, b) in merges {
+        let merged = symbol(&format!("{a}{b}"));
+        table.entry((symbol(a), symbol(b))).or_insert((rank, merged));
+    }
+    (table, byte_symbol)
 }
 
 fn build_gpt2_byte_tables() -> ([char; 256], HashMap<char, u8>) {
@@ -86,16 +161,30 @@ impl GlimmerTokenizer {
             token_bytes_pool.extend_from_slice(bytes);
             id_byte_spans.push((start, bytes.len() as u32));
         }
+        let n_tokens = id_to_piece.len() as u32;
+        let (merges, byte_symbol) = build_merges(&vocab, n_tokens, &byte_to_char, std::iter::empty());
         Self {
-            vocab,
             id_to_piece,
             token_bytes_pool,
             id_byte_spans,
-            special_tokens: Vec::new(),
-            merges: HashMap::new(),
-            byte_to_char,
-            pre_regex: Regex::new(r".+").unwrap(),
+            merges,
+            byte_symbol,
+            n_token_symbols: n_tokens,
+            token_flags: tokens.iter().map(|t| token_flags(t)).collect(),
+            chunk_cache: Mutex::default(),
+            pre_regex: Regex::new(r"(?s).+").unwrap(),
         }
+    }
+
+    #[cfg(test)]
+    fn with_test_merges(mut self, merges: &[(&str, &str)], pattern: &str) -> Self {
+        let (byte_to_char, _) = build_gpt2_byte_tables();
+        let vocab = self.id_to_piece.iter().cloned().zip(0..).collect();
+        let ranked = merges.iter().enumerate().map(|(r, (a, b))| (r as u32, *a, *b));
+        (self.merges, self.byte_symbol) =
+            build_merges(&vocab, self.n_token_symbols, &byte_to_char, ranked);
+        self.pre_regex = Regex::new(pattern).unwrap();
+        self
     }
 
     pub fn from_dir(dir: &Path) -> Result<Self> {
@@ -108,28 +197,13 @@ impl GlimmerTokenizer {
         let vocab: HashMap<String, u32> = serde_json::from_str(&vocab_str)?;
         let max_id = vocab.values().copied().max().unwrap_or(0) as usize;
         let mut id_to_piece = vec![String::new(); max_id + 1];
-        let mut special_tokens = Vec::new();
         for (piece, &id) in &vocab {
             id_to_piece[id as usize] = piece.clone();
-            if id >= 200_000 && !piece.starts_with("<|reserved_special_token_") {
-                special_tokens.push((piece.clone(), id));
-            }
         }
-        // Match longest special tokens first
-        special_tokens.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
 
         let merges_file = File::open(&merges_path)
             .with_context(|| format!("failed to open {}", merges_path.display()))?;
-        let mut merges = HashMap::with_capacity(450_000);
-        for (rank, line) in BufReader::new(merges_file).lines().enumerate() {
-            let line = line?;
-            if line.is_empty() || line.starts_with("#version:") {
-                continue;
-            }
-            if let Some((a, b)) = line.split_once(' ') {
-                merges.insert((a.to_string(), b.to_string()), rank);
-            }
-        }
+        let merge_lines = BufReader::new(merges_file).lines().collect::<std::io::Result<Vec<_>>>()?;
 
         let pattern = if meta_path.exists() {
             let meta: TokenizerMeta = serde_json::from_str(&std::fs::read_to_string(&meta_path)?)?;
@@ -149,6 +223,16 @@ impl GlimmerTokenizer {
             .with_context(|| format!("failed to compile pre_pattern regex: {pattern}"))?;
 
         let (byte_to_char, char_to_byte) = build_gpt2_byte_tables();
+        let n_tokens = id_to_piece.len() as u32;
+        let (merges, byte_symbol) = build_merges(
+            &vocab,
+            n_tokens,
+            &byte_to_char,
+            merge_lines.iter().enumerate().filter_map(|(rank, line)| {
+                let (a, b) = line.split_once(' ').filter(|_| !line.starts_with("#version:"))?;
+                Some((rank as u32, a, b))
+            }),
+        );
         let mut token_bytes_pool = Vec::with_capacity(id_to_piece.len() * 6);
         let mut id_byte_spans = vec![(0u32, 0u32); id_to_piece.len()];
         for (id, piece) in id_to_piece.iter().enumerate() {
@@ -164,14 +248,19 @@ impl GlimmerTokenizer {
             let len = token_bytes_pool.len() - start;
             id_byte_spans[id] = (start as u32, len as u32);
         }
+        let token_flags = id_byte_spans
+            .iter()
+            .map(|&(start, len)| token_flags(&token_bytes_pool[start as usize..(start + len) as usize]))
+            .collect();
         Ok(Self {
-            vocab,
             id_to_piece,
             token_bytes_pool,
             id_byte_spans,
-            special_tokens,
             merges,
-            byte_to_char,
+            byte_symbol,
+            n_token_symbols: n_tokens,
+            token_flags,
+            chunk_cache: Mutex::default(),
             pre_regex,
         })
     }
@@ -180,37 +269,88 @@ impl GlimmerTokenizer {
         self.id_to_piece.len()
     }
 
+    /// `TOKEN_*` flags of a normal token (0 for special or unknown IDs).
+    #[inline]
+    pub fn token_flags(&self, id: u32) -> u8 {
+        self.token_flags.get(id as usize).copied().unwrap_or(0)
+    }
+
     fn bpe_encode_chunk(&self, chunk: &str, out: &mut Vec<u32>) {
         if chunk.is_empty() {
             return;
         }
-        let mut symbols: Vec<String> = chunk
-            .as_bytes()
-            .iter()
-            .map(|&b| self.byte_to_char[b as usize].to_string())
-            .collect();
-
-        while symbols.len() > 1 {
-            let mut best_rank = usize::MAX;
-            let mut best_idx = None;
-            for i in 0..symbols.len() - 1 {
-                if let Some(&rank) = self.merges.get(&(symbols[i].clone(), symbols[i + 1].clone())) {
-                    if rank < best_rank {
-                        best_rank = rank;
-                        best_idx = Some(i);
-                    }
-                }
+        let cacheable = chunk.len() <= CHUNK_CACHE_MAX_BYTES;
+        if cacheable {
+            if let Some(ids) = self.chunk_cache.lock().unwrap().get(chunk) {
+                out.extend_from_slice(ids);
+                return;
             }
-            let Some(i) = best_idx else { break };
-            let merged = format!("{}{}", symbols[i], symbols[i + 1]);
-            symbols[i] = merged;
-            symbols.remove(i + 1);
         }
-
-        for sym in symbols {
-            if let Some(&id) = self.vocab.get(&sym) {
-                out.push(id);
+        let start = out.len();
+        self.bpe_merge(chunk.as_bytes(), out);
+        if cacheable {
+            let mut cache = self.chunk_cache.lock().unwrap();
+            if cache.len() >= CHUNK_CACHE_ENTRIES {
+                cache.clear();
             }
+            cache.insert(chunk.into(), out[start..].into());
+        }
+    }
+
+    /// Apply merges lowest rank first, leftmost first on ties, in O(n log n).
+    fn bpe_merge(&self, bytes: &[u8], out: &mut Vec<u32>) {
+        use std::cmp::Reverse;
+        const END: usize = usize::MAX;
+        struct Sym {
+            id: u32,
+            prev: usize,
+            next: usize,
+        }
+        let n = bytes.len();
+        let mut syms: Vec<Sym> = bytes
+            .iter()
+            .enumerate()
+            .map(|(i, &b)| Sym {
+                id: self.byte_symbol[b as usize],
+                prev: i.wrapping_sub(1),
+                next: if i + 1 < n { i + 1 } else { END },
+            })
+            .collect();
+        let mut heap = std::collections::BinaryHeap::new();
+        let candidate = |syms: &[Sym], i: usize| {
+            let j = syms[i].next;
+            if j == END {
+                return None;
+            }
+            let pair = (syms[i].id, syms[j].id);
+            self.merges.get(&pair).map(|&(rank, merged)| Reverse((rank, i, pair, merged)))
+        };
+        heap.extend((0..n).filter_map(|i| candidate(&syms, i)));
+        while let Some(Reverse((_, i, pair, merged))) = heap.pop() {
+            // Entries are never removed from the heap, so skip those whose symbols have changed.
+            // (An absorbed symbol has the ID `NO_SYMBOL`, which appears in no pair.)
+            let j = syms[i].next;
+            if j == END || (syms[i].id, syms[j].id) != pair {
+                continue;
+            }
+            let after = syms[j].next;
+            syms[i].id = merged;
+            syms[i].next = after;
+            syms[j].id = NO_SYMBOL;
+            if after != END {
+                syms[after].prev = i;
+            }
+            heap.extend(candidate(&syms, i));
+            if i > 0 {
+                heap.extend(candidate(&syms, syms[i].prev));
+            }
+        }
+        let mut i = 0;
+        while i != END {
+            if syms[i].id < self.n_token_symbols {
+                out.push(syms[i].id);
+            }
+            i = syms[i].next;
         }
     }
 
@@ -228,13 +368,16 @@ impl GlimmerTokenizer {
         }
         let mut pos = 0;
         while pos < text.len() {
-            if let Some(m) = self.pre_regex.find_from_pos(text, pos)? {
-                self.bpe_encode_chunk(m.as_str(), out);
-                pos = m.end();
-            } else {
+            let m = self.pre_regex.find_from_pos(text, pos)?.filter(|m| m.end() > pos);
+            let Some(m) = m else {
+                // A custom pattern may match nothing here, or match without consuming anything.
                 self.bpe_encode_chunk(&text[pos..], out);
                 break;
-            }
+            };
+            // Text the pattern skips over is still text.
+            self.bpe_encode_chunk(&text[pos..m.start()], out);
+            self.bpe_encode_chunk(m.as_str(), out);
+            pos = m.end();
         }
         Ok(())
     }
@@ -283,44 +426,6 @@ impl GlimmerTokenizer {
             require_tool_call,
         )?;
         self.encode_segments_with_boundary(&segs, sys_end_seg)
-    }
-
-    /// Encode text recognizing Muse Glimmer special tokens (`<|begin_of_text|>`, `<|start|>`, etc.).
-    pub fn encode(&self, text: &str, add_bos: bool) -> Result<Vec<u32>> {
-        let mut out = Vec::new();
-        if add_bos {
-            out.push(BOS_ID);
-        }
-        let mut rest = text;
-        while !rest.is_empty() {
-            // Find earliest occurring special token
-            let mut earliest: Option<(usize, usize, u32)> = None;
-            for (tok, id) in &self.special_tokens {
-                if let Some(pos) = rest.find(tok.as_str()) {
-                    match earliest {
-                        None => earliest = Some((pos, tok.len(), *id)),
-                        Some((best_pos, best_len, _))
-                            if pos < best_pos || (pos == best_pos && tok.len() > best_len) =>
-                        {
-                            earliest = Some((pos, tok.len(), *id));
-                        }
-                        _ => {}
-                    }
-                }
-            }
-
-            let (plain, next_rest, special_id) = match earliest {
-                Some((pos, len, id)) => (&rest[..pos], &rest[pos + len..], Some(id)),
-                None => (rest, "", None),
-            };
-
-            self.encode_plain_into(plain, &mut out)?;
-            if let Some(id) = special_id {
-                out.push(id);
-            }
-            rest = next_rest;
-        }
-        Ok(out)
     }
 
     /// Return the raw BPE byte sequence for a non-special token (`id < 200_000`),
@@ -531,8 +636,9 @@ pub struct ChatMessage {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolCall {
+    #[serde(default)]
     pub id: String,
-    #[serde(rename = "type")]
+    #[serde(rename = "type", default = "default_tool_kind")]
     pub kind: String,
     pub function: ToolCallFunction,
 }
@@ -541,6 +647,10 @@ pub struct ToolCall {
 pub struct ToolCallFunction {
     pub name: String,
     pub arguments: String,
+}
+
+fn default_tool_kind() -> String {
+    "function".to_string()
 }
 
 /// Segment in a structured chat prompt: explicit control token ID vs raw untrusted plain text.
@@ -590,7 +700,7 @@ fn extract_content_segments(v: &Option<serde_json::Value>, segs: &mut Vec<Prompt
                         push_plain_seg(segs, time);
                         push_plain_seg(segs, "s");
                         segs.push(PromptSegment::Special(VIDEO_PATCH_ID));
-                        if chunk + 1 == chunks {
+                        if chunk.checked_add(1) == Some(chunks) {
                             segs.push(PromptSegment::Special(VID_END_ID));
                         }
                     }
@@ -604,20 +714,6 @@ fn extract_content_segments(v: &Option<serde_json::Value>, segs: &mut Vec<Prompt
         }
         Some(other) => push_plain_seg(segs, &other.to_string()),
     }
-}
-
-fn build_tool_call_id_map(messages: &[ChatMessage]) -> HashMap<&str, &str> {
-    let mut map = HashMap::new();
-    for m in messages {
-        if let Some(ref tcs) = m.tool_calls {
-            for tc in tcs {
-                if !tc.id.is_empty() && !tc.function.name.is_empty() {
-                    map.insert(tc.id.as_str(), tc.function.name.as_str());
-                }
-            }
-        }
-    }
-    map
 }
 
 fn build_system_prompt_plain(
@@ -753,7 +849,9 @@ pub fn render_glimmer_chat_segments(
         }
     }
 
-    let tool_id_to_name = build_tool_call_id_map(rest);
+    // Clients reuse call IDs across turns (this engine used to restart at `call_1` in every reply),
+    // so each result is matched with the latest call *before* it.
+    let mut tool_id_to_name: HashMap<&str, &str> = HashMap::new();
     let sys_body = build_system_prompt_plain(&leading_sys, tools, strength)?;
 
     let mut segs: Vec<PromptSegment> = Vec::with_capacity(rest.len() * 6 + 8);
@@ -816,7 +914,11 @@ pub fn render_glimmer_chat_segments(
                 let mut body_segs = Vec::new();
                 extract_content_segments(&msg.content, &mut body_segs);
                 let has_body = !body_segs.is_empty();
-                if let Some(ref tcs) = msg.tool_calls {
+                // Some clients send `"tool_calls": []` on ordinary replies.
+                if let Some(tcs) = msg.tool_calls.as_deref().filter(|t| !t.is_empty()) {
+                    for tc in tcs {
+                        tool_id_to_name.insert(tc.id.as_str(), tc.function.name.as_str());
+                    }
                     if has_body {
                         segs.push(PromptSegment::Special(START_ID));
                         push_plain_seg(&mut segs, "assistant to=commentary");
@@ -896,263 +998,6 @@ pub fn render_glimmer_chat_segments(
     Ok((segs, sys_end_seg_idx))
 }
 
-fn esc_glimmer(s: &str) -> String {
-    s.replace("<|", "< |")
-        .replace("<image>", "< image>")
-        .replace("<video>", "< video>")
-}
-
-fn extract_text(v: &Option<serde_json::Value>) -> String {
-    match v {
-        None => String::new(),
-        Some(serde_json::Value::String(s)) => esc_glimmer(s),
-        Some(serde_json::Value::Array(arr)) => {
-            let mut out = String::new();
-            for item in arr {
-                let ptype = item.get("type").and_then(|x| x.as_str()).unwrap_or("");
-                match ptype {
-                    "image" | "input_image" | "image_url" => {
-                        out.push_str("<|image_start|><|patch|><|image_end|>");
-                    }
-                    "video" | "input_video" | "video_url" => {
-                        let chunk = item.get("chunk").and_then(|x| x.as_u64()).unwrap_or(0);
-                        let chunks = item.get("chunks").and_then(|x| x.as_u64()).unwrap_or(1);
-                        let time = item
-                            .get("time")
-                            .and_then(|x| x.as_str())
-                            .unwrap_or("0.0");
-                        if chunk == 0 {
-                            out.push_str("<|vid_start|>");
-                        } else {
-                            out.push_str("<|vid_frame_separator|>");
-                        }
-                        out.push_str("Time: ");
-                        out.push_str(time);
-                        out.push_str("s<|video|>");
-                        if chunk + 1 == chunks {
-                            out.push_str("<|vid_end|>");
-                        }
-                    }
-                    _ => {
-                        if let Some(t) = item.get("text").and_then(|x| x.as_str()) {
-                            out.push_str(&esc_glimmer(t));
-                        }
-                    }
-                }
-            }
-            out
-        }
-        Some(other) => esc_glimmer(&other.to_string()),
-    }
-}
-
-/// Render an OpenAI-style chat conversation into Muse Glimmer 1.5's exact prompt format.
-pub fn render_glimmer_chat_prompt(
-    messages: &[ChatMessage],
-    tools: Option<&[serde_json::Value]>,
-    reasoning_effort: Option<&str>,
-) -> Result<String> {
-    let effort = reasoning_effort.unwrap_or("xhigh");
-    let strength = match effort {
-        "off" | "none" => 0,
-        "low" => 8,
-        "medium" => 32,
-        "high" => 256,
-        "xhigh" => 512,
-        other => bail!("unsupported reasoning_effort: {other}"),
-    };
-
-    // Concatenate ALL consecutive leading `system` / `developer` messages into the primary system prompt
-    let mut leading_sys = Vec::new();
-    let mut rest = messages;
-    while let Some(first) = rest.first() {
-        if first.role == "system" || first.role == "developer" {
-            let txt = extract_text(&first.content);
-            if !txt.is_empty() {
-                leading_sys.push(txt);
-            }
-            rest = &rest[1..];
-        } else {
-            break;
-        }
-    }
-
-    let mut sys_parts: Vec<String> = vec![
-        "You are an open source large language model trained by Meta Superintelligence Labs".to_string(),
-        "Knowledge cutoff: 2026-02-28.".to_string(),
-    ];
-    for instr in leading_sys {
-        sys_parts.push(instr);
-    }
-    let mut first_tool_name: Option<String> = None;
-    if let Some(tlist) = tools {
-        if !tlist.is_empty() {
-            let mut defs = String::from(
-                "In this environment you have access to a set of tools you can use to answer the user's question.\n\n\
-                 You can invoke a function by writing a \"<atem:function_calls>\" block like the following:\n\
-                 <atem:function_calls>\n\
-                 <atem:invoke name=\"$FUNCTION_NAME\">\n\
-                 <atem:parameter name=\"$PARAMETER_NAME\">$PARAMETER_VALUE</atem:parameter>\n\
-                 ...\n\
-                 </atem:invoke>\n\
-                 </atem:function_calls>\n\n\
-                 String and scalar parameters should be specified as is, while lists and objects should use JSON format. Note that spaces for string values are not stripped. The output is not expected to be valid XML and is parsed with regular expressions.\n\
-                 Here are the functions available in JSONSchema format:\n\
-                 // Tool metadata\n\
-                 {\"name\": \"\", \"description\": \"\"}\n\
-                 // Function schemas",
-            );
-            for t in tlist {
-                let f = t.get("function").unwrap_or(t);
-                let name = f.get("name").and_then(|v| v.as_str()).unwrap_or("tool");
-                if first_tool_name.is_none() {
-                    first_tool_name = Some(name.to_string());
-                }
-                let desc = f.get("description").and_then(|v| v.as_str()).unwrap_or("");
-                let mut params = f.get("parameters").cloned().unwrap_or(serde_json::json!({}));
-                if let Some(obj) = params.as_object_mut() {
-                    if obj.is_empty() {
-                        *obj = serde_json::json!({"type": "object", "properties": {}, "additionalProperties": false})
-                            .as_object()
-                            .unwrap()
-                            .clone();
-                    } else if !obj.contains_key("additionalProperties") {
-                        obj.insert("additionalProperties".to_string(), serde_json::Value::Bool(false));
-                    }
-                }
-                defs.push_str(&format!(
-                    "\n{{\"name\": {}, \"description\": {}, \"parameters\": {}}}",
-                    esc_glimmer(&serde_json::to_string(name)?),
-                    esc_glimmer(&serde_json::to_string(desc)?),
-                    esc_glimmer(&params.to_string()),
-                ));
-            }
-            defs.push_str(
-                "\n\nHere are examples of how to call functions in the tool set. To make parallel tool calls, emit each call as its own message (one tool call per message) in consecutive messages, as shown below:\n\
-                 (If the tool namespace is not specified, invoke the function directly as `example_function_name_1` rather than `example_tool_name_1.example_function_name_1`)\n\n\
-                 to=example_tool_name_1.example_function_name_1\n\n\
-                 <atem:function_calls>\n\
-                 <atem:invoke name=\"example_tool_name_1.example_function_name_1\">\n\
-                 <atem:parameter name=\"example_parameter_1\">value_1</atem:parameter>\n\
-                 </atem:invoke>\n\
-                 </atem:function_calls>\n\n\
-                 Tool Use Constraints:\n\
-                 You can only invoke one tool call in a single message. To invoke multiple tools in parallel, emit them across separate messages in the same assistant turn, one per message.",
-            );
-            sys_parts.push(defs);
-        }
-    }
-    if strength > 0 {
-        sys_parts.push(format!("Reasoning strength: {strength}."));
-    }
-
-    let mut recips = vec!["\"self\"".to_string(), "\"commentary\"".to_string()];
-    let mut recips_doc = String::from(
-        "Use the appropriate recipient for each message:\n\n\
-         - \"self\": private reasoning and tool planning.\n\
-         - \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n",
-    );
-    if let Some(ref first) = first_tool_name {
-        recips.push(format!("\"[func_name] (e.g., {first})\""));
-        recips_doc.push_str("- \"tool\" or \"[tool name]\": the name of the tool to call.\n");
-    }
-    recips.push("\"user\"".to_string());
-    recips_doc.push_str("- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n");
-    recips_doc.push_str(&format!("\n# Valid recipients: {}.", recips.join(", ")));
-    sys_parts.push(recips_doc);
-
-    let mut out = String::new();
-    out.push_str("<|begin_of_text|><|start|>system<|message|>");
-    out.push_str(&sys_parts.join("\n\n"));
-    out.push_str("<|eot|>");
-
-    let tool_id_to_name = build_tool_call_id_map(rest);
-    for (idx, msg) in rest.iter().enumerate() {
-        let same_next = rest.get(idx + 1).map(|m| m.role == msg.role).unwrap_or(false);
-        let end_tok = if same_next { "<|eom|>" } else { "<|eot|>" };
-        match msg.role.as_str() {
-            "user" => {
-                out.push_str("<|start|>user<|message|>");
-                out.push_str(&extract_text(&msg.content));
-                out.push_str("<|eot|>");
-            }
-            "system" | "developer" => {
-                out.push_str(&format!("<|start|>{}<|message|>", msg.role));
-                out.push_str(&extract_text(&msg.content));
-                out.push_str("<|eot|>");
-            }
-            "tool" => {
-                let raw_tname = msg
-                    .name
-                    .as_deref()
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| {
-                        msg.tool_call_id
-                            .as_deref()
-                            .and_then(|cid| tool_id_to_name.get(cid).copied())
-                    })
-                    .unwrap_or("tool");
-                let tname = esc_glimmer(raw_tname);
-                out.push_str(&format!(
-                    "<|start|>tool {tname}<|message|><tool_output name=\"{tname}\">\n{}\n</tool_output><|eot|>",
-                    extract_text(&msg.content)
-                ));
-            }
-            "assistant" => {
-                if let Some(ref r) = msg.reasoning_content {
-                    if !r.is_empty() {
-                        out.push_str("<|start|>assistant to=self<|message|>");
-                        out.push_str(&esc_glimmer(r));
-                        out.push_str("<|eom|>");
-                    }
-                }
-                let body = extract_text(&msg.content);
-                if let Some(ref tcs) = msg.tool_calls {
-                    if !body.is_empty() {
-                        out.push_str("<|start|>assistant to=commentary<|message|>");
-                        out.push_str(&body);
-                        out.push_str("<|eom|>");
-                    }
-                    for (ti, tc) in tcs.iter().enumerate() {
-                        let safe_fn = esc_glimmer(&tc.function.name);
-                        out.push_str(&format!(
-                            "<|start|>assistant to={safe_fn}<|message|><atem:function_calls>\n<atem:invoke name=\"{safe_fn}\">\n",
-                        ));
-                        if let Ok(serde_json::Value::Object(map)) =
-                            serde_json::from_str::<serde_json::Value>(&tc.function.arguments)
-                        {
-                            for (k, v) in map {
-                                let safe_k = esc_glimmer(&k);
-                                let vs = match v {
-                                    serde_json::Value::String(s) => esc_glimmer(&s),
-                                    other => esc_glimmer(&other.to_string()),
-                                };
-                                out.push_str(&format!(
-                                    "<atem:parameter name=\"{safe_k}\">{vs}</atem:parameter>\n"
-                                ));
-                            }
-                        }
-                        out.push_str("</atem:invoke>\n</atem:function_calls>");
-                        out.push_str(if ti + 1 == tcs.len() { end_tok } else { "<|eom|>" });
-                    }
-                } else {
-                    out.push_str("<|start|>assistant to=user<|message|>");
-                    out.push_str(&body);
-                    out.push_str("<|eot|>");
-                }
-            }
-            _ => {}
-        }
-    }
-
-    if strength == 0 {
-        out.push_str("<|start|>assistant to=user<|message|>");
-    } else {
-        out.push_str("<|start|>assistant");
-    }
-    Ok(out)
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ParamTypeHint {
     String,
@@ -1165,61 +1010,15 @@ pub enum ParamTypeHint {
 /// silently coerced into JSON numbers/booleans/null/objects during ATEM parsing!
 pub type ToolParamTypes = HashMap<String, HashMap<String, ParamTypeHint>>;
 
-fn classify_schema_param_type(prop: &serde_json::Value) -> ParamTypeHint {
-    if let Some(ty) = prop.get("type") {
-        match ty {
-            serde_json::Value::String(s) => {
-                return if s == "string" {
-                    ParamTypeHint::String
-                } else {
-                    ParamTypeHint::Other
-                };
-            }
-            serde_json::Value::Array(arr) => {
-                let mut saw_str = false;
-                let mut saw_null = false;
-                let mut saw_other = false;
-                for item in arr {
-                    match item.as_str() {
-                        Some("string") => saw_str = true,
-                        Some("null") => saw_null = true,
-                        _ => saw_other = true,
-                    }
-                }
-                if saw_str && !saw_other {
-                    return if saw_null {
-                        ParamTypeHint::NullableString
-                    } else {
-                        ParamTypeHint::String
-                    };
-                }
-                return ParamTypeHint::Other;
-            }
-            _ => {}
-        }
+fn classify_schema_param_type(doc: &serde_json::Value, prop: &serde_json::Value) -> ParamTypeHint {
+    let types = schema_types(doc, prop);
+    if types == TypeSet::STRING {
+        ParamTypeHint::String
+    } else if types == TypeSet::STRING.or(TypeSet::NULL) {
+        ParamTypeHint::NullableString
+    } else {
+        ParamTypeHint::Other
     }
-    for kw in ["anyOf", "oneOf"] {
-        if let Some(arr) = prop.get(kw).and_then(|v| v.as_array()) {
-            let mut saw_str = false;
-            let mut saw_null = false;
-            let mut saw_other = false;
-            for sub in arr {
-                match sub.get("type").and_then(|v| v.as_str()) {
-                    Some("string") => saw_str = true,
-                    Some("null") => saw_null = true,
-                    _ => saw_other = true,
-                }
-            }
-            if saw_str && !saw_other {
-                return if saw_null {
-                    ParamTypeHint::NullableString
-                } else {
-                    ParamTypeHint::String
-                };
-            }
-        }
-    }
-    ParamTypeHint::Other
 }
 
 /// Extract declared parameter type hints from OpenAI `tools` JSON array.
@@ -1229,16 +1028,11 @@ pub fn extract_tool_param_types(tools: Option<&[serde_json::Value]>) -> ToolPara
     for t in tlist {
         let f = t.get("function").unwrap_or(t);
         let Some(name) = f.get("name").and_then(|v| v.as_str()) else { continue };
-        let Some(props) = f
-            .get("parameters")
-            .and_then(|p| p.get("properties"))
-            .and_then(|p| p.as_object())
-        else {
-            continue;
-        };
+        let Some(params) = f.get("parameters") else { continue };
+        let Some(props) = tool_properties(params) else { continue };
         let mut pmap = HashMap::with_capacity(props.len());
         for (k, v) in props {
-            pmap.insert(k.clone(), classify_schema_param_type(v));
+            pmap.insert(k.clone(), classify_schema_param_type(params, v));
         }
         out.insert(name.to_string(), pmap);
     }
@@ -1275,102 +1069,11 @@ pub struct ParsedGlimmerReply {
     pub reasoning_content: String,
     pub content: String,
     pub tool_calls: Vec<ToolCall>,
+    /// The reply ended inside the last tool call, so its arguments may be incomplete.
+    pub truncated_tool_call: bool,
 }
 
-/// Parse raw assistant output (which starts right after `<|start|>assistant`) into
-/// `reasoning_content`, `content`, and ATEM `tool_calls`.
-pub fn parse_glimmer_reply(raw: &str, started_in_user: bool) -> ParsedGlimmerReply {
-    parse_glimmer_reply_with_types(raw, started_in_user, None)
-}
-
-/// Schema-aware ATEM output parser: preserves declared string tool parameters verbatim without
-/// coercing `"12345"`, `"true"`, `"null"`, or `"{\"a\":1}"` into non-string JSON types.
-pub fn parse_glimmer_reply_with_types(
-    raw: &str,
-    started_in_user: bool,
-    tool_param_types: Option<&ToolParamTypes>,
-) -> ParsedGlimmerReply {
-    let mut res = ParsedGlimmerReply::default();
-    let full = if started_in_user {
-        format!(" to=user<|message|>{raw}")
-    } else {
-        raw.to_string()
-    };
-
-    let mut tc_counter = 0usize;
-    for segment in full.split("<|start|>assistant") {
-        let seg = segment
-            .trim_end_matches("<|eot|>")
-            .trim_end_matches("<|eom|>")
-            .trim_end_matches("<|end_of_text|>");
-        if seg.is_empty() {
-            continue;
-        }
-        let (header, body) = match seg.split_once("<|message|>") {
-            Some((h, b)) => (h.trim(), b),
-            None => ("to=user", seg),
-        };
-        let recipient = header.strip_prefix("to=").unwrap_or(header).trim();
-        let clean_body = body
-            .trim_end_matches("<|eom|>")
-            .trim_end_matches("<|eot|>")
-            .trim_end_matches("<|end_of_text|>");
-        if recipient == "self" {
-            if !res.reasoning_content.is_empty() {
-                res.reasoning_content.push('\n');
-            }
-            res.reasoning_content.push_str(clean_body);
-        } else if clean_body.contains("<atem:invoke") {
-            let mut rest = clean_body;
-            while let Some(idx) = rest.find("<atem:invoke name=\"") {
-                rest = &rest[idx + "<atem:invoke name=\"".len()..];
-                let Some((name, after_name)) = rest.split_once("\">") else { break };
-                let Some((inner, after_end)) = after_name.split_once("</atem:invoke>") else { break };
-                let mut args = serde_json::Map::new();
-                let mut p_rest = inner;
-                while let Some(pidx) = p_rest.find("<atem:parameter name=\"") {
-                    p_rest = &p_rest[pidx + "<atem:parameter name=\"".len()..];
-                    let Some((pname, pafter)) = p_rest.split_once("\">") else { break };
-                    let Some((pval, pnext)) = pafter.split_once("</atem:parameter>") else { break };
-                    let parsed_v = parse_atem_param_value(name, pname, pval, tool_param_types);
-                    args.insert(pname.to_string(), parsed_v);
-                    p_rest = pnext;
-                }
-                tc_counter += 1;
-                res.tool_calls.push(ToolCall {
-                    id: format!("call_{tc_counter}"),
-                    kind: "function".to_string(),
-                    function: ToolCallFunction {
-                        name: name.to_string(),
-                        arguments: serde_json::Value::Object(args).to_string(),
-                    },
-                });
-                rest = after_end;
-            }
-        } else if recipient != "user" && recipient != "commentary" && !recipient.is_empty() {
-            // Direct recipient tool call fallback (e.g. `to=turn_off_light<|message|>{"entity_id":"..."}`)
-            let args = if serde_json::from_str::<serde_json::Value>(clean_body.trim()).is_ok() {
-                clean_body.trim().to_string()
-            } else {
-                serde_json::json!({ "input": clean_body }).to_string()
-            };
-            tc_counter += 1;
-            res.tool_calls.push(ToolCall {
-                id: format!("call_{tc_counter}"),
-                kind: "function".to_string(),
-                function: ToolCallFunction {
-                    name: recipient.to_string(),
-                    arguments: args,
-                },
-            });
-        } else {
-            res.content.push_str(clean_body);
-        }
-    }
-    res
-}
-
-/// Incremental streaming parser for Muse Glimmer 1.5 tokens (never leaks channel headers or control tokens!).
+/// One incremental piece of a reply.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StreamDelta {
     Reasoning(String),
@@ -1383,35 +1086,70 @@ pub enum StreamDelta {
     },
 }
 
-enum StreamState {
-    Header(String),
-    Body(String),
+const INVOKE_OPEN: &str = "<atem:invoke name=\"";
+const INVOKE_CLOSE: &str = "</atem:invoke>";
+const PARAM_OPEN: &str = "<atem:parameter name=\"";
+const PARAM_CLOSE: &str = "</atem:parameter>";
+const NAME_CLOSE: &str = "\">";
+
+/// Who a message is addressed to, from its `to=...` header.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Channel {
+    Reasoning,
+    /// `user`, `commentary`, or no recipient at all.
+    Content,
+    Tool(String),
 }
 
+impl Channel {
+    fn from_header(header: &str) -> Self {
+        let h = header.trim().trim_start_matches("assistant").trim();
+        match h.strip_prefix("to=").unwrap_or(h).trim() {
+            "self" => Self::Reasoning,
+            "user" | "commentary" | "" => Self::Content,
+            tool => Self::Tool(tool.to_string()),
+        }
+    }
+}
+
+enum StreamState {
+    Header(String),
+    Body(Channel),
+}
+
+struct OpenCall {
+    index: usize,
+    name: String,
+    has_params: bool,
+}
+
+/// Incremental parser for the model's output channels.
+///
+/// This is the only parser: [`GlimmerStreamParser::finalize`] returns exactly the text and tool
+/// calls that were streamed. Text becomes a tool call only if the model addressed it to a tool, so
+/// an answer that *quotes* tool-call syntax stays an answer.
 pub struct GlimmerStreamParser {
     state: StreamState,
-    raw_full: String,
-    started_in_user: bool,
+    reply: ParsedGlimmerReply,
     stop_sequences: Vec<String>,
     pending_content: String,
     utf8_decoder: Utf8TokenDecoder,
     hit_stop: bool,
+    /// Unparsed text of the current tool message.
     tool_buf: String,
-    tool_call_count: usize,
-    active_tool_index: Option<usize>,
-    active_tool_name: Option<String>,
-    active_tool_has_params: bool,
-    emitted_tool_calls: bool,
+    /// `tool_buf` offset up to which the current value holds no closing tag.
+    tool_scanned: usize,
+    open_call: Option<OpenCall>,
+    /// The current tool message has produced a call.
+    message_has_call: bool,
+    /// A new reasoning message started; separate it from the previous one.
+    reasoning_break: bool,
     tool_param_types: Option<ToolParamTypes>,
 }
 
 impl GlimmerStreamParser {
     pub fn new(started_in_user: bool) -> Self {
-        Self::with_stop_sequences(started_in_user, Vec::new())
-    }
-
-    pub fn with_stop_sequences(started_in_user: bool, stop_sequences: Vec<String>) -> Self {
-        Self::with_options(started_in_user, stop_sequences, None)
+        Self::with_options(started_in_user, Vec::new(), None)
     }
 
     pub fn with_options(
@@ -1428,42 +1166,27 @@ impl GlimmerStreamParser {
         forced_tool_prefix: Option<&str>,
         tool_param_types: Option<ToolParamTypes>,
     ) -> Self {
-        let stops: Vec<String> = stop_sequences
-            .into_iter()
-            .filter(|s| !s.is_empty())
-            .take(4)
-            .collect();
-        let (state, raw_full, tool_buf) = if let Some(prefix) = forced_tool_prefix {
-            // Forced tool call prefix already ends inside `<atem:invoke name="...">\n` body!
-            let (recip, body) = prefix
-                .split_once("<|message|>")
-                .map(|(h, b)| {
-                    (
-                        h.trim().strip_prefix("to=").unwrap_or("tool").trim().to_string(),
-                        b.to_string(),
-                    )
-                })
-                .unwrap_or_else(|| ("tool".to_string(), String::new()));
-            (StreamState::Body(recip), prefix.to_string(), body)
+        let (state, tool_buf) = if let Some(prefix) = forced_tool_prefix {
+            // The prompt already contains this prefix, which ends inside `<atem:invoke name="...">`.
+            let (header, body) = prefix.split_once("<|message|>").unwrap_or(("to=tool", ""));
+            (StreamState::Body(Channel::from_header(header)), body.to_string())
         } else if started_in_user {
-            (StreamState::Body("user".to_string()), String::new(), String::new())
+            (StreamState::Body(Channel::Content), String::new())
         } else {
-            (StreamState::Header(String::new()), String::new(), String::new())
+            (StreamState::Header(String::new()), String::new())
         };
         Self {
             state,
-            raw_full,
-            started_in_user: started_in_user && forced_tool_prefix.is_none(),
-            stop_sequences: stops,
+            reply: ParsedGlimmerReply::default(),
+            stop_sequences: stop_sequences.into_iter().filter(|s| !s.is_empty()).take(4).collect(),
             pending_content: String::new(),
             utf8_decoder: Utf8TokenDecoder::new(),
             hit_stop: false,
             tool_buf,
-            tool_call_count: 0,
-            active_tool_index: None,
-            active_tool_name: None,
-            active_tool_has_params: false,
-            emitted_tool_calls: false,
+            tool_scanned: 0,
+            open_call: None,
+            message_has_call: false,
+            reasoning_break: false,
             tool_param_types,
         }
     }
@@ -1472,15 +1195,9 @@ impl GlimmerStreamParser {
         self.hit_stop
     }
 
-    /// True if at least one `StreamDelta::ToolCall` was already emitted incrementally during streaming.
-    pub fn streamed_tool_calls(&self) -> bool {
-        self.emitted_tool_calls
-    }
-
     /// True if the parser is currently inside the visible user/commentary content channel (not header/reasoning/tool).
     pub fn is_in_content_channel(&self) -> bool {
-        !self.hit_stop
-            && matches!(&self.state, StreamState::Body(r) if r == "user" || r == "commentary")
+        !self.hit_stop && matches!(self.state, StreamState::Body(Channel::Content))
     }
 
     /// Number of bytes currently held back for stop-sequence matching in `pending_content`.
@@ -1488,347 +1205,295 @@ impl GlimmerStreamParser {
         self.pending_content.len()
     }
 
+    // Everything that reaches the client goes through these, which also record it for `finalize`.
+
+    fn emit_content(&mut self, text: String, out: &mut Vec<StreamDelta>) {
+        if !text.is_empty() {
+            self.reply.content.push_str(&text);
+            out.push(StreamDelta::Content(text));
+        }
+    }
+
+    fn emit_reasoning(&mut self, text: &str, out: &mut Vec<StreamDelta>) {
+        let lead = std::mem::take(&mut self.reasoning_break) && !self.reply.reasoning_content.is_empty();
+        let text = if lead { format!("\n{text}") } else { text.to_string() };
+        self.reply.reasoning_content.push_str(&text);
+        out.push(StreamDelta::Reasoning(text));
+    }
+
+    fn emit_call(&mut self, name: String, arguments: &str, out: &mut Vec<StreamDelta>) -> usize {
+        let index = self.reply.tool_calls.len();
+        let id = new_tool_call_id();
+        self.message_has_call = true;
+        self.reply.tool_calls.push(ToolCall {
+            id: id.clone(),
+            kind: default_tool_kind(),
+            function: ToolCallFunction { name: name.clone(), arguments: arguments.to_string() },
+        });
+        out.push(StreamDelta::ToolCall {
+            index,
+            id: Some(id),
+            name: Some(name),
+            arguments: arguments.to_string(),
+        });
+        index
+    }
+
+    fn emit_arguments(&mut self, index: usize, arguments: String, out: &mut Vec<StreamDelta>) {
+        self.reply.tool_calls[index].function.arguments.push_str(&arguments);
+        out.push(StreamDelta::ToolCall { index, id: None, name: None, arguments });
+    }
+
     fn drain_tool_deltas(&mut self, out: &mut Vec<StreamDelta>) {
         loop {
-            if self.active_tool_index.is_none() {
-                if let Some(idx) = self.tool_buf.find("<atem:invoke name=\"") {
-                    let after_open = &self.tool_buf[idx + "<atem:invoke name=\"".len()..];
-                    if let Some((name, _)) = after_open.split_once("\">") {
-                        let name_s = name.to_string();
-                        let consume = idx + "<atem:invoke name=\"".len() + name_s.len() + "\">".len();
-                        self.tool_buf.drain(..consume);
-                        let tc_idx = self.tool_call_count;
-                        self.tool_call_count += 1;
-                        self.active_tool_index = Some(tc_idx);
-                        self.active_tool_name = Some(name_s.clone());
-                        self.active_tool_has_params = false;
-                        self.emitted_tool_calls = true;
-                        out.push(StreamDelta::ToolCall {
-                            index: tc_idx,
-                            id: Some(format!("call_{}", tc_idx + 1)),
-                            name: Some(name_s),
-                            arguments: "{".to_string(),
-                        });
-                        continue;
-                    }
-                }
-                break;
+            let Some(call) = &self.open_call else {
+                let Some((_, rest)) = self.tool_buf.split_once(INVOKE_OPEN) else { return };
+                let Some((name, rest)) = rest.split_once(NAME_CLOSE) else { return };
+                let (name, rest) = (name.to_string(), rest.to_string());
+                self.tool_buf = rest;
+                self.tool_scanned = 0;
+                let index = self.emit_call(name.clone(), "{", out);
+                self.open_call = Some(OpenCall { index, name, has_params: false });
+                continue;
+            };
+            let index = call.index;
+            let param = self.tool_buf.find(PARAM_OPEN);
+            let close = self.tool_buf[..param.unwrap_or(self.tool_buf.len())].find(INVOKE_CLOSE);
+            if let Some(at) = close {
+                self.tool_buf.drain(..at + INVOKE_CLOSE.len());
+                self.open_call = None;
+                self.emit_arguments(index, "}".to_string(), out);
+                continue;
             }
-            let tc_idx = self.active_tool_index.unwrap();
-            let param_pos = self.tool_buf.find("<atem:parameter name=\"");
-            let close_pos = self.tool_buf.find("</atem:invoke>");
-            match (param_pos, close_pos) {
-                (Some(pidx), Some(cidx)) if pidx < cidx => {
-                    let after_open = &self.tool_buf[pidx + "<atem:parameter name=\"".len()..];
-                    if let Some((pname, after_name)) = after_open.split_once("\">") {
-                        if let Some((pval, _)) = after_name.split_once("</atem:parameter>") {
-                            let key_json = serde_json::to_string(pname).unwrap_or_else(|_| format!("\"{pname}\""));
-                            let parsed_v = parse_atem_param_value(
-                                self.active_tool_name.as_deref().unwrap_or(""),
-                                pname,
-                                pval,
-                                self.tool_param_types.as_ref(),
-                            );
-                            let prefix = if self.active_tool_has_params { "," } else { "" };
-                            let frag = format!("{prefix}{key_json}:{parsed_v}");
-                            let consume = pidx
-                                + "<atem:parameter name=\"".len()
-                                + pname.len()
-                                + "\">".len()
-                                + pval.len()
-                                + "</atem:parameter>".len();
-                            self.tool_buf.drain(..consume);
-                            self.active_tool_has_params = true;
-                            out.push(StreamDelta::ToolCall {
-                                index: tc_idx,
-                                id: None,
-                                name: None,
-                                arguments: frag,
-                            });
-                            continue;
-                        }
-                    }
-                    break;
+            let Some(at) = param else { return };
+            let name_at = at + PARAM_OPEN.len();
+            let Some(name_len) = self.tool_buf[name_at..].find(NAME_CLOSE) else { return };
+            let value_at = name_at + name_len + NAME_CLOSE.len();
+            // Resume where the last search stopped, so a long value isn't rescanned for every token.
+            let from = self.tool_scanned.max(value_at);
+            let Some(len) = self.tool_buf.get(from..).and_then(|t| t.find(PARAM_CLOSE)) else {
+                let mut scanned = self.tool_buf.len().saturating_sub(PARAM_CLOSE.len());
+                while !self.tool_buf.is_char_boundary(scanned) {
+                    scanned -= 1;
                 }
-                (Some(pidx), None) => {
-                    let after_open = &self.tool_buf[pidx + "<atem:parameter name=\"".len()..];
-                    if let Some((pname, after_name)) = after_open.split_once("\">") {
-                        if let Some((pval, _)) = after_name.split_once("</atem:parameter>") {
-                            let key_json = serde_json::to_string(pname).unwrap_or_else(|_| format!("\"{pname}\""));
-                            let parsed_v = parse_atem_param_value(
-                                self.active_tool_name.as_deref().unwrap_or(""),
-                                pname,
-                                pval,
-                                self.tool_param_types.as_ref(),
-                            );
-                            let prefix = if self.active_tool_has_params { "," } else { "" };
-                            let frag = format!("{prefix}{key_json}:{parsed_v}");
-                            let consume = pidx
-                                + "<atem:parameter name=\"".len()
-                                + pname.len()
-                                + "\">".len()
-                                + pval.len()
-                                + "</atem:parameter>".len();
-                            self.tool_buf.drain(..consume);
-                            self.active_tool_has_params = true;
-                            out.push(StreamDelta::ToolCall {
-                                index: tc_idx,
-                                id: None,
-                                name: None,
-                                arguments: frag,
-                            });
-                            continue;
-                        }
-                    }
-                    break;
-                }
-                (_, Some(cidx)) => {
-                    self.tool_buf.drain(..cidx + "</atem:invoke>".len());
-                    self.active_tool_index = None;
-                    self.active_tool_name = None;
-                    out.push(StreamDelta::ToolCall {
-                        index: tc_idx,
-                        id: None,
-                        name: None,
-                        arguments: "}".to_string(),
-                    });
-                }
-                (None, None) => break,
+                self.tool_scanned = scanned;
+                return;
+            };
+            let param_name = &self.tool_buf[name_at..name_at + name_len];
+            let value = parse_atem_param_value(
+                &call.name,
+                param_name,
+                &self.tool_buf[value_at..from + len],
+                self.tool_param_types.as_ref(),
+            );
+            let comma = if call.has_params { "," } else { "" };
+            let fragment = format!("{comma}{}:{value}", serde_json::Value::from(param_name));
+            self.tool_buf.drain(..from + len + PARAM_CLOSE.len());
+            self.tool_scanned = 0;
+            if let Some(call) = &mut self.open_call {
+                call.has_params = true;
+            }
+            self.emit_arguments(index, fragment, out);
+        }
+    }
+
+    /// End the current message: release held-back text and close any open tool call.
+    fn finish_message(&mut self, out: &mut Vec<StreamDelta>) {
+        let tail = self.utf8_decoder.flush();
+        if !tail.is_empty() {
+            self.push_text_piece(&tail, out);
+        }
+        if !self.hit_stop {
+            let held = std::mem::take(&mut self.pending_content);
+            self.emit_content(held, out);
+        }
+        if let StreamState::Body(Channel::Tool(tool)) = &self.state {
+            let tool = tool.clone();
+            if let Some(call) = self.open_call.take() {
+                self.reply.truncated_tool_call = true;
+                self.emit_arguments(call.index, "}".to_string(), out);
+            } else if !self.message_has_call {
+                // Some replies address a tool with plain JSON, or plain text, and no ATEM tags.
+                let body = std::mem::take(&mut self.tool_buf);
+                let body = body.trim();
+                let arguments = if body.is_empty() {
+                    "{}".to_string()
+                } else if serde_json::from_str::<serde_json::Value>(body).is_ok() {
+                    body.to_string()
+                } else {
+                    // Tags without a complete call are the remains of one that was cut off.
+                    self.reply.truncated_tool_call |= body.starts_with('<') || body.starts_with('{');
+                    serde_json::json!({ "input": body }).to_string()
+                };
+                self.emit_call(tool, &arguments, out);
             }
         }
+        self.tool_buf.clear();
+        self.tool_scanned = 0;
+        self.message_has_call = false;
     }
 
     fn push_text_piece(&mut self, piece: &str, out: &mut Vec<StreamDelta>) {
         if piece.is_empty() || self.hit_stop {
             return;
         }
-        self.raw_full.push_str(piece);
         match &mut self.state {
-            StreamState::Header(buf) => {
-                buf.push_str(piece);
+            StreamState::Header(buf) => buf.push_str(piece),
+            StreamState::Body(Channel::Reasoning) => self.emit_reasoning(piece, out),
+            StreamState::Body(Channel::Tool(_)) => {
+                self.tool_buf.push_str(piece);
+                self.drain_tool_deltas(out);
             }
-            StreamState::Body(recipient) => {
-                if recipient == "self" {
-                    out.push(StreamDelta::Reasoning(piece.to_string()));
-                } else if recipient == "user" || recipient == "commentary" {
-                    if self.stop_sequences.is_empty() {
-                        out.push(StreamDelta::Content(piece.to_string()));
-                        return;
-                    }
-                    self.pending_content.push_str(piece);
-                    // 1. Check for earliest complete stop sequence match
-                    let mut earliest_match: Option<usize> = None;
-                    for stop in &self.stop_sequences {
-                        if let Some(pos) = self.pending_content.find(stop.as_str()) {
-                            earliest_match = Some(match earliest_match {
-                                None => pos,
-                                Some(cur) => cur.min(pos),
-                            });
-                        }
-                    }
-                    if let Some(pos) = earliest_match {
-                        let emit = self.pending_content[..pos].to_string();
-                        self.pending_content.clear();
-                        self.hit_stop = true;
-                        if !emit.is_empty() {
-                            out.push(StreamDelta::Content(emit));
-                        }
-                        return;
-                    }
-                    // 2. Compute longest suffix of pending_content that is a prefix of any stop sequence
-                    let mut hold = 0usize;
-                    let pend_bytes = self.pending_content.as_bytes();
-                    for stop in &self.stop_sequences {
-                        let sb = stop.as_bytes();
-                        let max_k = pend_bytes.len().min(sb.len().saturating_sub(1));
-                        for k in (1..=max_k).rev() {
-                            if &pend_bytes[pend_bytes.len() - k..] == &sb[..k] {
-                                hold = hold.max(k);
-                                break;
-                            }
-                        }
-                    }
-                    let mut emit_end = self.pending_content.len().saturating_sub(hold);
-                    while emit_end > 0 && !self.pending_content.is_char_boundary(emit_end) {
-                        emit_end -= 1;
-                    }
-                    if emit_end > 0 {
-                        let emit = self.pending_content[..emit_end].to_string();
-                        self.pending_content.drain(..emit_end);
-                        out.push(StreamDelta::Content(emit));
-                    }
-                } else {
-                    // Live streaming ATEM tool call deltas!
-                    self.tool_buf.push_str(piece);
-                    self.drain_tool_deltas(out);
-                }
-            }
+            StreamState::Body(Channel::Content) => self.push_content(piece, out),
         }
     }
 
-    fn flush_into(&mut self, out: &mut Vec<StreamDelta>) {
-        let flushed_utf8 = self.utf8_decoder.flush();
-        if !flushed_utf8.is_empty() && !self.hit_stop {
-            self.push_text_piece(&flushed_utf8, out);
+    fn push_content(&mut self, piece: &str, out: &mut Vec<StreamDelta>) {
+        if self.stop_sequences.is_empty() {
+            return self.emit_content(piece.to_string(), out);
         }
-        if !self.pending_content.is_empty() {
-            out.push(StreamDelta::Content(std::mem::take(&mut self.pending_content)));
+        self.pending_content.push_str(piece);
+        let matched = self.stop_sequences.iter().filter_map(|s| self.pending_content.find(s.as_str())).min();
+        if let Some(pos) = matched {
+            let mut text = std::mem::take(&mut self.pending_content);
+            text.truncate(pos);
+            self.hit_stop = true;
+            return self.emit_content(text, out);
         }
-        if let Some(tc_idx) = self.active_tool_index.take() {
-            self.active_tool_name = None;
-            self.tool_buf.clear();
-            out.push(StreamDelta::ToolCall {
-                index: tc_idx,
-                id: None,
-                name: None,
-                arguments: "}".to_string(),
-            });
+        // Hold back the longest tail that could still turn into a stop sequence.
+        let pending = self.pending_content.as_bytes();
+        let hold = self
+            .stop_sequences
+            .iter()
+            .filter_map(|s| {
+                let longest = pending.len().min(s.len() - 1);
+                (1..=longest).rev().find(|&k| pending.ends_with(&s.as_bytes()[..k]))
+            })
+            .max()
+            .unwrap_or(0);
+        let mut end = pending.len() - hold;
+        while !self.pending_content.is_char_boundary(end) {
+            end -= 1;
         }
+        let ready: String = self.pending_content.drain(..end).collect();
+        self.emit_content(ready, out);
     }
 
-    /// Flush any buffered incomplete UTF-8 bytes, stop-sequence holdback, or open tool call brace when generation ends.
+    /// Release everything still held back. Call once, when generation ends and before `finalize`.
     pub fn flush_all(&mut self) -> Vec<StreamDelta> {
         let mut out = Vec::new();
-        self.flush_into(&mut out);
+        self.finish_message(&mut out);
+        self.state = StreamState::Header(String::new());
         out
-    }
-
-    /// Backwards-compatible single-delta flush helper (prefer `flush_all`).
-    pub fn flush(&mut self) -> Option<StreamDelta> {
-        self.flush_all().into_iter().next()
-    }
-
-    /// Backwards-compatible single-delta helper (use `push_token_id` / `push_token_deltas` for live streaming tool calls!).
-    pub fn push_token(&mut self, token_id: u32, piece: &str) -> Option<StreamDelta> {
-        self.push_token_deltas(token_id, piece).into_iter().next()
     }
 
     /// Feed one raw token ID directly from `GlimmerTokenizer` with stateful multi-token UTF-8 decoding.
     /// Buffers incomplete UTF-8 byte sequences (such as checkboxes `☐`/`✅` or 4-byte emoji `🚀`
     /// split across multiple BPE tokens) until all continuation bytes arrive.
     pub fn push_token_id(&mut self, token_id: u32, tokenizer: &GlimmerTokenizer) -> Vec<StreamDelta> {
-        if let Some(raw) = tokenizer.token_bytes(token_id) {
-            self.push_token_bytes(token_id, raw)
-        } else {
-            let sp = tokenizer.special_token_str(token_id).unwrap_or("");
-            self.push_token_deltas(token_id, sp)
+        match tokenizer.token_bytes(token_id) {
+            Some(raw) => self.push_token_bytes(token_id, raw),
+            None => self.push_token_deltas(token_id, tokenizer.special_token_str(token_id).unwrap_or("")),
         }
     }
 
     /// Feed raw BPE bytes for a token with stateful multi-token UTF-8 decoding.
     pub fn push_token_bytes(&mut self, token_id: u32, raw_bytes: &[u8]) -> Vec<StreamDelta> {
-        let mut out = Vec::new();
-        if self.hit_stop {
-            return out;
-        }
         if matches!(token_id, EOM_ID | EOT_ID | EOS_ID | START_ID | MESSAGE_ID) {
-            let sp = std::str::from_utf8(raw_bytes).unwrap_or("");
-            return self.push_token_deltas(token_id, sp);
+            return self.push_token_deltas(token_id, "");
         }
-        let decoded = self.utf8_decoder.push_bytes(raw_bytes);
-        if !decoded.is_empty() {
+        let mut out = Vec::new();
+        if !self.hit_stop {
+            let decoded = self.utf8_decoder.push_bytes(raw_bytes);
             self.push_text_piece(&decoded, &mut out);
         }
         out
     }
 
-    /// Feed one decoded token piece (special tokens arrive as exact strings like `<|message|>`, `<|eom|>`, `<|eot|>`, `<|start|>`).
-    /// Returns 0..N incremental `StreamDelta` events (including live `StreamDelta::ToolCall` chunks!).
+    /// Feed one token with its decoded text. Control tokens are recognized by ID only, so the same
+    /// characters in ordinary text stay text.
     pub fn push_token_deltas(&mut self, token_id: u32, piece: &str) -> Vec<StreamDelta> {
         let mut out = Vec::new();
         if self.hit_stop {
             return out;
         }
-        // Flush any buffered incomplete UTF-8 bytes into the active channel BEFORE a special token or pre-decoded piece.
-        let flushed = self.utf8_decoder.flush();
-        if !flushed.is_empty() {
-            self.push_text_piece(&flushed, &mut out);
-            if self.hit_stop {
-                return out;
-            }
-        }
         match token_id {
             EOM_ID | EOT_ID | EOS_ID | START_ID => {
-                self.raw_full.push_str(piece);
-                self.drain_tool_deltas(&mut out);
-                self.flush_into(&mut out);
-                self.tool_buf.clear();
+                self.finish_message(&mut out);
                 self.state = StreamState::Header(String::new());
-                return out;
             }
             MESSAGE_ID => {
-                self.raw_full.push_str(piece);
-                let recipient = match &self.state {
-                    StreamState::Header(buf) => {
-                        let trimmed = buf.trim().trim_start_matches("assistant").trim();
-                        trimmed.strip_prefix("to=").unwrap_or(trimmed).trim().to_string()
-                    }
-                    StreamState::Body(r) => r.clone(),
-                };
-                self.tool_buf.clear();
-                self.state = StreamState::Body(recipient);
-                return out;
+                let tail = self.utf8_decoder.flush();
+                self.push_text_piece(&tail, &mut out);
+                if let StreamState::Header(header) = &self.state {
+                    let channel = Channel::from_header(header);
+                    self.reasoning_break |= channel == Channel::Reasoning;
+                    self.state = StreamState::Body(channel);
+                }
             }
             _ => {
+                let tail = self.utf8_decoder.flush();
+                self.push_text_piece(&tail, &mut out);
                 self.push_text_piece(piece, &mut out);
-                out
             }
         }
+        out
     }
 
+    /// The complete reply: exactly what the deltas added up to.
     pub fn finalize(&self) -> ParsedGlimmerReply {
-        let mut parsed = parse_glimmer_reply_with_types(
-            &self.raw_full,
-            self.started_in_user,
-            self.tool_param_types.as_ref(),
-        );
-        if !self.stop_sequences.is_empty() {
-            truncate_at_stop_sequences(&mut parsed.content, &self.stop_sequences);
-        }
-        parsed
+        self.reply.clone()
     }
 }
 
-/// Truncate `text` at the earliest occurrence of any sequence in `stops`, returning `true` if matched.
-pub fn truncate_at_stop_sequences(text: &mut String, stops: &[String]) -> bool {
-    let mut earliest: Option<usize> = None;
-    for s in stops {
-        if s.is_empty() {
-            continue;
-        }
-        if let Some(pos) = text.find(s.as_str()) {
-            earliest = Some(match earliest {
-                None => pos,
-                Some(cur) => cur.min(pos),
-            });
-        }
-    }
-    if let Some(pos) = earliest {
-        text.truncate(pos);
-        true
-    } else {
-        false
-    }
-}
-
-/// Strip accidental markdown code fences (```` ```json ... ``` ````) when `response_format` requests raw JSON.
-pub fn strip_json_markdown_fence(s: &str) -> String {
-    let t = s.trim();
-    if let Some(rest) = t.strip_prefix("```") {
-        let after_lang = match rest.find('\n') {
-            Some(nl) => &rest[nl + 1..],
-            None => rest,
-        };
-        if let Some(inner) = after_lang.strip_suffix("```") {
-            return inner.trim().to_string();
-        }
-    }
-    t.to_string()
+/// A tool-call ID that is unique across replies, so clients can match results to calls.
+fn new_tool_call_id() -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    static SEED: OnceLock<u64> = OnceLock::new();
+    let seed = *SEED.get_or_init(|| {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        now.map_or(0, |d| d.as_nanos() as u64) ^ u64::from(std::process::id()).rotate_left(40)
+    });
+    // SplitMix64 is a bijection, so distinct inputs give distinct IDs.
+    let mut z = seed.wrapping_add(NEXT.fetch_add(1, Ordering::Relaxed).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    format!("call_{:016x}", z ^ (z >> 31))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Parse a reply written with its control tokens spelled out.
+    fn parse_glimmer_reply_with_types(
+        raw: &str,
+        started_in_user: bool,
+        types: Option<&ToolParamTypes>,
+    ) -> ParsedGlimmerReply {
+        let control = [
+            ("<|start|>", START_ID),
+            ("<|message|>", MESSAGE_ID),
+            ("<|eom|>", EOM_ID),
+            ("<|eot|>", EOT_ID),
+        ];
+        let mut p =
+            GlimmerStreamParser::with_options_and_types(started_in_user, vec![], None, types.cloned());
+        let mut rest = raw;
+        while !rest.is_empty() {
+            let next = control.iter().filter_map(|&(t, id)| rest.find(t).map(|at| (at, t, id))).min();
+            let (at, tag, id) = next.unwrap_or((rest.len(), "", 0));
+            p.push_token_deltas(0, &rest[..at]);
+            p.push_token_deltas(id, tag);
+            rest = &rest[at + tag.len()..];
+        }
+        p.flush_all();
+        p.finalize()
+    }
+
+    fn parse_glimmer_reply(raw: &str, started_in_user: bool) -> ParsedGlimmerReply {
+        parse_glimmer_reply_with_types(raw, started_in_user, None)
+    }
 
     #[test]
     fn stream_parser_separates_channels_without_leaking_headers() {
@@ -1876,7 +1541,6 @@ mod tests {
         for (id, txt) in seq {
             deltas.extend(p.push_token_deltas(id, txt));
         }
-        assert!(p.streamed_tool_calls());
         assert_eq!(deltas.len(), 4); // open + room + temp + close
         let mut args_joined = String::new();
         let mut saw_name = None;
@@ -1911,7 +1575,7 @@ mod tests {
 
     #[test]
     fn stream_parser_stop_sequence_holdback_never_leaks() {
-        let mut p = GlimmerStreamParser::with_stop_sequences(false, vec!["END_HERE".to_string()]);
+        let mut p = GlimmerStreamParser::with_options(false, vec!["END_HERE".to_string()], None);
         let mut reasoning = String::new();
         let mut content = String::new();
         // Reasoning contains END_HERE — must NOT trigger stop!
@@ -1944,12 +1608,6 @@ mod tests {
         assert_eq!(reasoning, "Plan: stop at END_HERE");
         assert_eq!(content, "Hello world ");
         assert_eq!(p.finalize().content, "Hello world ");
-    }
-
-    #[test]
-    fn strip_json_fence_cleans_markdown_wrappers() {
-        let raw = "```json\n{\"invoice\": \"INV-1\", \"total\": 42.5}\n```";
-        assert_eq!(strip_json_markdown_fence(raw), "{\"invoice\": \"INV-1\", \"total\": 42.5}");
     }
 
     #[test]
@@ -2086,7 +1744,7 @@ mod tests {
 
     #[test]
     fn stream_parser_stop_sequence_with_split_utf8() {
-        let mut p = GlimmerStreamParser::with_stop_sequences(true, vec!["✅".to_string()]);
+        let mut p = GlimmerStreamParser::with_options(true, vec!["✅".to_string()], None);
         let mut content = String::new();
         let seq: Vec<(u32, &[u8])> = vec![
             (1, b"Item \xE2\x98"),
@@ -2275,5 +1933,180 @@ mod tests {
             .collect();
         assert!(all_plain.contains("F# pipe: x <| y"), "literal <| must not be mangled");
         assert!(all_plain.contains("<tool_output name=\"read_file\">"), "tool_call_id must resolve tool name");
+    }
+
+    fn msg(v: serde_json::Value) -> ChatMessage {
+        serde_json::from_value(v).unwrap()
+    }
+
+    fn plain_text(segs: &[PromptSegment]) -> String {
+        segs.iter()
+            .map(|s| match s {
+                PromptSegment::Plain(p) => p.clone(),
+                PromptSegment::Special(id) => format!("[{id}]"),
+            })
+            .collect()
+    }
+
+    /// Joins streamed deltas the way a client does.
+    fn join(deltas: &[StreamDelta]) -> ParsedGlimmerReply {
+        let mut r = ParsedGlimmerReply::default();
+        for d in deltas {
+            match d {
+                StreamDelta::Reasoning(t) => r.reasoning_content.push_str(t),
+                StreamDelta::Content(t) => r.content.push_str(t),
+                StreamDelta::ToolCall { index, id, name, arguments } => {
+                    if let (Some(id), Some(name)) = (id, name) {
+                        assert_eq!(*index, r.tool_calls.len());
+                        r.tool_calls.push(ToolCall {
+                            id: id.clone(),
+                            kind: "function".into(),
+                            function: ToolCallFunction { name: name.clone(), arguments: String::new() },
+                        });
+                    }
+                    r.tool_calls[*index].function.arguments.push_str(arguments);
+                }
+            }
+        }
+        r
+    }
+
+    #[test]
+    fn streamed_and_final_replies_match_for_every_channel_mix() {
+        let example = "Example: <atem:invoke name=\"example\"></atem:invoke> done <|eot|>";
+        let pieces: Vec<(u32, &str)> = vec![
+            (1, " to=self"), (MESSAGE_ID, ""), (1, "First."), (EOM_ID, ""),
+            (START_ID, ""), (1, "assistant to=self"), (MESSAGE_ID, ""), (1, "Second."), (EOM_ID, ""),
+            (START_ID, ""), (1, "assistant to=commentary"), (MESSAGE_ID, ""), (1, example), (EOM_ID, ""),
+            (START_ID, ""), (1, "assistant to=read"), (MESSAGE_ID, ""),
+            (1, "<atem:function_calls>\n<atem:invoke name=\"read\">\n<atem:parameter name=\"p\">a</atem:inv"),
+            (1, "oke>b</atem:para"), (1, "meter></atem:invoke>\n</atem:function_calls>"), (EOM_ID, ""),
+            (START_ID, ""), (1, "assistant to=lamp"), (MESSAGE_ID, ""), (1, "{\"on\": true}"), (EOM_ID, ""),
+            (START_ID, ""), (1, "assistant to=user"), (MESSAGE_ID, ""), (1, example), (EOT_ID, ""),
+        ];
+        let mut p = GlimmerStreamParser::new(false);
+        let mut deltas = Vec::new();
+        for (id, text) in pieces {
+            deltas.extend(p.push_token_deltas(id, text));
+        }
+        deltas.extend(p.flush_all());
+        let (streamed, fin) = (join(&deltas), p.finalize());
+        assert_eq!(fin.reasoning_content, "First.\nSecond.");
+        assert_eq!(fin.content, format!("{example}{example}"), "quoted syntax must stay text");
+        let calls: Vec<_> =
+            fin.tool_calls.iter().map(|c| (c.function.name.as_str(), c.function.arguments.as_str())).collect();
+        assert_eq!(calls, [("read", "{\"p\":\"a</atem:invoke>b\"}"), ("lamp", "{\"on\": true}")]);
+        assert!(!fin.truncated_tool_call);
+
+        assert_eq!(streamed.reasoning_content, fin.reasoning_content);
+        assert_eq!(streamed.content, fin.content);
+        for (a, b) in streamed.tool_calls.iter().zip(&fin.tool_calls) {
+            assert_eq!((&a.id, &a.function.arguments), (&b.id, &b.function.arguments));
+        }
+        assert_ne!(fin.tool_calls[0].id, fin.tool_calls[1].id);
+    }
+
+    #[test]
+    fn cut_off_tool_calls_are_reported() {
+        let start = " to=t<|message|><atem:invoke name=\"t\"><atem:parameter name=\"a\">1</atem:parameter>";
+        let cut = parse_glimmer_reply(&format!("{start}<atem:parameter name=\"b\">2"), false);
+        assert!(cut.truncated_tool_call);
+        assert_eq!(cut.tool_calls[0].function.arguments, "{\"a\":1}");
+        assert!(!parse_glimmer_reply(&format!("{start}</atem:invoke><|eot|>"), false).truncated_tool_call);
+        assert!(parse_glimmer_reply(" to=t<|message|><atem:invo", false).truncated_tool_call);
+        // An unfinished header is not something to show the user.
+        assert_eq!(parse_glimmer_reply(" to=us", false).content, "");
+    }
+
+    #[test]
+    fn tool_results_match_the_call_before_them() {
+        let call = |name: &str| {
+            msg(serde_json::json!({"role": "assistant", "tool_calls": [
+                {"id": "call_1", "type": "function", "function": {"name": name, "arguments": "{}"}}
+            ]}))
+        };
+        let result = |text: &str| msg(serde_json::json!({"role": "tool", "tool_call_id": "call_1", "content": text}));
+        let msgs = [
+            msg(serde_json::json!({"role": "user", "content": "go"})),
+            call("read_file"), result("one"), call("delete_file"), result("two"),
+            msg(serde_json::json!({"role": "assistant", "content": "Done.", "tool_calls": []})),
+        ];
+        let (segs, _) = render_glimmer_chat_segments(&msgs, None, Some("off"), None, false).unwrap();
+        let text = plain_text(&segs);
+        assert!(text.contains("<tool_output name=\"read_file\">\none"), "{text}");
+        assert!(text.contains("<tool_output name=\"delete_file\">\ntwo"), "{text}");
+        assert!(text.contains(&format!("assistant to=user[{MESSAGE_ID}]Done.[{EOT_ID}]")), "{text}");
+    }
+
+    #[test]
+    fn param_types_follow_refs_and_enums() {
+        let tools = [serde_json::json!({"function": {"name": "t", "parameters": {
+            "$defs": {"Zip": {"type": "string"}},
+            "properties": {
+                "zip": {"$ref": "#/$defs/Zip"},
+                "code": {"enum": ["1", "2"]},
+                "opt": {"anyOf": [{"$ref": "#/$defs/Zip"}, {"type": "null"}]},
+                "n": {"type": "integer"}
+            }
+        }}})];
+        let types = extract_tool_param_types(Some(&tools));
+        let raw = " to=t<|message|><atem:invoke name=\"t\"><atem:parameter name=\"zip\">012</atem:parameter>\
+                   <atem:parameter name=\"code\">1</atem:parameter><atem:parameter name=\"opt\">3</atem:parameter>\
+                   <atem:parameter name=\"n\">4</atem:parameter></atem:invoke>";
+        let r = parse_glimmer_reply_with_types(raw, false, Some(&types));
+        assert_eq!(r.tool_calls[0].function.arguments, r#"{"zip":"012","code":"1","opt":"3","n":4}"#);
+    }
+
+    /// The textbook algorithm: rescan for the best merge after every merge.
+    fn naive_bpe(text: &str, vocab: &HashMap<String, u32>, merges: &[(&str, &str)]) -> Vec<u32> {
+        let mut syms: Vec<String> = text.chars().map(String::from).collect();
+        loop {
+            let best = (0..syms.len().saturating_sub(1))
+                .filter_map(|i| {
+                    let rank = merges.iter().position(|&(a, b)| a == syms[i] && b == syms[i + 1])?;
+                    Some((rank, i))
+                })
+                .min();
+            let Some((_, i)) = best else { break };
+            let right = syms.remove(i + 1);
+            syms[i].push_str(&right);
+        }
+        syms.iter().filter_map(|s| vocab.get(s).copied()).collect()
+    }
+
+    #[test]
+    fn heap_merging_matches_the_textbook_algorithm() {
+        let merges = [
+            ("a", "b"), ("b", "a"), ("ab", "ab"), ("a", "a"), ("aa", "b"), ("c", "ab"), ("aa", "aa"),
+            ("abab", "c"), ("b", "b"), ("bb", "a"),
+        ];
+        let mut pieces: Vec<String> = ["a", "b", "c"].map(String::from).to_vec();
+        pieces.extend(merges.iter().map(|(a, b)| format!("{a}{b}")));
+        pieces.sort();
+        pieces.dedup();
+        let bytes: Vec<&[u8]> = pieces.iter().map(|p| p.as_bytes()).collect();
+        let tok = GlimmerTokenizer::from_test_vocab(&bytes).with_test_merges(&merges, r"(?s).+");
+        let vocab: HashMap<String, u32> = pieces.iter().cloned().zip(0..).collect();
+        let mut seed = 7u64;
+        for round in 0..3000 {
+            let text: String = (0..round % 40)
+                .map(|_| {
+                    seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                    ['a', 'b', 'c'][(seed >> 33) as usize % 3]
+                })
+                .collect();
+            let want = naive_bpe(&text, &vocab, &merges);
+            assert_eq!(tok.encode_plain(&text).unwrap(), want, "{text}");
+            assert_eq!(tok.encode_plain(&text).unwrap(), want, "cached {text}");
+        }
+    }
+
+    #[test]
+    fn unusual_split_patterns_keep_all_text_and_terminate() {
+        let vocab: [&[u8]; 3] = [b"a", b"b", b" "];
+        for pattern in ["a", "b*", "(?=a)", "x"] {
+            let tok = GlimmerTokenizer::from_test_vocab(&vocab).with_test_merges(&[], pattern);
+            assert_eq!(tok.encode_plain("ab ba").unwrap(), [0, 1, 2, 1, 0], "pattern {pattern}");
+        }
     }
 }

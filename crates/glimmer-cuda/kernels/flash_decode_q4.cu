@@ -300,8 +300,8 @@ __global__ void flash_decode_planar_q4_sm89_kernel(
 
     constexpr int T_TILE = 32;
     // Padded slightly? 128 halfs = 256 bytes = 64 banks -> lane*4 halfs = 8 bytes (uint2), stride 8B/lane = zero conflict!
-    __shared__ __half smem_K[T_TILE][D];
-    __shared__ __half smem_V[T_TILE][D];
+    __shared__ __align__(16) __half smem_K[T_TILE][D];
+    __shared__ __align__(16) __half smem_V[T_TILE][D];
 
     const size_t head_base = static_cast<size_t>(kvh) * ctx_len * 4;
     const uint4* kq_base = K_qs + head_base;
@@ -438,9 +438,9 @@ __global__ void flash_decode_planar_q4_tc_v2_kernel(
     int tig = lane & 3;        // 0..3
 
     constexpr int T_TILE = 64;
-    __shared__ __half smem_Q[GQA][D + 8];
-    __shared__ __half smem_K[T_TILE][D + 8];
-    __shared__ __half smem_V[T_TILE][D + 8];
+    __shared__ __align__(16) __half smem_Q[GQA][D + 8];
+    __shared__ __align__(16) __half smem_K[T_TILE][D + 8];
+    __shared__ __align__(16) __half smem_V[T_TILE][D + 8];
 
     // 1. Preload Q[kvh*16 .. kvh*16+15, 0..127] * 1/sqrt(D) into smem_Q ONCE!
     const float scale = rsqrtf(static_cast<float>(D));

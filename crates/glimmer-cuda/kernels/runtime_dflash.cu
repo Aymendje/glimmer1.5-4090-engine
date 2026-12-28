@@ -1039,7 +1039,7 @@ __global__ void df_qk_norm_rope_neox_kernel(
     float* __restrict__ K,          // [seq_len, n_kv, 128]
     const float* __restrict__ q_w,  // nullable when n_q == 0
     const float* __restrict__ k_w,  // [128]
-    int n_q, int n_kv, int start_pos, const int* __restrict__ d_pos, float rope_base, float eps
+    int n_q, int n_kv, int start_pos, const int* __restrict__ d_pos, double rope_step_f64, float eps
 ) {
     int h = blockIdx.x; // 0..n_q-1 -> Q, n_q..n_q+n_kv-1 -> K
     int t = blockIdx.y;
@@ -1065,8 +1065,7 @@ __global__ void df_qk_norm_rope_neox_kernel(
     v1 = v1 * inv_rms * __ldg(w + i + 64);
 
     int pos = (d_pos != nullptr ? *d_pos : start_pos) + t;
-    float inv_freq = powf(rope_base, -static_cast<float>(i * 2) / 128.0f);
-    float angle = static_cast<float>(pos) * inv_freq;
+    float angle = rope_angle(pos, i, rope_step_f64);
     float c, s;
     __sincosf(angle, &s, &c);
     vec[i]      = v0 * c - v1 * s;
@@ -1131,8 +1130,8 @@ __global__ void df_attn_noncausal_f16_kernel(
     float o0 = 0, o1 = 0, o2 = 0, o3 = 0;
 
     constexpr int T_TILE = 32;
-    __shared__ __half smem_K[T_TILE][128];
-    __shared__ __half smem_V[T_TILE][128];
+    __shared__ __align__(16) __half smem_K[T_TILE][128];
+    __shared__ __align__(16) __half smem_V[T_TILE][128];
 
     const __half* k_base = K_ring + static_cast<size_t>(kvh) * ring_size * 128;
     const __half* v_base = V_ring + static_cast<size_t>(kvh) * ring_size * 128;
@@ -1754,7 +1753,7 @@ __global__ void df_qk_norm_rope_neox_batched_kernel(
     float* __restrict__ K,
     const float* __restrict__ q_w,
     const float* __restrict__ k_w,
-    int n_q, int n_kv, const int* __restrict__ d_positions, float rope_base, float eps
+    int n_q, int n_kv, const int* __restrict__ d_positions, double rope_step_f64, float eps
 ) {
     int h = blockIdx.x;
     int t = blockIdx.y;
@@ -1781,8 +1780,7 @@ __global__ void df_qk_norm_rope_neox_batched_kernel(
     v0 = v0 * inv_rms * __ldg(w + i);
     v1 = v1 * inv_rms * __ldg(w + i + 64);
 
-    float inv_freq = powf(rope_base, -static_cast<float>(i * 2) / 128.0f);
-    float angle = static_cast<float>(pos) * inv_freq;
+    float angle = rope_angle(pos, i, rope_step_f64);
     float c, s;
     __sincosf(angle, &s, &c);
     vec[i]      = v0 * c - v1 * s;
@@ -1849,8 +1847,8 @@ __global__ void df_attn_noncausal_batched_f16_kernel(
     float o0 = 0, o1 = 0, o2 = 0, o3 = 0;
 
     constexpr int T_TILE = 32;
-    __shared__ __half smem_K[T_TILE][128];
-    __shared__ __half smem_V[T_TILE][128];
+    __shared__ __align__(16) __half smem_K[T_TILE][128];
+    __shared__ __align__(16) __half smem_V[T_TILE][128];
 
     const __half* k_base = K_ring_pool + static_cast<size_t>(df_slot) * slot_stride_halfs
         + static_cast<size_t>(kvh) * ring_size * 128;
@@ -2133,7 +2131,7 @@ int glimmer_rt_dflash_qk_norm_rope_neox(
 ) {
     dim3 g(n_q + n_kv, seq_len);
     df_qk_norm_rope_neox_kernel<<<g, 64, 0, static_cast<cudaStream_t>(stream)>>>(
-        Q, K, q_w, k_w, n_q, n_kv, start_pos, d_pos, rope_base, eps);
+        Q, K, q_w, k_w, n_q, n_kv, start_pos, d_pos, rope_step(rope_base), eps);
     return 0;
 }
 
@@ -2207,7 +2205,7 @@ int glimmer_rt_dflash_qk_norm_rope_neox_batched(
 ) {
     dim3 g(n_q + n_kv, total_rows);
     df_qk_norm_rope_neox_batched_kernel<<<g, 64, 0, static_cast<cudaStream_t>(stream)>>>(
-        Q, K, q_w, k_w, n_q, n_kv, d_positions, rope_base, eps);
+        Q, K, q_w, k_w, n_q, n_kv, d_positions, rope_step(rope_base), eps);
     return 0;
 }
 

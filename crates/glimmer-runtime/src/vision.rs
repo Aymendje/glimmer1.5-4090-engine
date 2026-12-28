@@ -1,3 +1,4 @@
+use crate::external::{run_tool, Limits};
 use anyhow::{bail, ensure, Context, Result};
 use glimmer_core::gguf::{GgufFile, GgufValue};
 use glimmer_cuda::runtime::{
@@ -31,7 +32,7 @@ fn unique_temp_file(prefix: &str, hash: u64, ext: &str) -> PathBuf {
 }
 
 /// Bump whenever vision preprocessing or ViT math changes to invalidate cached embeddings & prefixes.
-pub const VISION_ENCODER_REV: u32 = 2;
+pub const VISION_ENCODER_REV: u32 = 3;
 
 /// Fast deterministic 128-bit hash (two independent 64-bit FNV/SplitMix lanes) for media identity.
 pub fn hash_bytes_128(bytes: &[u8]) -> u128 {
@@ -209,10 +210,70 @@ pub fn muse_glimmer_grid_size(img_w: u32, img_h: u32, patch_hw: usize, max_token
         }
     }
     if best_nph < 0 {
-        best_nph = (i_nph.round() as isize).max(1);
-        best_npw = (i_npw.round() as isize).max(1);
+        // Very long, thin images: one side rounds to a single patch, so limit the other to the budget.
+        let budget = max_tokens.max(1) as isize;
+        best_nph = (i_nph.round() as isize).clamp(1, budget);
+        best_npw = (i_npw.round() as isize).clamp(1, budget / best_nph);
     }
     (best_npw as usize * patch_hw, best_nph as usize * patch_hw)
+}
+
+/// Largest image accepted, in pixels (8192 x 8192). Decoding one takes 192 MiB.
+pub const MAX_IMAGE_PIXELS: u64 = 8192 * 8192;
+
+/// Decode PNG, JPEG, WebP, GIF or BMP, checking the size in the header before decoding any pixels.
+pub fn decode_image(bytes: &[u8]) -> Result<image::DynamicImage> {
+    let reader = || {
+        image::ImageReader::new(std::io::Cursor::new(bytes))
+            .with_guessed_format()
+            .context("invalid image: cannot read it")
+    };
+    let (w, h) = reader()?.into_dimensions().context("invalid or unsupported image format")?;
+    ensure!(
+        w > 0 && h > 0 && u64::from(w) * u64::from(h) <= MAX_IMAGE_PIXELS,
+        "invalid image: {w}x{h} exceeds the limit of {MAX_IMAGE_PIXELS} pixels"
+    );
+    reader()?.decode().context("invalid image: failed to decode it")
+}
+
+/// An RGB8 image, decoded away from the GPU thread.
+pub struct DecodedImage {
+    pub rgb: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    /// Hash of the original file, which identifies the image in the vision cache.
+    pub source_hash: u128,
+}
+
+impl DecodedImage {
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        let rgb = decode_image(bytes)?.into_rgb8();
+        Ok(Self {
+            width: rgb.width(),
+            height: rgb.height(),
+            rgb: rgb.into_raw(),
+            source_hash: hash_bytes_128(bytes),
+        })
+    }
+}
+
+/// Lets a long GPU encode be cancelled, and report that it is still making progress.
+#[derive(Clone, Copy, Default)]
+pub struct MediaControl<'a> {
+    pub cancel: Option<&'a AtomicBool>,
+    pub on_progress: Option<&'a dyn Fn()>,
+}
+
+impl MediaControl<'_> {
+    pub(crate) fn checkpoint(&self) -> Result<()> {
+        if self.cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            bail!("request cancelled during vision encoding");
+        }
+        if let Some(progress) = self.on_progress {
+            progress();
+        }
+        Ok(())
+    }
 }
 
 /// Bilinear interpolation matching PyTorch `align_corners=False` / `GGML_SCALE_MODE_BILINEAR`.
@@ -912,6 +973,11 @@ impl GlimmerVisionEncoder {
         ws_wtmp: &GpuBuf,
     ) -> Result<EncodedMediaChunk> {
         let t0 = Instant::now();
+        ensure!(
+            orig_w > 0 && orig_h > 0 && raw_rgb.len() as u64 == u64::from(orig_w) * u64::from(orig_h) * 3,
+            "image buffer of {} bytes does not hold {orig_w}x{orig_h} RGB pixels",
+            raw_rgb.len()
+        );
         let use_video = is_video_pair && prev_rgb.is_some_and(|p| p.len() == raw_rgb.len());
         let (patch_hw, cap_tokens) = if use_video {
             (
@@ -984,102 +1050,6 @@ impl GlimmerVisionEncoder {
         )
     }
 
-    /// Decode & encode a still image (PNG, JPEG, WebP, GIF, BMP) into `[n_tokens, 6656]` embeddings.
-    /// Resizing + normalization + patch extraction run directly on GPU (~1-2 ms vs ~500 ms CPU!).
-    pub fn encode_image_bytes(
-        &self,
-        bytes: &[u8],
-        stream: &CudaStream,
-        cublas: &CublasHandle,
-        ws_wtmp: &GpuBuf,
-    ) -> Result<EncodedMediaChunk> {
-        let dyn_img = image::load_from_memory(bytes).context("failed to decode image bytes")?;
-        let (orig_w, orig_h) = (dyn_img.width(), dyn_img.height());
-        let rgb = dyn_img.to_rgb8();
-        self.encode_rgb_image(rgb.as_raw(), orig_w, orig_h, fnv1a_64(bytes), stream, cublas, ws_wtmp)
-    }
-
-    /// #6 (v2.2.0): Pipelined PDF rasterizer producing raw RGB8 pages via `pdftoppm` binary PPM (zero PNG encode/decode!)
-    /// in a background thread 1–2 pages ahead so CPU rasterization is 100% hidden behind GPU ViT encoding!
-    pub fn spawn_pdf_raster_pipeline(
-        bytes: Vec<u8>,
-        max_pages: usize,
-        dpi: u32,
-    ) -> std::sync::mpsc::Receiver<Result<(Vec<u8>, u32, u32, u64)>> {
-        let (tx, rx) = std::sync::mpsc::sync_channel(2);
-        std::thread::spawn(move || {
-            let hash = fnv1a_64(&bytes);
-            let dir = unique_temp_dir("pdf-ras", hash);
-            if let Err(e) = std::fs::create_dir_all(&dir) {
-                let _ = tx.send(Err(e.into()));
-                return;
-            }
-            let _guard = TempDirGuard(dir.clone());
-            let pdf_path = dir.join("doc.pdf");
-            if let Err(e) = std::fs::write(&pdf_path, &bytes) {
-                let _ = tx.send(Err(e.into()));
-                return;
-            }
-
-            // Probe page count via pdfinfo (fast <10 ms), clamped to max_pages
-            let mut n_pages = max_pages.max(1);
-            if let Ok(info) = Command::new("pdfinfo").arg(&pdf_path).output() {
-                if info.status.success() {
-                    for line in String::from_utf8_lossy(&info.stdout).lines() {
-                        if let Some(rest) = line.strip_prefix("Pages:") {
-                            if let Ok(p) = rest.trim().parse::<usize>() {
-                                n_pages = p.min(max_pages.max(1)).max(1);
-                            }
-                        }
-                    }
-                }
-            }
-
-            let dpi_str = dpi.clamp(72, 300).to_string();
-            let mut produced = 0usize;
-            for page_no in 1..=n_pages {
-                let p_str = page_no.to_string();
-                let out = Command::new("pdftoppm")
-                    .args(["-r", &dpi_str, "-f", &p_str, "-l", &p_str])
-                    .arg(&pdf_path)
-                    .output();
-                match out {
-                    Ok(o) if o.status.success() && !o.stdout.is_empty() => {
-                        match parse_ppm_p6(&o.stdout) {
-                            Ok((rgb, w, h)) => {
-                                let p_hash = fnv1a_64(&rgb);
-                                produced += 1;
-                                if tx.send(Ok((rgb, w, h, p_hash))).is_err() {
-                                    return;
-                                }
-                            }
-                            Err(e) => {
-                                let _ = tx.send(Err(e));
-                                return;
-                            }
-                        }
-                    }
-                    Ok(o) if produced > 0 && o.stdout.is_empty() => break,
-                    Ok(o) => {
-                        let _ = tx.send(Err(anyhow::anyhow!(
-                            "pdftoppm failed on page {page_no}: {}",
-                            String::from_utf8_lossy(&o.stderr)
-                        )));
-                        return;
-                    }
-                    Err(e) => {
-                        let _ = tx.send(Err(anyhow::anyhow!("failed to execute pdftoppm: {e}")));
-                        return;
-                    }
-                }
-            }
-            if produced == 0 {
-                let _ = tx.send(Err(anyhow::anyhow!("pdftoppm produced 0 pages")));
-            }
-        });
-        rx
-    }
-
     /// Hybrid Digital + Scanned PDF pipeline (`v2.3.0`):
     /// - Inspects page count via `pdfinfo` (up to `max_pages`, default 128).
     /// - Checks `pdfimages -list` once (<20 ms) + `pdftotext` per page (~3 ms/page):
@@ -1107,52 +1077,47 @@ impl GlimmerVisionEncoder {
                 return;
             }
 
+            let quick = Limits::new(30, 16 * 1024 * 1024);
+            let run = |cmd: &mut Command, limits: &Limits| {
+                run_tool(cmd, None, limits).ok().filter(|o| o.status.success()).map(|o| o.stdout)
+            };
+
             // 1. Probe total page count via pdfinfo so mid-document raster failures are never silently truncated!
-            let mut n_pages = max_pages.max(1);
-            let mut known_pages: Option<usize> = None;
-            if let Ok(info) = Command::new("pdfinfo").arg(&pdf_path).output() {
-                if info.status.success() {
-                    for line in String::from_utf8_lossy(&info.stdout).lines() {
-                        if let Some(rest) = line.strip_prefix("Pages:") {
-                            if let Ok(p) = rest.trim().parse::<usize>() {
-                                let clamped = p.min(max_pages.max(1)).max(1);
-                                n_pages = clamped;
-                                known_pages = Some(clamped);
-                            }
-                        }
-                    }
-                }
-            }
+            let max_pages = max_pages.max(1);
+            let info = run(
+                Command::new("pdfinfo").args(["-f", "1", "-l", &max_pages.to_string()]).arg(&pdf_path),
+                &quick,
+            );
+            let info = String::from_utf8_lossy(info.as_deref().unwrap_or_default()).into_owned();
+            let known_pages: Option<usize> = info
+                .lines()
+                .find_map(|l| l.strip_prefix("Pages:")?.trim().parse::<usize>().ok())
+                .map(|p| p.clamp(1, max_pages));
+            let n_pages = known_pages.unwrap_or(max_pages);
+            let page_sizes = parse_pdf_page_sizes(&info);
 
             // 2. Detect pages with embedded raster images via `pdfimages -list`
             let mut pages_with_images: std::collections::HashSet<usize> = std::collections::HashSet::new();
-            if let Ok(img_out) = Command::new("pdfimages").args(["-list"]).arg(&pdf_path).output() {
-                if img_out.status.success() {
-                    for line in String::from_utf8_lossy(&img_out.stdout).lines().skip(2) {
-                        if let Some(tok) = line.split_whitespace().next() {
-                            if let Ok(p) = tok.parse::<usize>() {
-                                pages_with_images.insert(p);
-                            }
-                        }
+            if let Some(list) = run(Command::new("pdfimages").arg("-list").arg(&pdf_path), &quick) {
+                for line in String::from_utf8_lossy(&list).lines().skip(2) {
+                    if let Some(p) = line.split_whitespace().next().and_then(|tok| tok.parse::<usize>().ok()) {
+                        pages_with_images.insert(p);
                     }
                 }
             }
 
             // 3. Single-pass `pdftotext -layout doc.pdf -` split on form-feed '\x0c' (~25x faster on 50-128p PDFs!)
-            let bulk_pages: Vec<String> = Command::new("pdftotext")
-                .args(["-f", "1", "-l", &n_pages.to_string(), "-layout"])
-                .arg(&pdf_path)
-                .arg("-")
-                .output()
-                .ok()
-                .filter(|o| o.status.success())
-                .map(|o| {
-                    String::from_utf8_lossy(&o.stdout)
-                        .split('\x0c')
-                        .map(|s| s.trim().to_string())
-                        .collect()
-                })
-                .unwrap_or_default();
+            let bulk = run(
+                Command::new("pdftotext")
+                    .args(["-f", "1", "-l", &n_pages.to_string(), "-layout"])
+                    .arg(&pdf_path)
+                    .arg("-"),
+                &Limits::new(60, 64 * 1024 * 1024),
+            );
+            let bulk_pages: Vec<String> = String::from_utf8_lossy(bulk.as_deref().unwrap_or_default())
+                .split('\x0c')
+                .map(|s| s.trim().to_string())
+                .collect();
 
             let mut page_texts: Vec<Option<String>> = Vec::with_capacity(n_pages);
             let mut n_visual = 0usize;
@@ -1187,7 +1152,6 @@ impl GlimmerVisionEncoder {
                 "[glimmer-pdf] Hybrid PDF ({n_pages} pages): {n_digital} digital text + {n_visual} visual/scanned @ {eff_dpi} DPI"
             );
 
-            let dpi_str = eff_dpi.to_string();
             let mut produced = 0usize;
             for (idx, maybe_text) in page_texts.into_iter().enumerate() {
                 let page_no = idx + 1;
@@ -1199,10 +1163,14 @@ impl GlimmerVisionEncoder {
                     continue;
                 }
                 let p_str = page_no.to_string();
-                let out = Command::new("pdftoppm")
-                    .args(["-r", &dpi_str, "-f", &p_str, "-l", &p_str])
-                    .arg(&pdf_path)
-                    .output();
+                let out = run_tool(
+                    Command::new("pdftoppm")
+                        .args(pdf_scale_args(page_sizes.get(&page_no).copied(), eff_dpi))
+                        .args(["-f", &p_str, "-l", &p_str])
+                        .arg(&pdf_path),
+                    None,
+                    &Limits::new(60, MAX_PDF_PAGE_SIDE * MAX_PDF_PAGE_SIDE * 3 + 1024),
+                );
                 match out {
                     Ok(o) if o.status.success() && !o.stdout.is_empty() => match parse_ppm_p6(&o.stdout) {
                         Ok((rgb, w, h)) => {
@@ -1228,15 +1196,12 @@ impl GlimmerVisionEncoder {
                     },
                     Ok(o) if known_pages.is_none() && produced > 0 && o.stdout.is_empty() => break,
                     Ok(o) => {
-                        let _ = tx.send(Err(anyhow::anyhow!(
-                            "pdftoppm failed on page {page_no} (expected {:?} pages): {}",
-                            known_pages,
-                            String::from_utf8_lossy(&o.stderr)
-                        )));
+                        let what = format!("invalid PDF: failed to render page {page_no}");
+                        let _ = tx.send(o.require_success(&what).and_then(|_| bail!(what)));
                         return;
                     }
                     Err(e) => {
-                        let _ = tx.send(Err(anyhow::anyhow!("failed to execute pdftoppm: {e}")));
+                        let _ = tx.send(Err(e));
                         return;
                     }
                 }
@@ -1252,44 +1217,6 @@ impl GlimmerVisionEncoder {
             }
         });
         rx
-    }
-
-    /// Rasterize a PDF document into PNG pages via `pdftoppm` (`poppler-utils`) at `dpi` (up to `max_pages`).
-    pub fn rasterize_pdf_pages(bytes: &[u8], max_pages: usize, dpi: u32) -> Result<Vec<Vec<u8>>> {
-        let hash = fnv1a_64(bytes);
-        let dir = unique_temp_dir("pdf-png", hash);
-        std::fs::create_dir_all(&dir).context("failed to create temp PDF dir")?;
-        let _guard = TempDirGuard(dir.clone());
-
-        let pdf_path = dir.join("doc.pdf");
-        std::fs::write(&pdf_path, bytes).context("failed to write temp PDF")?;
-        let prefix = dir.join("page");
-
-        let out = Command::new("pdftoppm")
-            .args(["-png", "-r", &dpi.clamp(72, 300).to_string(), "-f", "1", "-l", &max_pages.max(1).to_string()])
-            .arg(&pdf_path)
-            .arg(&prefix)
-            .output()
-            .context("failed to execute pdftoppm (is poppler-utils installed?)")?;
-        ensure!(
-            out.status.success(),
-            "pdftoppm failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-
-        let mut page_paths: Vec<PathBuf> = std::fs::read_dir(&dir)?
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("png"))
-            .collect();
-        page_paths.sort();
-        ensure!(!page_paths.is_empty(), "pdftoppm produced 0 PNG pages");
-
-        let mut pages = Vec::with_capacity(page_paths.len());
-        for p in page_paths {
-            pages.push(std::fs::read(&p)?);
-        }
-        Ok(pages)
     }
 
     /// Video frame grid parameters `(patch_hw, video_max_frame_tokens, video_max_frames)` for off-thread CPU extraction.
@@ -1310,7 +1237,7 @@ impl GlimmerVisionEncoder {
         stream: &CudaStream,
         cublas: &CublasHandle,
         ws_wtmp: &GpuBuf,
-        cancel: Option<&AtomicBool>,
+        ctl: &MediaControl,
     ) -> Result<Vec<EncodedMediaChunk>> {
         let t0 = Instant::now();
         let tw = extracted.tw;
@@ -1342,9 +1269,7 @@ impl GlimmerVisionEncoder {
 
         let mut idx = 0usize;
         while idx < n_chunks {
-            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-                bail!("request cancelled during video vision encoding");
-            }
+            ctl.checkpoint()?;
             let cur_b = (n_chunks - idx).min(max_batch);
             let mut slice_pairs = Vec::with_capacity(cur_b);
             for k in 0..cur_b {
@@ -1414,8 +1339,9 @@ impl GlimmerVisionEncoder {
             scene_threshold,
             patch_hw,
             video_max_frame_tokens,
+            None,
         )?;
-        self.encode_extracted_video_frames(&extracted, stream, cublas, ws_wtmp, None)
+        self.encode_extracted_video_frames(&extracted, stream, cublas, ws_wtmp, &MediaControl::default())
     }
 }
 
@@ -1433,6 +1359,23 @@ pub struct ExtractedVideoFrames {
     pub frame_times: Vec<f64>,
 }
 
+/// Containers accepted from clients. This leaves out playlist and script formats (HLS, DASH, concat),
+/// which make FFmpeg open other files.
+const MEDIA_FORMATS: &str = "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,mpegts,mpeg,mpegvideo,flv,asf,gif,\
+                             ogg,wav,w64,mp3,flac,aac,aiff,amr,ac3,caf";
+const MAX_AUDIO_SECS: u32 = 4 * 3600;
+
+/// `ffmpeg` or `ffprobe` with options that confine it to the one local file it is given.
+fn ff_command(program: &str, verbosity: &str, input: &Path) -> Command {
+    let mut cmd = Command::new(program);
+    if program == "ffmpeg" {
+        cmd.arg("-nostdin");
+    }
+    cmd.args(["-v", verbosity, "-protocol_whitelist", "file,pipe", "-format_whitelist", MEDIA_FORMATS, "-i"]);
+    cmd.arg(input);
+    cmd
+}
+
 /// Pure CPU `ffprobe` + `ffmpeg` frame extraction safe to run on bounded async ingest workers
 /// (uses collision-free unique temp paths so simultaneous uploads of the same video never race!).
 pub fn extract_video_frames_cpu(
@@ -1442,28 +1385,24 @@ pub fn extract_video_frames_cpu(
     scene_threshold: f32,
     patch_hw: usize,
     video_max_frame_tokens: usize,
+    cancel: Option<&AtomicBool>,
 ) -> Result<ExtractedVideoFrames> {
     let hash_base = fnv1a_64(bytes);
     let tmp_path = unique_temp_file("vid", hash_base, "bin");
     std::fs::write(&tmp_path, bytes).context("failed to write temp video file")?;
     let _guard = TempFileGuard(tmp_path.clone());
 
-    let probe = Command::new("ffprobe")
-        .args([
-            "-v", "error",
+    let probe = run_tool(
+        ff_command("ffprobe", "error", &tmp_path).args([
             "-select_streams", "v:0",
             "-show_entries", "stream=width,height:format=duration",
             "-of", "csv=p=0:s=,",
-        ])
-        .arg(&tmp_path)
-        .output()
-        .context("failed to execute ffprobe (is ffmpeg installed?)")?;
-    ensure!(
-        probe.status.success(),
-        "ffprobe failed: {}",
-        String::from_utf8_lossy(&probe.stderr)
-    );
-    let probe_str = String::from_utf8_lossy(&probe.stdout);
+        ]),
+        None,
+        &Limits { cancel, ..Limits::new(30, 64 * 1024) },
+    )?
+    .require_success("invalid or unsupported video file")?;
+    let probe_str = String::from_utf8_lossy(&probe);
     let mut lines = probe_str.lines().map(str::trim).filter(|l| !l.is_empty());
     let wh_line = lines.next().context("ffprobe returned no video stream")?;
     let mut wh = wh_line.split(',');
@@ -1475,11 +1414,17 @@ pub fn extract_video_frames_cpu(
         .unwrap_or(10.0f64)
         .max(0.1);
 
+    ensure!(
+        orig_w > 0 && orig_h > 0 && u64::from(orig_w) * u64::from(orig_h) <= MAX_IMAGE_PIXELS,
+        "invalid video: {orig_w}x{orig_h} exceeds the limit of {MAX_IMAGE_PIXELS} pixels per frame"
+    );
+
     let cap_frames = max_frames.max(2);
     let eff_fps = (target_fps as f64).min(cap_frames as f64 / duration_s).max(0.05);
 
     let (tw, th) = muse_glimmer_grid_size(orig_w, orig_h, patch_hw.max(14), video_max_frame_tokens.max(16));
     let frame_bytes = tw * th * 3;
+    let limits = Limits { cancel, ..Limits::new(180, (cap_frames + 1) * frame_bytes) };
 
     let use_scene = scene_threshold > 0.0 && duration_s > (cap_frames as f64 / (target_fps.max(0.1) as f64));
     let mut raw_frames: Vec<u8> = Vec::new();
@@ -1493,17 +1438,16 @@ pub fn extract_video_frames_cpu(
             scene_threshold.clamp(0.05, 0.9),
             interval
         );
-        if let Ok(ff_out) = Command::new("ffmpeg")
-            .args(["-v", "info", "-i"])
-            .arg(&tmp_path)
-            .args([
+        if let Ok(ff_out) = run_tool(
+            ff_command("ffmpeg", "info", &tmp_path).args([
                 "-vf", &vf,
                 "-vsync", "vfr",
                 "-vframes", &cap_frames.to_string(),
                 "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1",
-            ])
-            .output()
-        {
+            ]),
+            None,
+            &limits,
+        ) {
             let nf = ff_out.stdout.len() / frame_bytes;
             if ff_out.status.success() && nf >= 2 {
                 raw_frames = ff_out.stdout;
@@ -1524,18 +1468,13 @@ pub fn extract_video_frames_cpu(
 
     if raw_frames.is_empty() {
         let vf = format!("fps={eff_fps:.4},scale={tw}:{th}:flags=lanczos");
-        let ff_out = Command::new("ffmpeg")
-            .args(["-v", "error", "-i"])
-            .arg(&tmp_path)
-            .args(["-vf", &vf, "-vframes", &cap_frames.to_string(), "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"])
-            .output()
-            .context("failed to execute ffmpeg")?;
-        ensure!(
-            ff_out.status.success(),
-            "ffmpeg frame extraction failed: {}",
-            String::from_utf8_lossy(&ff_out.stderr)
-        );
-        raw_frames = ff_out.stdout;
+        raw_frames = run_tool(
+            ff_command("ffmpeg", "error", &tmp_path)
+                .args(["-vf", &vf, "-vframes", &cap_frames.to_string(), "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"]),
+            None,
+            &limits,
+        )?
+        .require_success("invalid video: failed to extract frames")?;
     }
 
     let n_frames = raw_frames.len() / frame_bytes;
@@ -1555,6 +1494,35 @@ pub fn extract_video_frames_cpu(
         raw_frames,
         frame_times,
     })
+}
+
+/// Longest side of a rendered PDF page, in pixels. Letter at 300 DPI is 3300.
+const MAX_PDF_PAGE_SIDE: usize = 4096;
+
+/// Page sizes in points from `pdfinfo -f 1 -l N` (`Page    3 size: 612 x 792 pts (letter)`).
+fn parse_pdf_page_sizes(info: &str) -> std::collections::HashMap<usize, (f64, f64)> {
+    info.lines()
+        .filter_map(|line| {
+            let mut words = line.strip_prefix("Page ")?.split_whitespace();
+            let page = words.next()?.parse().ok()?;
+            (words.next()? == "size:").then_some(())?;
+            let w = words.next()?.parse().ok()?;
+            let h = words.nth(1)?.parse().ok()?;
+            Some((page, (w, h)))
+        })
+        .collect()
+}
+
+/// `pdftoppm` options for `dpi`, unless that would make the page enormous. A PDF page can claim to be
+/// kilometres wide.
+fn pdf_scale_args(size_pts: Option<(f64, f64)>, dpi: u32) -> [String; 2] {
+    let side = size_pts.map(|(w, h)| w.max(h) * f64::from(dpi) / 72.0);
+    match side {
+        Some(px) if px <= MAX_PDF_PAGE_SIDE as f64 => ["-r".into(), dpi.to_string()],
+        Some(_) => ["-scale-to".into(), MAX_PDF_PAGE_SIDE.to_string()],
+        // Unknown size: assume Letter.
+        None => ["-scale-to".into(), (11 * dpi).to_string()],
+    }
 }
 
 /// Raw page yielded by `spawn_pdf_hybrid_pipeline`.
@@ -1581,29 +1549,24 @@ fn stt_post_wav(
     stt_model: &str,
     stt_language: &str,
 ) -> Result<String> {
+    // Command lines are visible to every process on the machine, so the key goes through stdin.
+    let config = match stt_api_key.filter(|k| !k.is_empty()) {
+        Some(key) => {
+            ensure!(!key.contains(|c: char| c.is_control()), "GLIMMER_STT_API_KEY contains control characters");
+            let quoted = key.replace('\\', "\\\\").replace('"', "\\\"");
+            format!("header = \"Authorization: Bearer {quoted}\"\n")
+        }
+        None => String::new(),
+    };
     let mut cmd = Command::new("curl");
-    cmd.args(["-fsS", "--max-time", "120", "-X", "POST"]);
-    if let Some(key) = stt_api_key.filter(|k| !k.is_empty()) {
-        cmd.args(["-H", &format!("Authorization: Bearer {key}")]);
-    }
-    cmd.args([
-        "-F",
-        &format!("file=@{}", wav_path.display()),
-        "-F",
-        &format!("model={stt_model}"),
-        "-F",
-        &format!("language={stt_language}"),
-        "-F",
-        "response_format=json",
-        stt_url,
-    ]);
-    let out = cmd.output().context("failed to execute curl for STT request")?;
-    ensure!(
-        out.status.success(),
-        "STT request to {stt_url} failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let body = String::from_utf8_lossy(&out.stdout);
+    cmd.args(["-fsS", "-K", "-", "--max-time", "120", "-X", "POST"])
+        .args(["-F", &format!("file=@{}", wav_path.display())])
+        .args(["--form-string", &format!("model={stt_model}")])
+        .args(["--form-string", &format!("language={stt_language}")])
+        .args(["--form-string", "response_format=json", stt_url]);
+    let out = run_tool(&mut cmd, Some(config.as_bytes()), &Limits::new(130, 16 * 1024 * 1024))?
+        .require_success("speech-to-text request failed")?;
+    let body = String::from_utf8_lossy(&out);
     if let Ok(val) = serde_json::from_str::<serde_json::Value>(&body) {
         if let Some(text) = val.get("text").and_then(|t| t.as_str()) {
             return Ok(text.trim().to_string());
@@ -1616,7 +1579,6 @@ fn stt_post_wav(
 /// and transcribe via the configured OpenAI-compatible STT endpoint (`local/cohere-transcribe`).
 pub fn transcribe_audio_bytes(
     bytes: &[u8],
-    ext_hint: &str,
     stt_url: &str,
     stt_api_key: Option<&str>,
     stt_model: &str,
@@ -1629,30 +1591,21 @@ pub fn transcribe_audio_bytes(
     std::fs::create_dir_all(&dir)?;
     let _guard = TempDirGuard(dir.clone());
 
-    let ext = ext_hint
-        .trim_start_matches('.')
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .collect::<String>();
-    let in_path = dir.join(format!("in.{}", if ext.is_empty() { "bin" } else { &ext }));
+    let in_path = dir.join("in.bin");
     std::fs::write(&in_path, bytes)?;
 
     let seg_pattern = dir.join("seg_%03d.wav");
-    let ff = Command::new("ffmpeg")
-        .args(["-v", "error", "-y", "-i"])
-        .arg(&in_path)
-        .args([
-            "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le",
-            "-f", "segment", "-segment_time", "540", "-reset_timestamps", "1",
-        ])
-        .arg(&seg_pattern)
-        .output()
-        .context("failed to run ffmpeg audio transcode")?;
-    ensure!(
-        ff.status.success(),
-        "ffmpeg audio transcode failed: {}",
-        String::from_utf8_lossy(&ff.stderr)
-    );
+    run_tool(
+        ff_command("ffmpeg", "error", &in_path)
+            .args([
+                "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", "-t", &MAX_AUDIO_SECS.to_string(),
+                "-f", "segment", "-segment_time", "540", "-reset_timestamps", "1",
+            ])
+            .arg(&seg_pattern),
+        None,
+        &Limits::new(180, 64 * 1024),
+    )?
+    .require_success("invalid or unsupported audio file")?;
 
     let mut segs: Vec<PathBuf> = std::fs::read_dir(&dir)?
         .flatten()
@@ -1700,299 +1653,23 @@ pub fn extract_and_transcribe_video_audio(
     std::fs::write(&tmp_path, video_bytes)?;
     let _guard = TempFileGuard(tmp_path.clone());
 
-    let probe = Command::new("ffprobe")
-        .args([
-            "-v", "error",
-            "-select_streams", "a:0",
-            "-show_entries", "stream=codec_type",
-            "-of", "csv=p=0",
-        ])
-        .arg(&tmp_path)
-        .output();
+    let probe = run_tool(
+        ff_command("ffprobe", "error", &tmp_path)
+            .args(["-select_streams", "a:0", "-show_entries", "stream=codec_type", "-of", "csv=p=0"]),
+        None,
+        &Limits::new(30, 64 * 1024),
+    );
     let has_audio = probe
-        .ok()
-        .is_some_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).contains("audio"));
+        .is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).contains("audio"));
     if !has_audio {
         return Ok(None);
     }
-    let text = transcribe_audio_bytes(video_bytes, "mp4", stt_url, stt_api_key, stt_model, stt_language)?;
+    let text = transcribe_audio_bytes(video_bytes, stt_url, stt_api_key, stt_model, stt_language)?;
     if text.trim().is_empty() {
         Ok(None)
     } else {
         Ok(Some(text))
     }
-}
-
-// -----------------------------------------------------------------------------
-// Native Office Document Ingestion (.docx, .xlsx, .pptx, .csv, .txt, .md)
-// Security: Uses a pure character-level tag stripper (no DTD, no external entity /
-// XXE expansion, no XInclude, and no network fetches). Archive entries are validated
-// against zip-slip traversal and bounded to 16 MiB/entry & 32 MiB cumulative.
-// TODO(security): Malware scanning and active-content CDR (macro stripping) for
-// untrusted third-party attachments are delegated to upstream ingress proxies.
-// -----------------------------------------------------------------------------
-
-fn decode_xml_entities(s: &str) -> String {
-    s.replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
-}
-
-fn strip_xml_tags(xml: &str, block_tags: &[&str], tab_tags: &[&str]) -> String {
-    let mut out = String::with_capacity(xml.len() / 2);
-    let mut in_tag = false;
-    let mut tag_buf = String::new();
-    let mut text_buf = String::new();
-    for ch in xml.chars() {
-        if ch == '<' {
-            if !text_buf.is_empty() {
-                out.push_str(&decode_xml_entities(&text_buf));
-                text_buf.clear();
-            }
-            in_tag = true;
-            tag_buf.clear();
-        } else if ch == '>' && in_tag {
-            in_tag = false;
-            let t = tag_buf.trim();
-            if block_tags.iter().any(|bt| t == *bt || t.starts_with(&format!("{bt} "))) {
-                if !out.ends_with('\n') {
-                    out.push('\n');
-                }
-            } else if tab_tags.iter().any(|tt| t == *tt || t.starts_with(&format!("{tt} "))) {
-                out.push('\t');
-            }
-        } else if in_tag {
-            tag_buf.push(ch);
-        } else {
-            text_buf.push(ch);
-        }
-    }
-    if !text_buf.is_empty() {
-        out.push_str(&decode_xml_entities(&text_buf));
-    }
-    out.trim().to_string()
-}
-
-const MAX_OFFICE_ENTRY_BYTES: u64 = 16 * 1024 * 1024;
-const MAX_OFFICE_ARCHIVE_BYTES: usize = 32 * 1024 * 1024;
-
-fn is_safe_zip_entry(entry: &str) -> bool {
-    !entry.is_empty()
-        && !entry.starts_with('/')
-        && !entry.starts_with('\\')
-        && !entry.contains("..")
-        && !entry.contains('\0')
-}
-
-fn unzip_list(zip_path: &Path) -> Result<Vec<String>> {
-    let out = Command::new("unzip")
-        .args(["-Z1"])
-        .arg(zip_path)
-        .output()
-        .context("failed to execute unzip (is unzip installed?)")?;
-    ensure!(out.status.success(), "unzip -Z1 failed: {}", String::from_utf8_lossy(&out.stderr));
-    Ok(String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .map(|s| s.trim().to_string())
-        .filter(|s| is_safe_zip_entry(s))
-        .collect())
-}
-
-fn unzip_entry(zip_path: &Path, entry: &str) -> Result<String> {
-    use std::io::Read as _;
-    ensure!(is_safe_zip_entry(entry), "unsafe zip entry path rejected: {entry}");
-    let mut child = Command::new("unzip")
-        .args(["-p"])
-        .arg(zip_path)
-        .arg("--")
-        .arg(entry)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .context("failed to spawn unzip -p")?;
-    let mut buf = Vec::new();
-    if let Some(stdout) = child.stdout.take() {
-        stdout
-            .take(MAX_OFFICE_ENTRY_BYTES + 1)
-            .read_to_end(&mut buf)
-            .context("failed reading unzip -p stdout")?;
-    }
-    if buf.len() as u64 > MAX_OFFICE_ENTRY_BYTES {
-        let _ = child.kill();
-        let _ = child.wait();
-        bail!(
-            "Office archive entry '{entry}' exceeded max decompressed size ({MAX_OFFICE_ENTRY_BYTES} bytes)"
-        );
-    }
-    let status = child.wait().context("failed waiting for unzip -p")?;
-    ensure!(status.success(), "unzip -p {entry} failed");
-    Ok(String::from_utf8_lossy(&buf).into_owned())
-}
-
-fn parse_xlsx_shared_strings(xml: &str) -> Vec<String> {
-    let mut strings = Vec::new();
-    let mut rest = xml;
-    while let Some(s) = rest.find("<si") {
-        let Some(gt) = rest[s..].find('>') else { break };
-        let after = &rest[s + gt + 1..];
-        let Some(e) = after.find("</si>") else { break };
-        strings.push(strip_xml_tags(&after[..e], &[], &[]));
-        rest = &after[e + 5..];
-    }
-    strings
-}
-
-fn parse_xlsx_sheet(xml: &str, shared: &[String]) -> String {
-    let mut rows_out = Vec::new();
-    let mut rest = xml;
-    while let Some(rs) = rest.find("<row") {
-        let Some(gt) = rest[rs..].find('>') else { break };
-        let after = &rest[rs + gt + 1..];
-        let Some(re) = after.find("</row>") else { break };
-        let row_xml = &after[..re];
-        let mut cells = Vec::new();
-        let mut crest = row_xml;
-        while let Some(cs) = crest.find("<c ") {
-            let Some(cgt) = crest[cs..].find('>') else { break };
-            let tag_hdr = &crest[cs..cs + cgt];
-            let is_shared = tag_hdr.contains("t=\"s\"");
-            let is_inline = tag_hdr.contains("t=\"inlineStr\"");
-            if tag_hdr.ends_with('/') {
-                crest = &crest[cs + cgt + 1..];
-                continue;
-            }
-            let cafter = &crest[cs + cgt + 1..];
-            let Some(ce) = cafter.find("</c>") else { break };
-            let cell_body = &cafter[..ce];
-            let val = if is_inline {
-                strip_xml_tags(cell_body, &[], &[])
-            } else if let Some(vs) = cell_body.find("<v>") {
-                let vafter = &cell_body[vs + 3..];
-                let raw_v = vafter.split("</v>").next().unwrap_or("").trim();
-                if is_shared {
-                    raw_v
-                        .parse::<usize>()
-                        .ok()
-                        .and_then(|idx| shared.get(idx))
-                        .cloned()
-                        .unwrap_or_else(|| raw_v.to_string())
-                } else {
-                    decode_xml_entities(raw_v)
-                }
-            } else {
-                String::new()
-            };
-            cells.push(val.replace('\n', " "));
-            crest = &cafter[ce + 4..];
-        }
-        if cells.iter().any(|c| !c.is_empty()) {
-            rows_out.push(cells.join("\t"));
-        }
-        rest = &after[re + 6..];
-    }
-    rows_out.join("\n")
-}
-
-/// Extract clean structured text from Office documents (`.docx`, `.xlsx`, `.pptx`) or plain text/CSV/Markdown!
-pub fn extract_office_document_text(bytes: &[u8], hint: &str) -> Result<String> {
-    let lower = hint.to_lowercase();
-    let is_zip = bytes.starts_with(b"PK\x03\x04");
-    if !is_zip {
-        // Plain text / CSV / TSV / Markdown / JSON / XML / HTML
-        let raw = String::from_utf8_lossy(bytes).into_owned();
-        if lower.contains("html") {
-            return Ok(strip_xml_tags(&raw, &["/p", "/div", "/tr", "/li", "br", "br/"], &["/td", "/th"]));
-        }
-        return Ok(raw);
-    }
-
-    let hash = fnv1a_64(bytes);
-    let tmp_zip = unique_temp_file("doc", hash, "zip");
-    std::fs::write(&tmp_zip, bytes)?;
-    let _guard = TempFileGuard(tmp_zip.clone());
-    let entries = unzip_list(&tmp_zip)?;
-
-    // 1. DOCX
-    if entries.iter().any(|e| e == "word/document.xml") || lower.contains("docx") || lower.contains("wordprocessingml") {
-        let xml = unzip_entry(&tmp_zip, "word/document.xml")?;
-        let text = strip_xml_tags(&xml, &["/w:p", "/w:tr", "w:br", "w:br/"], &["w:tab", "w:tab/", "/w:tc"]);
-        return Ok(text);
-    }
-
-    // 2. XLSX
-    if entries.iter().any(|e| e.starts_with("xl/worksheets/sheet")) || lower.contains("xlsx") || lower.contains("spreadsheetml") {
-        let mut total_bytes: usize = 0;
-        let shared = if entries.iter().any(|e| e == "xl/sharedStrings.xml") {
-            let xml = unzip_entry(&tmp_zip, "xl/sharedStrings.xml")?;
-            total_bytes = total_bytes.saturating_add(xml.len());
-            ensure!(
-                total_bytes <= MAX_OFFICE_ARCHIVE_BYTES,
-                "Office archive exceeded max total decompressed size ({MAX_OFFICE_ARCHIVE_BYTES} bytes)"
-            );
-            parse_xlsx_shared_strings(&xml)
-        } else {
-            Vec::new()
-        };
-        let mut sheets: Vec<String> = entries
-            .iter()
-            .filter(|e| e.starts_with("xl/worksheets/sheet") && e.ends_with(".xml"))
-            .cloned()
-            .collect();
-        sheets.sort_by_key(|s| {
-            s.trim_start_matches("xl/worksheets/sheet")
-                .trim_end_matches(".xml")
-                .parse::<usize>()
-                .unwrap_or(9999)
-        });
-        let mut sections = Vec::new();
-        for (i, sh) in sheets.iter().enumerate() {
-            let xml = unzip_entry(&tmp_zip, sh)?;
-            total_bytes = total_bytes.saturating_add(xml.len());
-            ensure!(
-                total_bytes <= MAX_OFFICE_ARCHIVE_BYTES,
-                "Office archive exceeded max total decompressed size ({MAX_OFFICE_ARCHIVE_BYTES} bytes)"
-            );
-            let table = parse_xlsx_sheet(&xml, &shared);
-            if !table.is_empty() {
-                sections.push(format!("[Sheet {}]\n{table}", i + 1));
-            }
-        }
-        return Ok(sections.join("\n\n"));
-    }
-
-    // 3. PPTX
-    if entries.iter().any(|e| e.starts_with("ppt/slides/slide")) || lower.contains("pptx") || lower.contains("presentationml") {
-        let mut total_bytes: usize = 0;
-        let mut slides: Vec<String> = entries
-            .iter()
-            .filter(|e| e.starts_with("ppt/slides/slide") && e.ends_with(".xml"))
-            .cloned()
-            .collect();
-        slides.sort_by_key(|s| {
-            s.trim_start_matches("ppt/slides/slide")
-                .trim_end_matches(".xml")
-                .parse::<usize>()
-                .unwrap_or(9999)
-        });
-        let mut sections = Vec::new();
-        for (i, sl) in slides.iter().enumerate() {
-            let xml = unzip_entry(&tmp_zip, sl)?;
-            total_bytes = total_bytes.saturating_add(xml.len());
-            ensure!(
-                total_bytes <= MAX_OFFICE_ARCHIVE_BYTES,
-                "Office archive exceeded max total decompressed size ({MAX_OFFICE_ARCHIVE_BYTES} bytes)"
-            );
-            let body = strip_xml_tags(&xml, &["/a:p", "/a:tr"], &["/a:tc"]);
-            if !body.is_empty() {
-                sections.push(format!("[Slide {}]\n{body}", i + 1));
-            }
-        }
-        return Ok(sections.join("\n\n"));
-    }
-
-    bail!("unsupported ZIP archive format (expected .docx, .xlsx, or .pptx)")
 }
 
 struct TempFileGuard(PathBuf);
@@ -2057,14 +1734,45 @@ mod tests {
     use super::*;
 
     #[test]
-    fn zip_entry_validator_blocks_traversal_and_nulls() {
-        assert!(is_safe_zip_entry("word/document.xml"));
-        assert!(is_safe_zip_entry("xl/worksheets/sheet1.xml"));
-        assert!(!is_safe_zip_entry(""));
-        assert!(!is_safe_zip_entry("../etc/passwd"));
-        assert!(!is_safe_zip_entry("word/../../etc/passwd"));
-        assert!(!is_safe_zip_entry("/etc/passwd"));
-        assert!(!is_safe_zip_entry("\\windows\\system32"));
-        assert!(!is_safe_zip_entry("word/doc\0.xml"));
+    fn grid_never_exceeds_the_token_budget() {
+        for (w, h) in [
+            (1_000_000, 40), (40, 1_000_000), (1, 1), (5000, 1), (1, 5000), (1792, 1792), (4032, 3024),
+            (8192, 8192), (100, 90_000), (u32::MAX, 1),
+        ] {
+            for budget in [64, 100, 512, 4096] {
+                let (tw, th) = muse_glimmer_grid_size(w, h, 28, budget);
+                let tokens = (tw / 28) * (th / 28);
+                assert!(tokens >= 1 && tokens <= budget, "{w}x{h} budget {budget}: {tw}x{th}");
+            }
+        }
+        assert_eq!(muse_glimmer_grid_size(1792, 1792, 28, 4096), (1792, 1792));
+    }
+
+    #[test]
+    fn oversized_images_are_refused_from_their_header() {
+        // A BMP header that claims 60000 x 60000 pixels, with no pixel data behind it.
+        let mut bmp = b"BM".to_vec();
+        for v in [54u32, 0, 54, 40, 60_000, 60_000, 1 | 24 << 16, 0, 0, 0, 0, 0, 0] {
+            bmp.extend(v.to_le_bytes());
+        }
+        let err = decode_image(&bmp).unwrap_err().to_string();
+        assert!(err.contains("60000x60000"), "{err}");
+        assert!(decode_image(b"not an image").is_err());
+
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbImage::new(3, 2).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        assert_eq!(decode_image(png.get_ref()).unwrap().width(), 3);
+    }
+
+    #[test]
+    fn pdf_pages_are_scaled_to_a_bounded_size() {
+        let info = "Pages:          3\nPage    1 size: 612 x 792 pts (letter)\nPage    1 rot:  0\n\
+                    Page    2 size: 14400 x 14400 pts\nPage  128 size: 841.89 x 595.276 pts (A4)\n";
+        let sizes = parse_pdf_page_sizes(info);
+        assert_eq!(sizes.len(), 3);
+        assert_eq!(sizes[&128], (841.89, 595.276));
+        assert_eq!(pdf_scale_args(sizes.get(&1).copied(), 185), ["-r", "185"]);
+        assert_eq!(pdf_scale_args(sizes.get(&2).copied(), 185), ["-scale-to", "4096"]);
+        assert_eq!(pdf_scale_args(None, 200), ["-scale-to", "2200"]);
     }
 }

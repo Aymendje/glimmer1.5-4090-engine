@@ -1,8 +1,8 @@
 # `glimmer1.5-4090-engine` — Optimization Ledger, Research Literature & Audit Tracker
 
-> **Version**: `v2.15.0`  
+> **Version**: `v2.16.0`  
 > **Companion Documents**: [README.md](README.md) (quickstart & flags) · [ARCHITECTURE.md](ARCHITECTURE.md) (kernels, memory layout & invariants)  
-> **Purpose**: Complete, auditable record of every optimization cycle (`v2.5.0 → v2.15.0`), rejected/refined experiments, research literature evaluation, and bug/security/optimization audit resolution status.
+> **Purpose**: Complete, auditable record of every optimization cycle (`v2.5.0 → v2.16.0`), rejected/refined experiments, research literature evaluation, and bug/security/optimization audit resolution status.
 
 ---
 
@@ -153,7 +153,7 @@ Every finding from the `v2.13.0` codebase audit is tracked below with its curren
 | **Bug 7**: Recursive `$ref` OOM/hang & silent fallback | **FIXED (`v2.15.0`)** | `json_fsm.rs` (`SchemaNode::Graph`/`Ref`, `MAX_SCHEMA_NODES=2048`), `main.rs` (`spawn_blocking` → HTTP `400`), `stream_vision.rs` | Unit test + live 4-way AST (`214 ms`) + HTTP `400` (`<5 ms`) |
 | **Bug 8**: `<|eot|>` prompt injection & `<|` mangling | **FIXED (`v2.14.0`)** | `tokenizer.rs` (`PromptSegment`, `encode_plain`, `encode_glimmer_chat_prompt`) | Unit test (injection blocked, F# pipes & tool names preserved) |
 | **Bug 9**: Concurrent temp-path collision & truncated PDFs | **FIXED (`v2.14.0`)** | `vision.rs` (`unique_temp_dir`/`unique_temp_file` × 7 sites, `pdfinfo` page check) | Code audit + PDF regression pass |
-| **Bug 10**: Saved KV fingerprint omits weights/tokenizer/ABL | **FIXED (`v2.14.0`)** | `engine.rs` (`glimmer-kv-fp-v2` sampled weight/tokenizer/ABL/prefill hash) | Verified across restarts |
+| **Bug 10**: Saved KV fingerprint omits weights/tokenizer/ABL | **FIXED (`v2.16.0`)**; the `v2.14.0` fix looked for files under the wrong names, so a change of weights went unnoticed | `digest.rs`, `weights.rs` (`ModelFiles::content_files`), `engine.rs` (`glimmer-kv-fp-v3`, full content of the loaded files) | Unit tests; on the GPU, 0 of 5,372 tokens reused after changing 4 bytes of the weights, 5,312 after a plain restart |
 | **Opt 5.1**: Keep speculating during concurrent prefill | **FIXED (`v2.14.0`)** | `scheduler.rs` (`dflash_eligible` allows `active_prefill`, cooldown `1.10`) | Live 26K cold prefill: `~2.1 → 13.2–18.7 tok/s` (**`6.3×`**) |
 | **Opt 5.2**: Stop copying full 12.9 MB logits when tools idle | **FIXED (`v2.14.0`)** | `engine.rs` (`host_logits_m16: PinnedHostBuf`, `is_masking_active()`, lazy 808 KB fallback, per-seq fetch) | Live `with_tools`: `328.7 → 361.4 tok/s` (`+10.0%`, 0 penalty) |
 | **Opt 5.3**: Fast grammar token filtering | **PARTIAL (`v2.15.0`)** | `json_fsm.rs` + `engine.rs` (O(1) 256-bit `allowed_first_byte_mask()` prefilter); full XGrammar-2 per-state bitmask cache deferred | Live strict 10-item JSON Schema: **`360.5 tok/s`** (`9.44 tok/st`) |
@@ -162,4 +162,51 @@ Every finding from the `v2.13.0` codebase audit is tracked below with its curren
 | **Research 6.2**: Suffix-Retrieval Grafting (Graft / HVD / SuffixDecoding) | **FIXED (`v2.15.0`)** | `dflash.rs` (SWA-aware `find_suffix_continuation` + `graft_suffix_into_tree`), `engine.rs`, `scheduler.rs` | Unit test + live 8.3K edit **`+30.9%–+35.6%`**, 0% short-JSON regression |
 | **Smaller Behaviour Fixes** (`is_ha_model`, `tool_call_id` name, OpenAI 400 errors, SSE `role`, `n > 1` 400, prewarm `media_spans`, orphan rings, NVMe delete-on-error) | **FIXED (`v2.14.0`)** | `main.rs`, `tokenizer.rs`, `scheduler.rs`, `paged_kv.rs` | Unit tests + live API suites PASS |
 | **Security & Deployment** (SSRF blocking + DNS pinning + redirect checks, Office zip-slip & 16/32 MiB caps, optional `GLIMMER_API_KEY`, default security headers, `--ubatch 1024` alignment, `stop_grace_period: 30s` + `20 s` bounded drain) | **FIXED (`v2.15.0`)** | `scheduler.rs`, `vision.rs`, `main.rs`, `Dockerfile`, `docker-compose.yml` | Unit tests + live SSRF HTTP `400` + header checks PASS |
-| **Deferred / Future Backlog** (KV OOM pause-instead-of-fail, tail-first page eviction, incremental prewarm, Opt 5.5–5.7, Research 6.3–6.4, `Cargo.lock`/toolchain pin, non-root container UID, EXL3/ViT CUDA kernel audit) | **TRACKED** | Documented in [ARCHITECTURE.md §11](ARCHITECTURE.md#11-concrete-next-avenues-if-resuming-later) and §4.2 above | Explicitly tracked for next milestone |
+| **Former backlog** (KV OOM pause-instead-of-fail, tail-first page eviction, incremental prewarm, faster BPE, `Cargo.lock`/toolchain pin, non-root container UID) | **FIXED (`v2.16.0`)** | See section 6 | Unit tests |
+| **Remaining backlog** (Opt 5.6–5.7, Research 6.3–6.4) | **TRACKED** | [ARCHITECTURE.md §11](ARCHITECTURE.md#11-concrete-next-avenues-if-resuming-later) and §4.2 above | Needs GPU measurements |
+
+---
+
+## 6. Audit Resolution Matrix (`v2.15.0` Audit → `v2.16.0`)
+
+Item numbers are those of the `v2.15.0` audit. Checked with unit tests, a differential test of the JSON guard, end-to-end server tests, and on an RTX 4090 against `v2.15.0` (results below).
+
+| Item | Status | Where |
+|---|---|---|
+| **Bugs 1–2, 22**: suffix drafts write past reserved memory, copy image placeholders, miss usable matches | **FIXED** | `engine.rs` (`ensure_reserved`), `dflash.rs` (`find_suffix_continuation`, `graft_suffix_into_tree`) |
+| **Bug 3**: Office uploads fail | **FIXED** | `office.rs` (no external `unzip`) |
+| **Bugs 4, 7**: schema crashes the server, JSON guard too strict and too loose | **FIXED** | `json_schema.rs`, `json_fsm.rs` |
+| **Bug 5**: saved cache survives a change of weights | **FIXED** | `digest.rs`, `weights.rs`, `engine.rs` |
+| **Bugs 6, 8–9**: text becomes a tool call, tool guard gaps, tool history rebuilt wrongly | **FIXED** | `tokenizer.rs`, `tool_fsm.rs`, `engine.rs` |
+| **Bug 10**: stream client sends its key unencrypted | **FIXED** | `scripts/glimmer_stream_client.py` |
+| **Bugs 11–12, 20–21**: stream `Origin`, reconnects, `null` settings, cancellation | **FIXED** | `stream_vision.rs` |
+| **Bugs 13, 16–18, 24–26, 28–29**: shutdown, abandoned prefills, prewarm, page pressure, eviction order, health, drafter state | **FIXED** | `main.rs`, `scheduler.rs`, `paged_kv.rs` |
+| **Bugs 14–15, 27**: media limits, FFmpeg playlists, thin images | **FIXED** | `external.rs`, `vision.rs`, `scheduler.rs` |
+| **Bugs 19, 23**: layer norm race, drafter loaded as main model | **FIXED** | `runtime_vision.cu`, `weights.rs` |
+| **Low and dormant issues** (section 5) | **FIXED** | All crates |
+| **Opt 1–2, 5, 8, 10**: one-pass eviction, chunked prewarm, rows on demand, tokenizer, pinned drafter input | **DONE**. No measurable change in the speeds below | `paged_kv.rs`, `scheduler.rs`, `engine.rs`, `tokenizer.rs`, `dflash.rs` |
+| **Opt 7**: cheaper JSON guard | **PARTIAL**: free text is no longer stored, and flags settle most tokens. No token mask per grammar state | `json_fsm.rs`, `engine.rs` (`TokenPrefilter`) |
+| **Opt 9**: graph for one plain step | **DONE**, on by default: 4–5% faster, scores identical bit for bit | `engine.rs` (`GLIMMER_SOLO_GRAPH`) |
+| **Opt 3–4**: skip the drafter on strong copies, suffix drafts for 2–4 requests | **REJECTED** after measuring: 14% slower, and no gain | [ARCHITECTURE.md §9](ARCHITECTURE.md#9-optimization-history--rejected-experiments-do-not-re-try) |
+| **Opt 14**: vision encoder | **PARTIAL**: images are decoded off the scheduler thread. The kernel work is open | `vision.rs` |
+| **Opt 6, 11–13, 15–16**, research ideas | **OPEN** | Need GPU measurements |
+
+### `v2.16.0` against `v2.15.0` on an RTX 4090
+
+Same machine, model and prompts, one run after the other. Greedy unless stated; medians of 3 runs (batches: mean of 2).
+
+| Workload | `v2.15.0` | `v2.16.0` |
+|---|---:|---:|
+| Code, 256 tokens | 282.5 tok/s | 281.6 tok/s |
+| Code, sampled at 0.6 | 245.6 tok/s | 250.2 tok/s |
+| Edit in an 8.5K prompt | 540.7 tok/s | 539.3 tok/s |
+| JSON Schema, 10 items | 232.5 tok/s | 237.6 tok/s |
+| 12 varied prompts, tokens per step | 3.449 | 3.467 |
+| 12 varied prompts, time per step | 24.45 ms | 24.51 ms |
+| 16 parallel requests | 585.9 tok/s | 586.2 tok/s |
+| First token, 7.1K / 87K prompt | 3.29 s / 44.2 s | 3.30 s / 44.3 s |
+| Plain decoding, no drafter | 46.6 tok/s | 48.9 tok/s |
+| Right tool with `tool_choice: "required"`, 5 tools | 17 of 24 | 24 of 24 |
+| GPU memory after the run | 23,092 MiB | 23,106 MiB |
+
+One story prompt ran at 105.6 against 97.6 tok/s because the two versions wrote different stories. Replies can differ from `v2.15.0` where the top two tokens are almost tied.

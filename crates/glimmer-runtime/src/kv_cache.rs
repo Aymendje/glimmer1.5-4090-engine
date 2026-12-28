@@ -48,14 +48,74 @@ pub struct ParkedSlot {
     pub last_used: Instant,
 }
 
+/// Fixed-size header of a `.kvpaged` file. Followed by the tokens, the global pages and the SWA ring.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SnapshotHeader {
+    magic: [u8; 4],
+    fingerprint: u64,
+    /// `[max_ctx, swa_ring, n_global, n_swa]`
+    geometry: [u64; 4],
+    earliest_valid_pos: u64,
+    abl_on: bool,
+    n_tokens: u64,
+    n_pages: u64,
+    global_bytes: u64,
+    swa_bytes: u64,
+}
+
+impl SnapshotHeader {
+    const LEN: usize = 4 + 6 * 8 + 1 + 4 * 8;
+
+    fn to_bytes(&self) -> [u8; Self::LEN] {
+        let mut out = Vec::with_capacity(Self::LEN);
+        out.extend(self.magic);
+        out.extend(self.fingerprint.to_le_bytes());
+        out.extend(self.geometry.iter().flat_map(|v| v.to_le_bytes()));
+        out.extend(self.earliest_valid_pos.to_le_bytes());
+        out.push(u8::from(self.abl_on));
+        for v in [self.n_tokens, self.n_pages, self.global_bytes, self.swa_bytes] {
+            out.extend(v.to_le_bytes());
+        }
+        out.try_into().expect("header size")
+    }
+
+    fn from_bytes(raw: &[u8; Self::LEN]) -> Self {
+        let u = |at: usize| u64::from_le_bytes(raw[at..at + 8].try_into().unwrap());
+        Self {
+            magic: raw[..4].try_into().unwrap(),
+            fingerprint: u(4),
+            geometry: [u(12), u(20), u(28), u(36)],
+            earliest_valid_pos: u(44),
+            abl_on: raw[52] != 0,
+            n_tokens: u(53),
+            n_pages: u(61),
+            global_bytes: u(69),
+            swa_bytes: u(77),
+        }
+    }
+
+    /// Check every size against the others and the real file before allocating anything from them.
+    fn is_consistent(&self, file_len: u64, page_bytes: u64, swa_bytes: u64) -> bool {
+        let page = crate::paged_kv::PAGE_SIZE as u64;
+        self.n_pages > 0
+            && self.n_pages.checked_mul(page) == Some(self.n_tokens)
+            && self.n_tokens <= self.geometry[0]
+            && self.earliest_valid_pos <= self.n_tokens
+            && self.n_pages.checked_mul(page_bytes) == Some(self.global_bytes)
+            && self.swa_bytes == swa_bytes
+            && Self::LEN as u64 + self.n_tokens * 4 + self.global_bytes + self.swa_bytes == file_len
+    }
+}
+
 pub struct HybridKvCache {
     pub max_ctx: usize,
     pub swa_ring: usize,
     pub max_batch: usize,
     pub swa_q8: bool,
     /// Fingerprint of model weights, tokenizer, prefill mode, and ABL configuration so
-    /// incompatible disk snapshots are automatically ignored on startup.
-    pub config_fingerprint: u64,
+    /// incompatible disk snapshots are automatically ignored on startup. `None` until
+    /// `GlimmerEngine::enable_snapshots`; without it, nothing is saved or restored.
+    pub config_fingerprint: Option<u64>,
     pub layers: Vec<LayerKv>,
     pub n_global: usize,
     pub n_swa: usize,
@@ -154,7 +214,7 @@ impl HybridKvCache {
             swa_ring,
             max_batch,
             swa_q8,
-            config_fingerprint: 0,
+            config_fingerprint: None,
             layers,
             n_global,
             n_swa,
@@ -166,6 +226,10 @@ impl HybridKvCache {
             slot_idle_ttl: Some(Duration::from_secs(7200)), // 2 hours default idle TTL
             swa_pinned_pool,
         })
+    }
+
+    fn snapshot_geometry(&self) -> [u64; 4] {
+        [self.max_ctx, self.swa_ring, self.n_global, self.n_swa].map(|v| v as u64)
     }
 
     #[inline]
@@ -477,10 +541,6 @@ impl HybridKvCache {
             .sum()
     }
 
-    fn snapshot_magic(&self) -> &'static [u8; 4] {
-        if self.swa_q8 { b"GKV4" } else { b"GKV3" }
-    }
-
     fn paged_snapshot_magic(&self) -> &'static [u8; 4] {
         if self.swa_q8 { b"GKP6" } else { b"GKP5" }
     }
@@ -621,197 +681,11 @@ impl HybridKvCache {
         if lcp == prompt.len() && lcp > 0 {
             lcp -= 1;
         }
-        if cached.len().saturating_sub(lcp) > self.swa_ring.saturating_sub(2048) {
+        // The last step may have written up to 15 rejected drafts past the end of `cached`.
+        if (cached.len() + 15).saturating_sub(lcp) > self.swa_ring.saturating_sub(2048) {
             return 0;
         }
         lcp
-    }
-
-    /// Persist active + parked DDR4 KV slots to `dir` on graceful SIGTERM.
-    pub fn save_all_slots_to_dir(
-        &mut self,
-        dir: &Path,
-        dflash: Option<&crate::dflash::DFlash2Drafter>,
-        stream: &CudaStream,
-    ) -> Result<usize> {
-        self.evict_expired();
-        if !self.active_tokens.is_empty() {
-            let active_id = self.active_slot_id.clone();
-            let _ = self.park_active(&active_id, dflash, stream);
-        }
-        std::fs::create_dir_all(dir)?;
-        let mut saved = 0usize;
-        let t0 = Instant::now();
-        let magic = self.snapshot_magic();
-        let mut written_files = std::collections::HashSet::new();
-        for (slot_id, slot) in &self.parked {
-            let safe_name: String = slot_id
-                .chars()
-                .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
-                .collect();
-            let final_name = format!("{safe_name}.kvslot");
-            let final_path = dir.join(&final_name);
-            let tmp_path = dir.join(format!("{safe_name}.kvslot.tmp"));
-            let write_res: Result<()> = (|| {
-                let mut f = std::fs::File::create(&tmp_path)?;
-                let g_bytes = slot.global_pinned.len_bytes() as u64;
-                let s_bytes = slot.swa_pinned.len_bytes() as u64;
-                let d_bytes = slot.dflash_pinned.as_ref().map(|b| b.len_bytes() as u64).unwrap_or(0);
-                f.write_all(magic)?;
-                f.write_all(&self.config_fingerprint.to_le_bytes())?;
-                f.write_all(&(self.max_ctx as u64).to_le_bytes())?;
-                f.write_all(&(self.swa_ring as u64).to_le_bytes())?;
-                f.write_all(&(self.n_global as u64).to_le_bytes())?;
-                f.write_all(&(self.n_swa as u64).to_le_bytes())?;
-                f.write_all(&(slot.seq_len as u64).to_le_bytes())?;
-                f.write_all(&g_bytes.to_le_bytes())?;
-                f.write_all(&s_bytes.to_le_bytes())?;
-                f.write_all(&d_bytes.to_le_bytes())?;
-                let id_bytes = slot_id.as_bytes();
-                f.write_all(&(id_bytes.len() as u32).to_le_bytes())?;
-                f.write_all(id_bytes)?;
-                for &tok in &slot.tokens {
-                    f.write_all(&tok.to_le_bytes())?;
-                }
-                unsafe {
-                    let gs = std::slice::from_raw_parts(slot.global_pinned.as_ptr() as *const u8, g_bytes as usize);
-                    f.write_all(gs)?;
-                    let ss = std::slice::from_raw_parts(slot.swa_pinned.as_ptr() as *const u8, s_bytes as usize);
-                    f.write_all(ss)?;
-                    if let Some(ref df) = slot.dflash_pinned {
-                        let ds = std::slice::from_raw_parts(df.as_ptr() as *const u8, d_bytes as usize);
-                        f.write_all(ds)?;
-                    }
-                }
-                f.sync_all()?;
-                std::fs::rename(&tmp_path, &final_path)?;
-                Ok(())
-            })();
-            match write_res {
-                Ok(()) => {
-                    written_files.insert(final_name);
-                    saved += 1;
-                }
-                Err(e) => {
-                    let _ = std::fs::remove_file(&tmp_path);
-                    eprintln!("[glimmer-kv] Warning: failed to persist slot '{slot_id}': {e}");
-                }
-            }
-        }
-        // Retire stale `.kvslot` and stray `.kvslot.tmp` files only after new snapshots are published.
-        if let Ok(entries) = std::fs::read_dir(dir) {
-            for e in entries.flatten() {
-                let name = e.file_name().to_string_lossy().into_owned();
-                if (name.ends_with(".kvslot") && !written_files.contains(&name))
-                    || name.ends_with(".kvslot.tmp")
-                {
-                    let _ = std::fs::remove_file(e.path());
-                }
-            }
-        }
-        eprintln!(
-            "[glimmer-kv] Saved {saved} KV slot snapshot(s) to {} in {:.1} ms",
-            dir.display(),
-            t0.elapsed().as_secs_f64() * 1000.0
-        );
-        Ok(saved)
-    }
-
-    /// Restore previously persisted `.kvslot` snapshots into pinned DDR4 RAM on startup.
-    pub fn load_slots_from_dir(&mut self, dir: &Path) -> Result<usize> {
-        if !dir.is_dir() {
-            return Ok(0);
-        }
-        let t0 = Instant::now();
-        let mut loaded = 0usize;
-        let expected_magic = self.snapshot_magic();
-        let read_u64 = |f: &mut std::fs::File| -> Result<u64> {
-            let mut b = [0u8; 8];
-            f.read_exact(&mut b)?;
-            Ok(u64::from_le_bytes(b))
-        };
-        for entry in std::fs::read_dir(dir)?.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|s| s.to_str()) != Some("kvslot") {
-                continue;
-            }
-            let Ok(mut f) = std::fs::File::open(&path) else { continue };
-            let mut magic = [0u8; 4];
-            if f.read_exact(&mut magic).is_err() || &magic != expected_magic {
-                continue;
-            }
-            let Ok(f_fp) = read_u64(&mut f) else { continue };
-            if f_fp != self.config_fingerprint {
-                continue;
-            }
-            let Ok(f_max_ctx) = read_u64(&mut f) else { continue };
-            let Ok(f_swa_ring) = read_u64(&mut f) else { continue };
-            let Ok(f_ng) = read_u64(&mut f) else { continue };
-            let Ok(f_ns) = read_u64(&mut f) else { continue };
-            if f_max_ctx as usize != self.max_ctx
-                || f_swa_ring as usize != self.swa_ring
-                || f_ng as usize != self.n_global
-                || f_ns as usize != self.n_swa
-            {
-                continue;
-            }
-            let Ok(seq_len) = read_u64(&mut f) else { continue };
-            let Ok(g_bytes) = read_u64(&mut f) else { continue };
-            let Ok(s_bytes) = read_u64(&mut f) else { continue };
-            let Ok(d_bytes) = read_u64(&mut f) else { continue };
-            if s_bytes as usize != self.swa_slot_total_bytes() {
-                continue;
-            }
-            if self.total_parked_bytes() + (g_bytes + s_bytes + d_bytes) as usize > self.max_parked_bytes {
-                break;
-            }
-            let mut id_len_b = [0u8; 4];
-            if f.read_exact(&mut id_len_b).is_err() { continue; }
-            let id_len = u32::from_le_bytes(id_len_b) as usize;
-            let mut id_buf = vec![0u8; id_len];
-            if f.read_exact(&mut id_buf).is_err() { continue; }
-            let slot_id = String::from_utf8_lossy(&id_buf).into_owned();
-
-            let mut tok_bytes = vec![0u8; seq_len as usize * 4];
-            if f.read_exact(&mut tok_bytes).is_err() { continue; }
-            let tokens: Vec<u32> = tok_bytes
-                .chunks_exact(4)
-                .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
-                .collect();
-
-            let Ok(mut global_pinned) = PinnedHostBuf::alloc(g_bytes as usize) else { continue };
-            let Ok(mut swa_pinned) = PinnedHostBuf::alloc(s_bytes as usize) else { continue };
-            if f.read_exact(global_pinned.as_mut_slice()).is_err() { continue; }
-            if f.read_exact(swa_pinned.as_mut_slice()).is_err() { continue; }
-            let dflash_pinned = if d_bytes > 0 {
-                let Ok(mut db) = PinnedHostBuf::alloc(d_bytes as usize) else { continue };
-                if f.read_exact(db.as_mut_slice()).is_err() { continue; }
-                Some(db)
-            } else {
-                None
-            };
-
-            self.parked.insert(
-                slot_id,
-                ParkedSlot {
-                    tokens,
-                    seq_len: seq_len as usize,
-                    global_pinned,
-                    swa_pinned,
-                    dflash_pinned,
-                    last_used: Instant::now(),
-                },
-            );
-            loaded += 1;
-        }
-        if loaded > 0 {
-            eprintln!(
-                "[glimmer-kv] Restored {loaded} persisted KV slot(s) from {} in {:.1} ms",
-                dir.display(),
-                t0.elapsed().as_secs_f64() * 1000.0
-            );
-        }
-        Ok(loaded)
     }
 
     /// Persist up to `max_entries` warm Radix+SWA snapshots from `PagedKvPool` to `dir` as `.kvpaged`
@@ -825,6 +699,7 @@ impl HybridKvCache {
         max_entries: usize,
         stream: &CudaStream,
     ) -> Result<usize> {
+        let fingerprint = self.config_fingerprint.context("snapshots are not enabled for this engine")?;
         std::fs::create_dir_all(dir)?;
         let snaps = pool.export_intact_snapshots(max_entries);
         let magic = self.paged_snapshot_magic();
@@ -840,18 +715,18 @@ impl HybridKvCache {
                 let mut f = std::fs::File::create(&tmp_path)?;
                 let g_bytes = global_buf.len_bytes() as u64;
                 let s_bytes = swa_buf.len_bytes() as u64;
-                f.write_all(magic)?;
-                f.write_all(&self.config_fingerprint.to_le_bytes())?;
-                f.write_all(&(self.max_ctx as u64).to_le_bytes())?;
-                f.write_all(&(self.swa_ring as u64).to_le_bytes())?;
-                f.write_all(&(self.n_global as u64).to_le_bytes())?;
-                f.write_all(&(self.n_swa as u64).to_le_bytes())?;
-                f.write_all(&(earliest_valid_pos as u64).to_le_bytes())?;
-                f.write_all(&[u8::from(abl_on)])?;
-                f.write_all(&(tokens.len() as u64).to_le_bytes())?;
-                f.write_all(&(pages.len() as u64).to_le_bytes())?;
-                f.write_all(&g_bytes.to_le_bytes())?;
-                f.write_all(&s_bytes.to_le_bytes())?;
+                let header = SnapshotHeader {
+                    magic: *magic,
+                    fingerprint,
+                    geometry: self.snapshot_geometry(),
+                    earliest_valid_pos: earliest_valid_pos as u64,
+                    abl_on,
+                    n_tokens: tokens.len() as u64,
+                    n_pages: pages.len() as u64,
+                    global_bytes: g_bytes,
+                    swa_bytes: s_bytes,
+                };
+                f.write_all(&header.to_bytes())?;
                 for &tok in &tokens {
                     f.write_all(&tok.to_le_bytes())?;
                 }
@@ -908,73 +783,48 @@ impl HybridKvCache {
         if !dir.is_dir() {
             return Ok(0);
         }
-        let expected_magic = self.paged_snapshot_magic();
+        let fingerprint = self.config_fingerprint.context("snapshots are not enabled for this engine")?;
         let t0 = Instant::now();
         let mut loaded = 0usize;
-        let read_u64 = |f: &mut std::fs::File| -> Result<u64> {
-            let mut b = [0u8; 8];
-            f.read_exact(&mut b)?;
-            Ok(u64::from_le_bytes(b))
-        };
         for entry in std::fs::read_dir(dir)?.flatten() {
             let path = entry.path();
             if path.extension().and_then(|s| s.to_str()) != Some("kvpaged") {
                 continue;
             }
             let Ok(mut f) = std::fs::File::open(&path) else { continue };
-            let mut magic = [0u8; 4];
-            if f.read_exact(&mut magic).is_err() || &magic != expected_magic {
+            let Ok(file_len) = f.metadata().map(|m| m.len()) else { continue };
+            let mut raw = [0u8; SnapshotHeader::LEN];
+            if f.read_exact(&mut raw).is_err() {
                 continue;
             }
-            let Ok(f_fp) = read_u64(&mut f) else { continue };
-            if f_fp != self.config_fingerprint {
-                continue;
-            }
-            let Ok(f_max_ctx) = read_u64(&mut f) else { continue };
-            let Ok(f_swa_ring) = read_u64(&mut f) else { continue };
-            let Ok(f_ng) = read_u64(&mut f) else { continue };
-            let Ok(f_ns) = read_u64(&mut f) else { continue };
-            if f_max_ctx as usize != self.max_ctx
-                || f_swa_ring as usize != self.swa_ring
-                || f_ng as usize != self.n_global
-                || f_ns as usize != self.n_swa
+            let header = SnapshotHeader::from_bytes(&raw);
+            if header.magic != *self.paged_snapshot_magic()
+                || header.fingerprint != fingerprint
+                || header.geometry != self.snapshot_geometry()
             {
+                continue; // written by another model, configuration or version
+            }
+            let page_bytes = (self.n_global * Self::global_page_layer_bytes()) as u64;
+            if !header.is_consistent(file_len, page_bytes, self.swa_slot_total_bytes() as u64) {
+                eprintln!("[glimmer-kv] Ignoring damaged snapshot {}", path.display());
                 continue;
             }
-            let Ok(f_earliest_valid) = read_u64(&mut f) else { continue };
-            let mut abl_b = [0u8; 1];
-            if f.read_exact(&mut abl_b).is_err() { continue; }
-            let f_abl_on = abl_b[0] != 0;
-            let Ok(tok_len) = read_u64(&mut f) else { continue };
-            let Ok(n_pages) = read_u64(&mut f) else { continue };
-            let Ok(g_bytes) = read_u64(&mut f) else { continue };
-            let Ok(s_bytes) = read_u64(&mut f) else { continue };
-            if s_bytes as usize != self.swa_slot_total_bytes() || !pool.can_alloc_pages(n_pages as usize) {
+            let n_pages = header.n_pages as usize;
+            if !pool.can_alloc_pages(n_pages) {
                 continue;
             }
-            let mut tok_bytes = vec![0u8; tok_len as usize * 4];
+            let mut tok_bytes = vec![0u8; header.n_tokens as usize * 4];
             if f.read_exact(&mut tok_bytes).is_err() { continue; }
             let tokens: Vec<u32> = tok_bytes
                 .chunks_exact(4)
                 .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
                 .collect();
-            let Ok(mut g_buf) = PinnedHostBuf::alloc(g_bytes as usize) else { continue };
-            let Ok(mut s_buf) = PinnedHostBuf::alloc(s_bytes as usize) else { continue };
+            let Ok(mut g_buf) = PinnedHostBuf::alloc(header.global_bytes as usize) else { continue };
+            let Ok(mut s_buf) = PinnedHostBuf::alloc(header.swa_bytes as usize) else { continue };
             if f.read_exact(g_buf.as_mut_slice()).is_err() { continue; }
             if f.read_exact(s_buf.as_mut_slice()).is_err() { continue; }
 
-            let mut pages = Vec::with_capacity(n_pages as usize);
-            let mut ok = true;
-            for _ in 0..n_pages {
-                match pool.alloc_page() {
-                    Ok(pid) => pages.push(pid),
-                    Err(_) => { ok = false; break; }
-                }
-            }
-            if !ok {
-                pool.release_pages(&pages);
-                continue;
-            }
+            let Ok(pages) = pool.alloc_pages(n_pages) else { continue };
             if self.restore_global_pages(&pages, &g_buf, stream).is_ok() {
                 let _ = pool.register_prefix_full(
                     &tokens,
@@ -982,8 +832,8 @@ impl HybridKvCache {
                     s_buf,
                     None,
                     None,
-                    f_earliest_valid as usize,
-                    f_abl_on,
+                    header.earliest_valid_pos as usize,
+                    header.abl_on,
                     &[],
                 );
                 pool.release_pages(&pages); // ref_count=0 so cached & evictable!
@@ -1000,5 +850,41 @@ impl HybridKvCache {
             );
         }
         Ok(loaded)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn damaged_snapshot_headers_are_rejected_before_allocating() {
+        let good = SnapshotHeader {
+            magic: *b"GKP5",
+            fingerprint: 0x1234,
+            geometry: [1 << 20, 2560, 13, 39],
+            earliest_valid_pos: 64,
+            abl_on: true,
+            n_tokens: 192,
+            n_pages: 3,
+            global_bytes: 3 * 1000,
+            swa_bytes: 500,
+        };
+        let raw = good.to_bytes();
+        assert_eq!(SnapshotHeader::from_bytes(&raw), good);
+        let file_len = SnapshotHeader::LEN as u64 + 192 * 4 + 3000 + 500;
+        assert!(good.is_consistent(file_len, 1000, 500));
+        assert!(!good.is_consistent(file_len - 1, 1000, 500), "truncated file");
+        // Any changed size field, however large, must be caught without overflowing.
+        for at in 44..SnapshotHeader::LEN {
+            if at == 52 {
+                continue; // `abl_on` is a flag, not a size
+            }
+            for v in [0xFF, 0xFE] {
+                let mut bad = raw;
+                bad[at] = v;
+                assert!(!SnapshotHeader::from_bytes(&bad).is_consistent(file_len, 1000, 500), "byte {at}");
+            }
+        }
     }
 }

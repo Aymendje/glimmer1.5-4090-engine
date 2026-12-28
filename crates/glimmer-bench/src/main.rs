@@ -62,6 +62,7 @@ struct FullReport {
     projected_exl3_decode_tok_s: Option<f64>,
     projected_exl3_verify16_ms: Option<f64>,
     projected_exl3_prefill_f16_tok_s: Option<f64>,
+    projected_exl3_prefill_int8_tok_s: Option<f64>,
 }
 
 fn check_parity(name: &str, max_abs: f64, rel_l2: f64, tol: f64) -> Result<()> {
@@ -251,6 +252,7 @@ fn main() -> Result<()> {
     let mut proj_exl3_decode_tok_s = None;
     let mut proj_exl3_verify16_ms = None;
     let mut proj_exl3_prefill_f16_tok_s = None;
+    let mut proj_exl3_prefill_int8_tok_s = None;
 
     if let (Some(ref dir), Some(ref inv)) = (&args.exl3_dir, &exl3) {
         let blob_path = dir.join("dense.exl3");
@@ -320,7 +322,8 @@ fn main() -> Result<()> {
         let exl3_m512_i8_tok_s = 512.0 / (total_m512_i8_us * 1e-6);
         proj_exl3_decode_tok_s = Some(exl3_m1_tok_s);
         proj_exl3_verify16_ms = Some(exl3_m16_ms);
-        proj_exl3_prefill_f16_tok_s = Some(exl3_m512_i8_tok_s);
+        proj_exl3_prefill_f16_tok_s = Some(exl3_m512_f16_tok_s);
+        proj_exl3_prefill_int8_tok_s = Some(exl3_m512_i8_tok_s);
 
         println!("\n  -> Full-Model (All 372 Real EXL3 Tensors, 12.76 GiB) Cold-DRAM v2 Summary:");
         println!(
@@ -407,6 +410,7 @@ fn main() -> Result<()> {
             projected_exl3_decode_tok_s: proj_exl3_decode_tok_s,
             projected_exl3_verify16_ms: proj_exl3_verify16_ms,
             projected_exl3_prefill_f16_tok_s: proj_exl3_prefill_f16_tok_s,
+            projected_exl3_prefill_int8_tok_s: proj_exl3_prefill_int8_tok_s,
         };
         std::fs::write(json_path, serde_json::to_string_pretty(&report)?)?;
         println!("\nWrote structured JSON report to {}", json_path.display());

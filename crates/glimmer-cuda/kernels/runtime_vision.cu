@@ -36,6 +36,8 @@ __global__ void vit_layernorm_f32_kernel(
         sum += (v.x + v.y) + (v.z + v.w);
     }
     __shared__ float smem[8];
+    // Kept apart from `smem`: a warp that is slow to read the mean must not find the variance there.
+    __shared__ float smem_mean;
     float wsum = warp_reduce_sum(sum);
     int wid = threadIdx.x >> 5, lane = threadIdx.x & 31;
     if (lane == 0) smem[wid] = wsum;
@@ -43,10 +45,10 @@ __global__ void vit_layernorm_f32_kernel(
     if (wid == 0) {
         float v = (lane < (blockDim.x >> 5)) ? smem[lane] : 0.0f;
         v = warp_reduce_sum(v);
-        if (lane == 0) smem[0] = v / static_cast<float>(dim);
+        if (lane == 0) smem_mean = v / static_cast<float>(dim);
     }
     __syncthreads();
-    float mean = smem[0];
+    float mean = smem_mean;
 
     float var_sum = 0.0f;
     for (int i = threadIdx.x; i < dim4; i += blockDim.x) {
@@ -615,10 +617,10 @@ __global__ void vit_resize_patchify_rgb8_kernel(
         // Bilinear interpolation (align_corners=False)
         float sx = (static_cast<float>(dx) + 0.5f) * scale_x - 0.5f;
         float sy = (static_cast<float>(dy) + 0.5f) * scale_y - 0.5f;
-        int x0 = max(0, min(src_w - 1, static_cast<int>(floorf(sx))));
-        int y0 = max(0, min(src_h - 1, static_cast<int>(floorf(sy))));
-        int x1 = min(src_w - 1, x0 + 1);
-        int y1 = min(src_h - 1, y0 + 1);
+        // Clamp both neighbours independently. Left of the first pixel centre they are the same pixel.
+        int fx = static_cast<int>(floorf(sx)), fy = static_cast<int>(floorf(sy));
+        int x0 = max(0, min(src_w - 1, fx)), x1 = max(0, min(src_w - 1, fx + 1));
+        int y0 = max(0, min(src_h - 1, fy)), y1 = max(0, min(src_h - 1, fy + 1));
         float wx = fmaxf(0.0f, fminf(1.0f, sx - floorf(sx)));
         float wy = fmaxf(0.0f, fminf(1.0f, sy - floorf(sy)));
         float p00 = static_cast<float>(__ldg(rgb + (static_cast<size_t>(y0) * src_w + x0) * 3 + c));

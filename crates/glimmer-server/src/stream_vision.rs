@@ -1,4 +1,5 @@
 use crate::scheduler::{JobEvent, JobRequest, SchedulerCmd, SchedulerHandle};
+use crate::CancelOnDrop;
 use anyhow::{bail, ensure, Context, Result};
 use axum::{
     body::Bytes,
@@ -12,13 +13,13 @@ use axum::{
 };
 use base64::Engine as _;
 use futures_util::{SinkExt, StreamExt};
-use glimmer_core::json_fsm::SchemaNode;
+use glimmer_core::json_schema::CompiledSchema;
 use glimmer_core::tokenizer::{ChatMessage, StreamDelta};
-use glimmer_runtime::{EncodedMediaChunk, SampleParams};
-use serde::{Deserialize, Serialize};
+use glimmer_runtime::{decode_image, EncodedMediaChunk, SampleParams};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot, Notify, Semaphore};
 
@@ -30,7 +31,16 @@ const TILE_ROWS: usize = 6;
 const DEFAULT_SYSTEM_PROMPT: &str = "You are a real-time live vision monitor observing a continuous stream of frames ordered chronologically from oldest to newest. Focus on what changed in the newest frame compared to earlier frames, answer accurately, and be concise.";
 const DEFAULT_WATCH_PROMPT: &str = "Inspect the newest live frame in context of prior frames. Return a JSON object with keys: \"detected\" (boolean: true only if a notable event, person, object change, alert, or actionable item is present), \"summary\" (one concise sentence describing the current scene or change), \"objects\" (array of notable objects/elements), and \"actions\" (array of suggested actions, empty if none).";
 
+/// Messages waiting to be sent to one WebSocket client. When it is full, producers wait, so a slow
+/// client slows down its own stream instead of using up memory.
+const OUTGOING_QUEUE: usize = 256;
+/// A client that accepts nothing for this long is treated as gone.
+const SEND_TIMEOUT: Duration = Duration::from_secs(30);
+/// Queries running or waiting per session. They run one at a time.
+const MAX_QUERIES: usize = 4;
+
 static STREAM_SEQ: AtomicU64 = AtomicU64::new(1);
+static CONNECTION_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -147,6 +157,15 @@ impl Default for StreamConfig {
     }
 }
 
+/// Tells `"roi": null` (clear it) apart from a missing `roi` (leave it alone).
+fn present<'de, D, T>(d: D) -> std::result::Result<Option<Option<T>>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::deserialize(d).map(Some)
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct StreamConfigPatch {
     #[allow(dead_code)]
@@ -154,7 +173,9 @@ pub struct StreamConfigPatch {
     pub mode: Option<StreamMode>,
     pub system_prompt: Option<String>,
     pub watch_prompt: Option<String>,
+    #[serde(default, deserialize_with = "present")]
     pub response_format: Option<Option<serde_json::Value>>,
+    #[serde(default, deserialize_with = "present")]
     pub tools: Option<Option<Vec<serde_json::Value>>>,
     pub max_vision_tokens: Option<usize>,
     pub temporal_pair: Option<bool>,
@@ -162,6 +183,7 @@ pub struct StreamConfigPatch {
     pub change_threshold: Option<f32>,
     pub min_interval_ms: Option<u64>,
     pub heartbeat_ms: Option<u64>,
+    #[serde(default, deserialize_with = "present")]
     pub roi: Option<Option<[f32; 4]>>,
     pub max_tokens: Option<usize>,
     pub temperature: Option<f32>,
@@ -225,6 +247,9 @@ impl StreamConfig {
             Some(None) => Some(None),
             None => None,
         };
+        if let Some(rf) = &p.response_format {
+            parse_stream_response_format(rf.as_ref())?;
+        }
         if let Some(v) = p.change_threshold {
             ensure!(v.is_finite(), "change_threshold must be finite");
         }
@@ -327,18 +352,74 @@ struct SessionInner {
     events_emitted: u64,
     queries_served: u64,
     last_event: Option<serde_json::Value>,
-    ws_connected: bool,
+}
+
+impl SessionInner {
+    fn configure(&mut self, patch: StreamConfigPatch) -> Result<StreamConfig> {
+        let roi = self.config.roi;
+        self.config.apply_patch(patch)?;
+        if self.config.roi != roi {
+            // The last frame showed a different area, so comparing with it would mean nothing.
+            self.last_encoded_thumb = None;
+            self.last_encoded_rgb = None;
+        }
+        self.last_activity = Instant::now();
+        Ok(self.config.clone())
+    }
+}
+
+/// One WebSocket client. Each has its own flag and signals: when a camera reconnects, the server often
+/// notices the old connection's end only afterwards, and its cleanup must not touch the new one.
+struct Connection {
+    id: u64,
+    /// Cancels this connection's watch and query jobs.
+    cancel: Arc<AtomicBool>,
+    frame_ready: Notify,
+    /// Asks the connection to close, because its session was deleted or the server is stopping.
+    close: Notify,
+}
+
+/// Encoded image bytes as they arrived. Base64 is decoded off the network threads.
+#[derive(Debug, PartialEq)]
+enum FrameData {
+    Binary(Vec<u8>),
+    Base64(String),
+}
+
+impl FrameData {
+    fn into_bytes(self) -> Result<Vec<u8>> {
+        let text = match self {
+            Self::Binary(b) => return Ok(b),
+            Self::Base64(t) => t,
+        };
+        // Accept both plain base64 and `data:image/...;base64,...`.
+        let body = text.split_once(',').map_or(text.as_str(), |(_, b)| b);
+        ensure!(body.len() <= MAX_FRAME_BYTES / 3 * 4 + 1024, "frame exceeds {} MiB limit", MAX_FRAME_BYTES >> 20);
+        let clean: String = body.chars().filter(|c| !c.is_whitespace()).collect();
+        base64::engine::general_purpose::STANDARD.decode(clean).context("invalid base64 frame")
+    }
+}
+
+struct PendingFrame {
+    /// Connection that pushed the frame and gets the results.
+    connection: u64,
+    data: FrameData,
+    ts_s: Option<f64>,
+    force: bool,
+    clear_gen: u64,
 }
 
 pub struct StreamSession {
     pub id: String,
     inner: Mutex<SessionInner>,
-    /// Latest-frame-wins single pending slot: `(bytes, ts_ov, force, clear_gen)`.
-    pending_raw: Mutex<Option<(Vec<u8>, Option<f64>, bool, u64)>>,
-    pending_notify: Notify,
+    /// Latest-frame-wins single pending slot.
+    pending_raw: Mutex<Option<PendingFrame>>,
     /// Serializes GPU encode / watch / query operations on this session cleanly.
     op_lock: Semaphore,
-    cancel_flag: Arc<AtomicBool>,
+    query_slots: Semaphore,
+    connections: Mutex<Vec<Arc<Connection>>>,
+    /// Cancel flags of all jobs running for this session, including those started over HTTP.
+    jobs: Mutex<Vec<Weak<AtomicBool>>>,
 }
 
 impl StreamSession {
@@ -356,10 +437,59 @@ impl StreamSession {
         *self.pending_raw.lock().unwrap() = None;
     }
 
-    fn set_pending_raw(&self, bytes: Vec<u8>, ts_ov: Option<f64>, force: bool) {
-        let gen = self.inner.lock().unwrap().clear_gen;
-        *self.pending_raw.lock().unwrap() = Some((bytes, ts_ov, force, gen));
-        self.pending_notify.notify_one();
+    /// A new cancel flag that is also set when the session is deleted.
+    fn new_cancel_flag(&self) -> Arc<AtomicBool> {
+        let flag = Arc::new(AtomicBool::new(false));
+        let mut jobs = self.jobs.lock().unwrap();
+        jobs.retain(|j| j.strong_count() > 0);
+        jobs.push(Arc::downgrade(&flag));
+        flag
+    }
+
+    fn connect(&self) -> Arc<Connection> {
+        let conn = Arc::new(Connection {
+            id: CONNECTION_SEQ.fetch_add(1, Ordering::Relaxed),
+            cancel: self.new_cancel_flag(),
+            frame_ready: Notify::new(),
+            close: Notify::new(),
+        });
+        self.connections.lock().unwrap().push(Arc::clone(&conn));
+        self.inner.lock().unwrap().last_activity = Instant::now();
+        conn
+    }
+
+    /// Forget `conn` and stop its work. Returns how many connections remain.
+    fn disconnect(&self, conn: &Connection) -> usize {
+        conn.cancel.store(true, Ordering::Relaxed);
+        let remaining = {
+            let mut all = self.connections.lock().unwrap();
+            all.retain(|c| c.id != conn.id);
+            all.len()
+        };
+        self.inner.lock().unwrap().last_activity = Instant::now();
+        remaining
+    }
+
+    /// Stop everything: running jobs and open connections.
+    fn close(&self) {
+        for job in self.jobs.lock().unwrap().iter().filter_map(Weak::upgrade) {
+            job.store(true, Ordering::Relaxed);
+        }
+        for conn in self.connections.lock().unwrap().iter() {
+            conn.close.notify_one();
+        }
+    }
+
+    fn push_frame(&self, conn: &Connection, data: FrameData, ts_s: Option<f64>, force: bool) {
+        let clear_gen = self.inner.lock().unwrap().clear_gen;
+        *self.pending_raw.lock().unwrap() =
+            Some(PendingFrame { connection: conn.id, data, ts_s, force, clear_gen });
+        conn.frame_ready.notify_one();
+    }
+
+    /// The waiting frame, if `conn` pushed it.
+    fn take_frame(&self, conn: &Connection) -> Option<PendingFrame> {
+        self.pending_raw.lock().unwrap().take_if(|f| f.connection == conn.id)
     }
 }
 
@@ -410,15 +540,28 @@ pub struct StreamRegistry {
     /// When unset, endpoints assume trusted local/private network isolation (`127.0.0.1:8080`).
     /// Set `GLIMMER_STREAM_API_KEY` if exposing beyond trusted local harnesses.
     api_key: Option<String>,
+    /// Web pages that may use the endpoints without a key (`GLIMMER_ALLOWED_ORIGINS`, `*` for all).
+    allowed_origins: Vec<String>,
     pub metrics: StreamMetrics,
 }
 
+/// Whether an `Origin` header names a page on this machine. Such pages are the user's own.
+fn is_loopback_origin(origin: &str) -> bool {
+    let Some((_, authority)) = origin.split_once("://") else { return false };
+    let host = match authority.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or(""),
+        None => authority.split(':').next().unwrap_or(""),
+    };
+    host == "localhost" || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
 impl StreamRegistry {
-    pub fn new(max_sessions: usize, api_key: Option<String>) -> Self {
+    pub fn new(max_sessions: usize, api_key: Option<String>, allowed_origins: Vec<String>) -> Self {
         Self {
             sessions: RwLock::new(HashMap::new()),
             max_sessions: max_sessions.clamp(1, 64),
             api_key: api_key.filter(|k| !k.trim().is_empty()),
+            allowed_origins,
             metrics: StreamMetrics::default(),
         }
     }
@@ -428,7 +571,34 @@ impl StreamRegistry {
         self.sessions.read().map(|m| m.len()).unwrap_or(0)
     }
 
-    pub fn check_auth(&self, headers: &HeaderMap, query_token: Option<&str>) -> bool {
+    /// Decide whether a request may use the stream endpoints, or build the refusal.
+    pub fn authorize(&self, headers: &HeaderMap, query_token: Option<&str>) -> std::result::Result<(), Response> {
+        if !self.check_auth(headers, query_token) {
+            return Err(error_response(StatusCode::UNAUTHORIZED, "unauthorized"));
+        }
+        if !self.check_origin(headers) {
+            return Err(error_response(
+                StatusCode::FORBIDDEN,
+                "this web page is not allowed to use vision streams; add its origin to GLIMMER_ALLOWED_ORIGINS",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Browsers let any page open a WebSocket to any address, including this machine, and always send
+    /// the page's `Origin`. Without a key, that header is the only thing that tells a page the user
+    /// happens to visit from their own tools, which don't send one.
+    fn check_origin(&self, headers: &HeaderMap) -> bool {
+        let Some(origin) = headers.get(header::ORIGIN) else { return true };
+        if self.api_key.is_some() {
+            return true; // the caller has just proved it knows the key
+        }
+        let Ok(origin) = origin.to_str() else { return false };
+        let origin = origin.trim_end_matches('/').to_ascii_lowercase();
+        is_loopback_origin(&origin) || self.allowed_origins.iter().any(|a| a == "*" || *a == origin)
+    }
+
+    fn check_auth(&self, headers: &HeaderMap, query_token: Option<&str>) -> bool {
         let Some(ref expected) = self.api_key else {
             return true;
         };
@@ -448,10 +618,10 @@ impl StreamRegistry {
         let now = Instant::now();
         if let Ok(mut map) = self.sessions.write() {
             map.retain(|_, sess| {
-                let st = sess.inner.lock().unwrap();
-                if st.ws_connected {
+                if !sess.connections.lock().unwrap().is_empty() {
                     return true;
                 }
+                let st = sess.inner.lock().unwrap();
                 let ttl = Duration::from_secs(st.config.keep_alive_secs);
                 now.saturating_duration_since(st.last_activity) <= ttl
             });
@@ -463,11 +633,7 @@ impl StreamRegistry {
         self.sessions.read().ok()?.get(id).cloned()
     }
 
-    pub fn get_or_create(
-        &self,
-        requested_id: Option<&str>,
-        ws_connected: bool,
-    ) -> Result<Arc<StreamSession>> {
+    pub fn get_or_create(&self, requested_id: Option<&str>) -> Result<Arc<StreamSession>> {
         self.reap_expired();
         let id = match requested_id {
             Some(s) if !s.is_empty() => {
@@ -479,11 +645,7 @@ impl StreamRegistry {
 
         let mut map = self.sessions.write().unwrap();
         if let Some(existing) = map.get(&id) {
-            let mut st = existing.inner.lock().unwrap();
-            st.last_activity = Instant::now();
-            if ws_connected {
-                st.ws_connected = true;
-            }
+            existing.inner.lock().unwrap().last_activity = Instant::now();
             return Ok(Arc::clone(existing));
         }
 
@@ -513,25 +675,39 @@ impl StreamRegistry {
                 events_emitted: 0,
                 queries_served: 0,
                 last_event: None,
-                ws_connected,
             }),
             pending_raw: Mutex::new(None),
-            pending_notify: Notify::new(),
             op_lock: Semaphore::new(1),
-            cancel_flag: Arc::new(AtomicBool::new(false)),
+            query_slots: Semaphore::new(MAX_QUERIES),
+            connections: Mutex::new(Vec::new()),
+            jobs: Mutex::new(Vec::new()),
         });
         map.insert(id, Arc::clone(&sess));
         Ok(sess)
     }
 
     pub fn remove(&self, id: &str) -> bool {
-        if let Ok(mut map) = self.sessions.write() {
-            if let Some(sess) = map.remove(id) {
-                sess.cancel_flag.store(true, Ordering::Relaxed);
-                return true;
-            }
+        let removed = self.sessions.write().unwrap().remove(id);
+        if let Some(sess) = &removed {
+            sess.close();
         }
-        false
+        removed.is_some()
+    }
+
+    /// Remove `sess` unless it has been replaced or reconnected to in the meantime.
+    fn remove_if_unused(&self, sess: &Arc<StreamSession>) {
+        let mut map = self.sessions.write().unwrap();
+        let current = map.get(&sess.id).is_some_and(|s| Arc::ptr_eq(s, sess));
+        if current && sess.connections.lock().unwrap().is_empty() {
+            map.remove(&sess.id);
+        }
+    }
+
+    /// Close every session (server shutdown).
+    pub fn close_all(&self) {
+        for (_, sess) in self.sessions.write().unwrap().drain() {
+            sess.close();
+        }
     }
 
     pub fn list_summaries(&self) -> Vec<StreamSessionSummary> {
@@ -544,7 +720,7 @@ impl StreamRegistry {
             out.push(StreamSessionSummary {
                 session_id: sess.id.clone(),
                 mode: st.config.mode,
-                ws_connected: st.ws_connected,
+                ws_connected: !sess.connections.lock().unwrap().is_empty(),
                 max_vision_tokens: st.config.max_vision_tokens,
                 temporal_pair: st.config.temporal_pair,
                 max_history_frames: st.config.max_history_frames,
@@ -563,6 +739,10 @@ impl StreamRegistry {
         out.sort_by(|a, b| a.session_id.cmp(&b.session_id));
         out
     }
+}
+
+fn error_response(status: StatusCode, msg: impl std::fmt::Display) -> Response {
+    (status, Json(serde_json::json!({ "error": msg.to_string() }))).into_response()
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -605,19 +785,20 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
 /// Decode JPEG/PNG/WebP/BMP/GIF in-process, apply optional normalized ROI crop,
 /// and build a fast 64x36 RGB thumbnail for `< 1 ms` global + 8x6 tile-grid change detection!
 fn decode_frame_blocking(
-    bytes: Vec<u8>,
+    data: FrameData,
     roi: Option<[f32; 4]>,
     ts_s: f64,
     force: bool,
     seq: u64,
     clear_gen: u64,
 ) -> Result<RawFrame> {
+    let bytes = data.into_bytes()?;
     ensure!(
         !bytes.is_empty() && bytes.len() <= MAX_FRAME_BYTES,
         "frame payload size {} outside 1..={MAX_FRAME_BYTES} bytes",
         bytes.len()
     );
-    let mut img = image::load_from_memory(&bytes).context("failed to decode pushed frame image")?;
+    let mut img = decode_image(&bytes)?;
     ensure!(
         img.width() >= 16 && img.height() >= 16,
         "frame dimensions {}x{} too small",
@@ -716,7 +897,7 @@ fn compute_change_scores(prev: &[u8], curr: &[u8]) -> (f32, f32, f32) {
 
 fn parse_stream_response_format(
     rf: Option<&serde_json::Value>,
-) -> Result<(bool, bool, Option<Arc<SchemaNode>>, Option<String>)> {
+) -> Result<(bool, bool, Option<Arc<CompiledSchema>>, Option<String>)> {
     let Some(rf) = rf else {
         return Ok((false, false, None, None));
     };
@@ -734,7 +915,7 @@ fn parse_stream_response_format(
                 .and_then(|js| js.get("schema"))
                 .or_else(|| rf.get("schema"))
                 .context("json_schema response_format missing schema")?;
-            let node = SchemaNode::try_from_json_schema(schema_obj)?;
+            let node = CompiledSchema::compile(schema_obj)?;
             let req_obj = schema_obj
                 .get("type")
                 .and_then(|t| t.as_str())
@@ -975,14 +1156,19 @@ async fn run_stream_inference(
     let frames_used = frames.len();
     let (messages, pre_encoded_chunks) =
         build_stream_prompt_messages(system_prompt, &frames, instruction, current_ts_s);
+    let format = response_format.cloned();
     let (is_json, req_obj, json_schema, rf_instruction) =
-        parse_stream_response_format(response_format)?;
+        tokio::task::spawn_blocking(move || parse_stream_response_format(format.as_ref()))
+            .await
+            .context("schema compiler worker failed")??;
 
     let started_in_user = effort == "off" || effort == "none";
-    let seed = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(42);
+    // Nanoseconds plus a counter: requests in the same instant still differ.
+    static SEED_SEQ: AtomicU64 = AtomicU64::new(0);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    let seed = now
+        .map_or(42, |d| d.as_nanos() as u64)
+        .wrapping_add(SEED_SEQ.fetch_add(1, Ordering::Relaxed).wrapping_mul(0x9E37_79B9_7F4A_7C15));
     let params = SampleParams {
         temperature: temperature.clamp(0.0, 2.0),
         top_k: if temperature > 0.0 { 64 } else { 1 },
@@ -1015,7 +1201,6 @@ async fn run_stream_inference(
         logit_bias: None,
         json_schema,
         stop_sequences: Vec::new(),
-        is_json_mode: is_json,
         started_in_user,
         pre_encoded_chunks,
         preprocessed_media: Vec::new(),
@@ -1094,14 +1279,16 @@ async fn run_stream_inference(
 }
 
 /// Process a single pushed frame (used by BOTH the WS frame worker and HTTP `POST .../frame`).
+#[allow(clippy::too_many_arguments)]
 async fn process_pushed_frame(
     session: &Arc<StreamSession>,
     scheduler: &SchedulerHandle,
     registry: &StreamRegistry,
-    raw_bytes: Vec<u8>,
+    data: FrameData,
     ts_override: Option<f64>,
     force: bool,
     captured_clear_gen: Option<u64>,
+    cancel: Arc<AtomicBool>,
 ) -> Result<Vec<serde_json::Value>> {
     registry
         .metrics
@@ -1124,7 +1311,7 @@ async fn process_pushed_frame(
     };
 
     let raw = tokio::task::spawn_blocking(move || {
-        decode_frame_blocking(raw_bytes, roi, ts_s, force, frame_seq, clear_gen)
+        decode_frame_blocking(data, roi, ts_s, force, frame_seq, clear_gen)
     })
     .await
     .context("frame decode task panicked")??;
@@ -1175,10 +1362,10 @@ async fn process_pushed_frame(
         Some(t) => now.saturating_duration_since(t).as_millis() as u64 >= min_int,
         None => true,
     };
+    // Only watch mode runs the watch prompt; in memory mode the last encode is what counts.
+    let last_beat = if mode == StreamMode::Watch { last_watch_at.or(last_enc_at) } else { last_enc_at };
     let heartbeat_due = heartbeat > 0
-        && last_watch_at
-            .map(|t| now.saturating_duration_since(t).as_millis() as u64 >= heartbeat)
-            .unwrap_or(false);
+        && last_beat.is_some_and(|t| now.saturating_duration_since(t).as_millis() as u64 >= heartbeat);
 
     let should_encode = raw.force
         || !has_hist
@@ -1240,7 +1427,6 @@ async fn process_pushed_frame(
     })];
 
     if cfg_snapshot.mode == StreamMode::Watch {
-        let cancel = Arc::clone(&session.cancel_flag);
         let inf = run_stream_inference(
             session,
             scheduler,
@@ -1300,17 +1486,24 @@ async fn execute_stream_query(
     registry: &StreamRegistry,
     q: StreamQueryRequest,
     delta_tx: Option<mpsc::UnboundedSender<StreamDelta>>,
+    cancel: Arc<AtomicBool>,
 ) -> Result<StreamInferOutput> {
+    let _slot = session
+        .query_slots
+        .try_acquire()
+        .map_err(|_| anyhow::anyhow!("too many queries are waiting on this stream (limit {MAX_QUERIES})"))?;
     let _permit = session
         .op_lock
         .acquire()
         .await
         .map_err(|_| anyhow::anyhow!("session closed"))?;
 
+    ensure!(!cancel.load(Ordering::Relaxed), "query cancelled");
+
     // 1. If a newer unencoded frame is sitting in `pending_raw` or `latest_unencoded`, encode it first!
     let mut encode_ms = 0.0;
-    let pending_bytes = session.pending_raw.lock().unwrap().take();
-    if let Some((raw_bytes, ts_ov, _, p_gen)) = pending_bytes {
+    let waiting = session.pending_raw.lock().unwrap().take();
+    if let Some(PendingFrame { data, ts_s: ts_ov, clear_gen: p_gen, .. }) = waiting {
         let maybe_meta = {
             let mut st = session.inner.lock().unwrap();
             if st.clear_gen != p_gen {
@@ -1328,7 +1521,7 @@ async fn execute_stream_query(
         };
         if let Some((roi, ts_s, seq, cg)) = maybe_meta {
             let raw = tokio::task::spawn_blocking(move || {
-                decode_frame_blocking(raw_bytes, roi, ts_s, true, seq, cg)
+                decode_frame_blocking(data, roi, ts_s, true, seq, cg)
             })
             .await
             .context("query frame decode panicked")??;
@@ -1389,7 +1582,6 @@ async fn execute_stream_query(
     let max_tokens = q.max_tokens.unwrap_or(cfg.max_tokens);
     let temperature = q.temperature.unwrap_or(cfg.temperature);
     let effort = q.reasoning_effort.unwrap_or(cfg.reasoning_effort);
-    let cancel = Arc::new(AtomicBool::new(false));
 
     let out = run_stream_inference(
         session,
@@ -1450,33 +1642,106 @@ pub async fn ws_vision_stream(
     headers: HeaderMap,
     Query(params): Query<WsStreamParams>,
 ) -> Response {
-    if !state
-        .streams
-        .check_auth(&headers, params.token.as_deref())
-    {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(serde_json::json!({"error": "unauthorized vision stream"})),
-        )
-            .into_response();
+    if let Err(refused) = state.streams.authorize(&headers, params.token.as_deref()) {
+        return refused;
     }
-
-    let session = match state
-        .streams
-        .get_or_create(params.session_id.as_deref(), true)
-    {
+    let session = match state.streams.get_or_create(params.session_id.as_deref()) {
         Ok(s) => s,
-        Err(e) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({"error": e.to_string()})),
-            )
-                .into_response();
-        }
+        Err(e) => return error_response(StatusCode::BAD_REQUEST, e),
     };
 
-    ws.max_message_size(MAX_FRAME_BYTES + 64 * 1024)
+    // Room for a frame of the maximum size sent as base64.
+    ws.max_message_size(MAX_FRAME_BYTES / 3 * 4 + 64 * 1024)
         .on_upgrade(move |socket| handle_ws_socket(socket, state, session))
+}
+
+/// Encode frames from `conn` as they arrive, skipping to the newest if the GPU falls behind.
+async fn frame_worker(
+    state: Arc<crate::AppState>,
+    session: Arc<StreamSession>,
+    conn: Arc<Connection>,
+    out: mpsc::Sender<serde_json::Value>,
+) {
+    loop {
+        conn.frame_ready.notified().await;
+        while let Some(frame) = session.take_frame(&conn) {
+            let result = process_pushed_frame(
+                &session,
+                &state.scheduler,
+                &state.streams,
+                frame.data,
+                frame.ts_s,
+                frame.force,
+                Some(frame.clear_gen),
+                Arc::clone(&conn.cancel),
+            )
+            .await;
+            let messages = result.unwrap_or_else(|e| vec![error_message(&session, None, &e)]);
+            for m in messages {
+                if out.send(m).await.is_err() {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// Run one query and send its result, and its text as it is generated if the client asked for that.
+async fn run_ws_query(
+    state: Arc<crate::AppState>,
+    session: Arc<StreamSession>,
+    conn: Arc<Connection>,
+    out: mpsc::Sender<serde_json::Value>,
+    q: StreamQueryRequest,
+) {
+    let id = q.id.clone();
+    let (delta_tx, mut deltas) = mpsc::unbounded_channel::<StreamDelta>();
+    let delta_tx = q.stream.then_some(delta_tx);
+    let forward = async {
+        while let Some(d) = deltas.recv().await {
+            let (field, text) = match d {
+                StreamDelta::Content(c) => ("content", c),
+                StreamDelta::Reasoning(r) => ("reasoning_content", r),
+                StreamDelta::ToolCall { .. } => continue,
+            };
+            let mut msg = serde_json::json!({ "type": "query_delta", "id": id, "session_id": session.id });
+            msg[field] = text.into();
+            let _ = out.send(msg).await;
+        }
+    };
+    let query = execute_stream_query(
+        &session,
+        &state.scheduler,
+        &state.streams,
+        q,
+        delta_tx,
+        Arc::clone(&conn.cancel),
+    );
+    // Both run to the end, so every piece of text is sent before the result.
+    let (result, ()) = tokio::join!(query, forward);
+    let msg = match result {
+        Ok(res) => serde_json::json!({
+            "type": "query_result",
+            "id": id,
+            "session_id": session.id,
+            "content": res.content,
+            "reasoning_content": res.reasoning_content,
+            "json": res.json,
+            "tool_calls": res.tool_calls,
+            "frames_used": res.frames_used,
+            "timings": res.timings
+        }),
+        Err(e) => error_message(&session, id.as_deref(), &e),
+    };
+    let _ = out.send(msg).await;
+}
+
+fn error_message(session: &StreamSession, id: Option<&str>, e: &anyhow::Error) -> serde_json::Value {
+    let mut msg = serde_json::json!({ "type": "error", "session_id": session.id, "message": e.to_string() });
+    if let Some(id) = id {
+        msg["id"] = id.into();
+    }
+    msg
 }
 
 async fn handle_ws_socket(
@@ -1484,274 +1749,115 @@ async fn handle_ws_socket(
     state: Arc<crate::AppState>,
     session: Arc<StreamSession>,
 ) {
-    session.cancel_flag.store(false, Ordering::Relaxed);
+    let conn = session.connect();
     let (mut ws_tx, mut ws_rx) = socket.split();
-    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<serde_json::Value>();
+    let (out_tx, mut out_rx) = mpsc::channel::<serde_json::Value>(OUTGOING_QUEUE);
 
-    // Send initial ready handshake
-    {
-        let cfg = session.inner.lock().unwrap().config.clone();
-        let _ = out_tx.send(serde_json::json!({
-            "type": "ready",
-            "session_id": session.id,
-            "config": cfg
-        }));
-    }
+    let config = session.inner.lock().unwrap().config.clone();
+    let ready = serde_json::json!({ "type": "ready", "session_id": session.id, "config": config });
+    let _ = out_tx.send(ready).await;
 
     // Writer task: serializes JSON server messages onto WebSocket
-    let writer = tokio::spawn(async move {
+    let mut writer = tokio::spawn(async move {
         while let Some(val) = out_rx.recv().await {
-            if let Ok(txt) = serde_json::to_string(&val) {
-                if ws_tx.send(Message::Text(txt.into())).await.is_err() {
-                    break;
-                }
-            }
-        }
-    });
-
-    // Latest-frame-wins worker task: never builds lag queue under fast frame push!
-    let worker_sess = Arc::clone(&session);
-    let worker_state = Arc::clone(&state);
-    let worker_out = out_tx.clone();
-    let worker_stop = Arc::new(AtomicBool::new(false));
-    let worker_stop_bg = Arc::clone(&worker_stop);
-    let worker = tokio::spawn(async move {
-        loop {
-            worker_sess.pending_notify.notified().await;
-            if worker_stop_bg.load(Ordering::Relaxed) {
+            let sent = tokio::time::timeout(SEND_TIMEOUT, ws_tx.send(Message::Text(val.to_string().into()))).await;
+            if !matches!(sent, Ok(Ok(()))) {
                 break;
             }
-            loop {
-                let next = worker_sess.pending_raw.lock().unwrap().take();
-                let Some((bytes, ts_ov, force, p_gen)) = next else {
-                    break;
-                };
-                if worker_stop_bg.load(Ordering::Relaxed) {
-                    break;
-                }
-                match process_pushed_frame(
-                    &worker_sess,
-                    &worker_state.scheduler,
-                    &worker_state.streams,
-                    bytes,
-                    ts_ov,
-                    force,
-                    Some(p_gen),
-                )
-                .await
-                {
-                    Ok(msgs) => {
-                        for m in msgs {
-                            let _ = worker_out.send(m);
-                        }
-                    }
-                    Err(e) => {
-                        let _ = worker_out.send(serde_json::json!({
-                            "type": "error",
-                            "session_id": worker_sess.id,
-                            "message": e.to_string()
-                        }));
-                    }
-                }
-            }
         }
     });
+    let worker = tokio::spawn(frame_worker(
+        Arc::clone(&state),
+        Arc::clone(&session),
+        Arc::clone(&conn),
+        out_tx.clone(),
+    ));
+    let mut queries = tokio::task::JoinSet::new();
 
     // Reader loop: handles Binary frames + JSON control/query messages
-    while let Some(Ok(msg)) = ws_rx.next().await {
-        match msg {
+    loop {
+        let msg = tokio::select! {
+            m = ws_rx.next() => match m {
+                Some(Ok(m)) => m,
+                _ => break,
+            },
+            () = conn.close.notified() => break,
+            () = out_tx.closed() => break,
+            Some(_) = queries.join_next(), if !queries.is_empty() => continue,
+        };
+        let reply = match msg {
             Message::Binary(bin) => {
-                if bin.len() > MAX_FRAME_BYTES {
-                    let _ = out_tx.send(serde_json::json!({
-                        "type": "error",
-                        "message": format!("frame exceeds {} MiB limit", MAX_FRAME_BYTES / (1024 * 1024))
-                    }));
+                if bin.len() <= MAX_FRAME_BYTES {
+                    session.push_frame(&conn, FrameData::Binary(bin.to_vec()), None, false);
                     continue;
                 }
-                session.set_pending_raw(bin.to_vec(), None, false);
+                error_message(
+                    &session,
+                    None,
+                    &anyhow::anyhow!("frame exceeds {} MiB limit", MAX_FRAME_BYTES >> 20),
+                )
             }
-            Message::Text(txt) => {
-                match serde_json::from_str::<WsClientMsg>(&txt) {
-                    Ok(WsClientMsg::Config(patch)) => {
-                        let res = {
-                            let mut st = session.inner.lock().unwrap();
-                            match st.config.apply_patch(patch) {
-                                Ok(()) => {
-                                    st.last_activity = Instant::now();
-                                    Ok(st.config.clone())
-                                }
-                                Err(e) => Err(e),
-                            }
-                        };
-                        match res {
-                            Ok(cfg) => {
-                                let _ = out_tx.send(serde_json::json!({
-                                    "type": "config_ack",
-                                    "session_id": session.id,
-                                    "config": cfg
-                                }));
-                            }
-                            Err(e) => {
-                                let _ = out_tx.send(serde_json::json!({
-                                    "type": "error",
-                                    "session_id": session.id,
-                                    "message": e.to_string()
-                                }));
-                            }
-                        }
-                    }
-                    Ok(WsClientMsg::Frame {
-                        image_base64,
-                        ts_s,
-                        force,
-                    }) => {
-                        let stripped = image_base64
-                            .split_once(',')
-                            .map(|(_, b)| b)
-                            .unwrap_or(&image_base64);
-                        let cleaned: String =
-                            stripped.chars().filter(|c| !c.is_whitespace()).collect();
-                        match base64::engine::general_purpose::STANDARD.decode(cleaned) {
-                            Ok(bytes) if bytes.len() <= MAX_FRAME_BYTES => {
-                                session.set_pending_raw(bytes, ts_s, force);
-                            }
-                            Ok(_) => {
-                                let _ = out_tx.send(serde_json::json!({
-                                    "type": "error",
-                                    "message": "decoded frame exceeds 16 MiB limit"
-                                }));
-                            }
-                            Err(e) => {
-                                let _ = out_tx.send(serde_json::json!({
-                                    "type": "error",
-                                    "message": format!("invalid base64 frame: {e}")
-                                }));
-                            }
-                        }
-                    }
-                    Ok(WsClientMsg::Query(q)) => {
-                        let q_id = q.id.clone();
-                        let want_stream = q.stream;
-                        let q_sess = Arc::clone(&session);
-                        let q_state = Arc::clone(&state);
-                        let q_out = out_tx.clone();
-                        tokio::spawn(async move {
-                            let delta_tx = if want_stream {
-                                let (dtx, mut drx) = mpsc::unbounded_channel::<StreamDelta>();
-                                let d_out = q_out.clone();
-                                let d_id = q_id.clone();
-                                let sid = q_sess.id.clone();
-                                tokio::spawn(async move {
-                                    while let Some(d) = drx.recv().await {
-                                        let msg = match d {
-                                            StreamDelta::Content(c) => serde_json::json!({
-                                                "type": "query_delta",
-                                                "id": d_id,
-                                                "session_id": sid,
-                                                "content": c
-                                            }),
-                                            StreamDelta::Reasoning(r) => serde_json::json!({
-                                                "type": "query_delta",
-                                                "id": d_id,
-                                                "session_id": sid,
-                                                "reasoning_content": r
-                                            }),
-                                            StreamDelta::ToolCall { .. } => continue,
-                                        };
-                                        let _ = d_out.send(msg);
-                                    }
-                                });
-                                Some(dtx)
-                            } else {
-                                None
-                            };
-                            match execute_stream_query(
-                                &q_sess,
-                                &q_state.scheduler,
-                                &q_state.streams,
-                                q,
-                                delta_tx,
-                            )
-                            .await
-                            {
-                                Ok(res) => {
-                                    let _ = q_out.send(serde_json::json!({
-                                        "type": "query_result",
-                                        "id": q_id,
-                                        "session_id": q_sess.id,
-                                        "content": res.content,
-                                        "reasoning_content": res.reasoning_content,
-                                        "json": res.json,
-                                        "tool_calls": res.tool_calls,
-                                        "frames_used": res.frames_used,
-                                        "timings": res.timings
-                                    }));
-                                }
-                                Err(e) => {
-                                    let _ = q_out.send(serde_json::json!({
-                                        "type": "error",
-                                        "id": q_id,
-                                        "session_id": q_sess.id,
-                                        "message": e.to_string()
-                                    }));
-                                }
-                            }
-                        });
-                    }
-                    Ok(WsClientMsg::Clear) => {
-                        session.clear_history();
-                        let _ = out_tx.send(serde_json::json!({
-                            "type": "cleared",
-                            "session_id": session.id
-                        }));
-                    }
-                    Ok(WsClientMsg::Ping) => {
-                        let _ = out_tx.send(serde_json::json!({
-                            "type": "pong",
-                            "session_id": session.id
-                        }));
-                    }
-                    Err(e) => {
-                        let _ = out_tx.send(serde_json::json!({
-                            "type": "error",
-                            "message": format!("invalid ws message: {e}")
-                        }));
+            Message::Text(txt) => match serde_json::from_str::<WsClientMsg>(&txt) {
+                Ok(WsClientMsg::Config(patch)) => {
+                    let res = session.inner.lock().unwrap().configure(patch);
+                    match res {
+                        Ok(cfg) => serde_json::json!({
+                            "type": "config_ack",
+                            "session_id": session.id,
+                            "config": cfg
+                        }),
+                        Err(e) => error_message(&session, None, &e),
                     }
                 }
-            }
+                Ok(WsClientMsg::Frame { image_base64, ts_s, force }) => {
+                    session.push_frame(&conn, FrameData::Base64(image_base64), ts_s, force);
+                    continue;
+                }
+                Ok(WsClientMsg::Query(q)) => {
+                    queries.spawn(run_ws_query(
+                        Arc::clone(&state),
+                        Arc::clone(&session),
+                        Arc::clone(&conn),
+                        out_tx.clone(),
+                        q,
+                    ));
+                    continue;
+                }
+                Ok(WsClientMsg::Clear) => {
+                    session.clear_history();
+                    serde_json::json!({ "type": "cleared", "session_id": session.id })
+                }
+                Ok(WsClientMsg::Ping) => serde_json::json!({ "type": "pong", "session_id": session.id }),
+                Err(e) => error_message(&session, None, &anyhow::anyhow!("invalid ws message: {e}")),
+            },
             Message::Close(_) => break,
-            Message::Ping(_) | Message::Pong(_) => {}
+            Message::Ping(_) | Message::Pong(_) => continue,
+        };
+        if out_tx.send(reply).await.is_err() {
+            break;
         }
     }
 
-    // Clean disconnect: stop worker, cancel in-flight watch job, respect keep_alive_secs
-    worker_stop.store(true, Ordering::Relaxed);
-    session.cancel_flag.store(true, Ordering::Relaxed);
-    session.pending_notify.notify_one();
-    let keep_alive = {
-        let mut st = session.inner.lock().unwrap();
-        st.ws_connected = false;
-        st.last_activity = Instant::now();
-        st.config.keep_alive_secs
-    };
-    if keep_alive == 0 {
-        state.streams.remove(&session.id);
+    // Stop only what belongs to this connection; another one may already be using the session.
+    let remaining = session.disconnect(&conn);
+    queries.shutdown().await;
+    worker.abort();
+    let _ = worker.await;
+    if remaining == 0 && session.inner.lock().unwrap().config.keep_alive_secs == 0 {
+        state.streams.remove_if_unused(&session);
     }
     drop(out_tx);
-    let _ = worker.await;
-    let _ = writer.await;
+    if tokio::time::timeout(Duration::from_secs(2), &mut writer).await.is_err() {
+        writer.abort();
+    }
 }
 
 pub async fn http_list_vision_streams(
     State(state): State<Arc<crate::AppState>>,
     headers: HeaderMap,
 ) -> Response {
-    if !state.streams.check_auth(&headers, None) {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(serde_json::json!({"error": "unauthorized"})),
-        )
-            .into_response();
+    if let Err(refused) = state.streams.authorize(&headers, None) {
+        return refused;
     }
     let sessions = state.streams.list_summaries();
     Json(serde_json::json!({
@@ -1776,82 +1882,49 @@ pub async fn http_push_vision_frame(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if !state.streams.check_auth(&headers, None) {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(serde_json::json!({"error": "unauthorized"})),
-        )
-            .into_response();
+    if let Err(refused) = state.streams.authorize(&headers, None) {
+        return refused;
     }
-    let session = match state.streams.get_or_create(Some(&session_id), false) {
+    let session = match state.streams.get_or_create(Some(&session_id)) {
         Ok(s) => s,
-        Err(e) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({"error": e.to_string()})),
-            )
-                .into_response();
-        }
+        Err(e) => return error_response(StatusCode::BAD_REQUEST, e),
     };
-    session.cancel_flag.store(false, Ordering::Relaxed);
+    let cancel = session.new_cancel_flag();
+    let _cancel_on_disconnect = CancelOnDrop::new(Arc::clone(&cancel));
 
     let ct = headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    let (raw_bytes, ts_ov, force) = if ct.contains("application/json") {
+    let (data, ts_ov, force) = if ct.contains("application/json") {
         let parsed: HttpPushFrameJson = match serde_json::from_slice(&body) {
             Ok(p) => p,
-            Err(e) => {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(serde_json::json!({"error": format!("invalid json frame body: {e}")})),
-                )
-                    .into_response();
-            }
+            Err(e) => return error_response(StatusCode::BAD_REQUEST, format!("invalid json frame body: {e}")),
         };
         if let Some(patch) = parsed.config {
-            if let Err(e) = session.inner.lock().unwrap().config.apply_patch(patch) {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(serde_json::json!({"error": e.to_string()})),
-                )
-                    .into_response();
+            if let Err(e) = session.inner.lock().unwrap().configure(patch) {
+                return error_response(StatusCode::BAD_REQUEST, e);
             }
         }
-        let stripped = parsed
-            .image_base64
-            .split_once(',')
-            .map(|(_, b)| b)
-            .unwrap_or(&parsed.image_base64);
-        let cleaned: String = stripped.chars().filter(|c| !c.is_whitespace()).collect();
-        match base64::engine::general_purpose::STANDARD.decode(cleaned) {
-            Ok(b) => (b, parsed.ts_s, parsed.force),
-            Err(e) => {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(serde_json::json!({"error": format!("invalid base64: {e}")})),
-                )
-                    .into_response();
-            }
-        }
+        (FrameData::Base64(parsed.image_base64), parsed.ts_s, parsed.force)
     } else {
         // Raw binary JPEG/PNG/WebP push!
         let force_hdr = headers
             .get("x-glimmer-force")
             .and_then(|v| v.to_str().ok())
             .is_some_and(|s| s == "1" || s.eq_ignore_ascii_case("true"));
-        (body.to_vec(), None, force_hdr)
+        (FrameData::Binary(body.to_vec()), None, force_hdr)
     };
 
     match process_pushed_frame(
         &session,
         &state.scheduler,
         &state.streams,
-        raw_bytes,
+        data,
         ts_ov,
         force,
         None,
+        cancel,
     )
     .await
     {
@@ -1860,11 +1933,7 @@ pub async fn http_push_vision_frame(
             "messages": messages
         }))
         .into_response(),
-        Err(e) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response(),
+        Err(e) => error_response(StatusCode::BAD_REQUEST, e),
     }
 }
 
@@ -1874,21 +1943,15 @@ pub async fn http_query_vision_stream(
     headers: HeaderMap,
     Json(req): Json<StreamQueryRequest>,
 ) -> Response {
-    if !state.streams.check_auth(&headers, None) {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(serde_json::json!({"error": "unauthorized"})),
-        )
-            .into_response();
+    if let Err(refused) = state.streams.authorize(&headers, None) {
+        return refused;
     }
     let Some(session) = state.streams.get(&session_id) else {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"error": format!("vision stream session '{session_id}' not found")})),
-        )
-            .into_response();
+        return error_response(StatusCode::NOT_FOUND, format!("vision stream session '{session_id}' not found"));
     };
-    match execute_stream_query(&session, &state.scheduler, &state.streams, req, None).await {
+    let cancel = session.new_cancel_flag();
+    let _cancel_on_disconnect = CancelOnDrop::new(Arc::clone(&cancel));
+    match execute_stream_query(&session, &state.scheduler, &state.streams, req, None, cancel).await {
         Ok(res) => Json(serde_json::json!({
             "session_id": session.id,
             "content": res.content,
@@ -1899,11 +1962,7 @@ pub async fn http_query_vision_stream(
             "timings": res.timings
         }))
         .into_response(),
-        Err(e) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response(),
+        Err(e) => error_response(StatusCode::BAD_REQUEST, e),
     }
 }
 
@@ -1913,34 +1972,17 @@ pub async fn http_config_vision_stream(
     headers: HeaderMap,
     Json(patch): Json<StreamConfigPatch>,
 ) -> Response {
-    if !state.streams.check_auth(&headers, None) {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(serde_json::json!({"error": "unauthorized"})),
-        )
-            .into_response();
+    if let Err(refused) = state.streams.authorize(&headers, None) {
+        return refused;
     }
-    let session = match state.streams.get_or_create(Some(&session_id), false) {
+    let session = match state.streams.get_or_create(Some(&session_id)) {
         Ok(s) => s,
-        Err(e) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({"error": e.to_string()})),
-            )
-                .into_response();
-        }
+        Err(e) => return error_response(StatusCode::BAD_REQUEST, e),
     };
-    let cfg = {
-        let mut st = session.inner.lock().unwrap();
-        if let Err(e) = st.config.apply_patch(patch) {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({"error": e.to_string()})),
-            )
-                .into_response();
-        }
-        st.last_activity = Instant::now();
-        st.config.clone()
+    let res = session.inner.lock().unwrap().configure(patch);
+    let cfg = match res {
+        Ok(cfg) => cfg,
+        Err(e) => return error_response(StatusCode::BAD_REQUEST, e),
     };
     Json(serde_json::json!({
         "session_id": session.id,
@@ -1954,12 +1996,8 @@ pub async fn http_delete_vision_stream(
     Path(session_id): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    if !state.streams.check_auth(&headers, None) {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(serde_json::json!({"error": "unauthorized"})),
-        )
-            .into_response();
+    if let Err(refused) = state.streams.authorize(&headers, None) {
+        return refused;
     }
     let removed = state.streams.remove(&session_id);
     Json(serde_json::json!({
@@ -2008,12 +2046,17 @@ mod tests {
         }
     }
 
+    fn registry(key: Option<&str>, origins: &[&str]) -> StreamRegistry {
+        StreamRegistry::new(4, key.map(String::from), origins.iter().map(|o| o.to_string()).collect())
+    }
+
     #[test]
     fn clear_history_bumps_generation_and_clears_pending() {
-        let reg = StreamRegistry::new(4, None);
-        let sess = reg.get_or_create(Some("cam1"), true).unwrap();
+        let reg = registry(None, &[]);
+        let sess = reg.get_or_create(Some("cam1")).unwrap();
+        let conn = sess.connect();
         let gen0 = sess.inner.lock().unwrap().clear_gen;
-        sess.set_pending_raw(vec![1, 2, 3], Some(1.0), true);
+        sess.push_frame(&conn, FrameData::Binary(vec![1, 2, 3]), Some(1.0), true);
         assert!(sess.pending_raw.lock().unwrap().is_some());
 
         sess.clear_history();
@@ -2021,5 +2064,112 @@ mod tests {
         assert!(sess.pending_raw.lock().unwrap().is_none());
         assert!(sess.inner.lock().unwrap().history.is_empty());
         assert!(sess.inner.lock().unwrap().latest_unencoded.is_none());
+    }
+
+    #[test]
+    fn web_pages_need_a_known_origin_but_tools_do_not() {
+        let with = |origin: Option<&str>| {
+            let mut h = HeaderMap::new();
+            if let Some(o) = origin {
+                h.insert(header::ORIGIN, o.parse().unwrap());
+            }
+            h
+        };
+        let reg = registry(None, &["https://cam.example.com"]);
+        assert!(reg.authorize(&with(None), None).is_ok(), "tools send no Origin");
+        for ok in [
+            "http://localhost:3000", "http://127.0.0.1", "http://[::1]:5173", "https://cam.example.com",
+            "https://CAM.example.com/",
+        ] {
+            assert!(reg.authorize(&with(Some(ok)), None).is_ok(), "{ok}");
+        }
+        for bad in [
+            "https://evil.example", "null", "http://localhost.evil.example", "http://127.0.0.1.evil.example",
+            "https://cam.example.com.evil.example", "http://192.168.1.5:8080", "file://", "",
+        ] {
+            assert!(reg.authorize(&with(Some(bad)), None).is_err(), "{bad}");
+        }
+        assert!(registry(None, &["*"]).authorize(&with(Some("https://evil.example")), None).is_ok());
+        // With a key configured, the key decides.
+        let keyed = registry(Some("k"), &[]);
+        assert!(keyed.authorize(&with(Some("https://evil.example")), None).is_err());
+        assert!(keyed.authorize(&with(Some("https://my.app")), Some("k")).is_ok());
+    }
+
+    #[test]
+    fn an_old_connection_closing_late_does_not_disturb_the_new_one() {
+        let reg = registry(None, &[]);
+        let sess = reg.get_or_create(Some("cam")).unwrap();
+        sess.inner.lock().unwrap().config.keep_alive_secs = 0;
+        let old = sess.connect();
+        let new = sess.connect();
+        sess.push_frame(&new, FrameData::Binary(vec![1]), None, false);
+        assert!(sess.take_frame(&old).is_none(), "a frame belongs to the connection that sent it");
+
+        assert_eq!(sess.disconnect(&old), 1);
+        reg.remove_if_unused(&sess);
+        assert!(old.cancel.load(Ordering::Relaxed));
+        assert!(!new.cancel.load(Ordering::Relaxed), "the new connection must keep working");
+        assert!(sess.take_frame(&new).is_some());
+        assert!(Arc::ptr_eq(&reg.get("cam").unwrap(), &sess), "a session in use must not be deleted");
+
+        assert_eq!(sess.disconnect(&new), 0);
+        reg.remove_if_unused(&sess);
+        assert!(reg.get("cam").is_none());
+    }
+
+    #[test]
+    fn deleting_a_session_cancels_all_of_its_work() {
+        let reg = registry(None, &[]);
+        let sess = reg.get_or_create(Some("cam")).unwrap();
+        let conn = sess.connect();
+        let http_job = sess.new_cancel_flag();
+        assert!(reg.remove("cam"));
+        assert!(conn.cancel.load(Ordering::Relaxed) && http_job.load(Ordering::Relaxed));
+        assert!(!reg.remove("cam"));
+    }
+
+    #[test]
+    fn null_clears_a_setting_and_missing_keeps_it() {
+        let patch = |text: &str| match serde_json::from_str::<WsClientMsg>(text).unwrap() {
+            WsClientMsg::Config(p) => p,
+            other => panic!("{other:?}"),
+        };
+        let mut cfg = StreamConfig::default();
+        cfg.apply_patch(patch(r#"{"type":"config","roi":[0.1,0.1,0.5,0.5],"tools":[]}"#)).unwrap();
+        assert!(cfg.roi.is_some() && cfg.tools.is_some() && cfg.response_format.is_some());
+        cfg.apply_patch(patch(r#"{"type":"config","max_tokens":99}"#)).unwrap();
+        assert!(cfg.roi.is_some() && cfg.tools.is_some() && cfg.response_format.is_some());
+        cfg.apply_patch(patch(r#"{"type":"config","roi":null,"tools":null,"response_format":null}"#)).unwrap();
+        assert!(cfg.roi.is_none() && cfg.tools.is_none() && cfg.response_format.is_none());
+        let bad = r##"{"type":"config","response_format":{"type":"json_schema","schema":{"$ref":"#"}}}"##;
+        assert!(cfg.apply_patch(patch(bad)).is_err(), "a bad schema is reported when it is set");
+    }
+
+    #[test]
+    fn changing_the_region_forgets_the_old_thumbnail() {
+        let reg = registry(None, &[]);
+        let sess = reg.get_or_create(Some("cam")).unwrap();
+        let mut st = sess.inner.lock().unwrap();
+        st.last_encoded_thumb = Some(vec![0; 3]);
+        st.configure(StreamConfigPatch { max_tokens: Some(99), ..Default::default() }).unwrap();
+        assert!(st.last_encoded_thumb.is_some());
+        st.configure(StreamConfigPatch { roi: Some(Some([0.0, 0.0, 0.5, 0.5])), ..Default::default() }).unwrap();
+        assert!(st.last_encoded_thumb.is_none());
+    }
+
+    #[test]
+    fn frames_are_decoded_from_both_encodings() {
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbImage::new(32, 32).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let b64 = base64::engine::general_purpose::STANDARD.encode(png.get_ref());
+        for data in [
+            FrameData::Binary(png.get_ref().clone()),
+            FrameData::Base64(b64.clone()),
+            FrameData::Base64(format!("data:image/png;base64,{b64}")),
+        ] {
+            assert_eq!(decode_frame_blocking(data, None, 0.0, false, 1, 0).unwrap().width, 32);
+        }
+        assert!(decode_frame_blocking(FrameData::Base64("###".into()), None, 0.0, false, 1, 0).is_err());
     }
 }

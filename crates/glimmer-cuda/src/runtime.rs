@@ -276,6 +276,21 @@ impl GpuBuf {
     }
 }
 
+impl GpuBuf {
+    /// Address `byte_off` bytes into the buffer. An offset past its end is an error here rather than a
+    /// write into someone else's memory on the GPU. The end itself is allowed, for empty ranges.
+    pub fn at(&self, byte_off: usize) -> Result<*mut u8> {
+        offset_ptr(self.ptr, self.bytes, byte_off)
+    }
+}
+
+fn offset_ptr(base: *mut c_void, len: usize, byte_off: usize) -> Result<*mut u8> {
+    if byte_off > len {
+        bail!("buffer offset {byte_off} is outside a buffer of {len} bytes");
+    }
+    Ok((base as *mut u8).wrapping_add(byte_off))
+}
+
 impl Drop for GpuBuf {
     fn drop(&mut self) {
         if !self.ptr.is_null() {
@@ -312,10 +327,19 @@ impl PinnedHostBuf {
     pub fn as_ptr(&self) -> *const c_void { self.ptr }
     pub fn as_mut_ptr(&self) -> *mut c_void { self.ptr }
     pub fn len_bytes(&self) -> usize { self.bytes }
+    pub fn at(&self, byte_off: usize) -> Result<*mut u8> {
+        offset_ptr(self.ptr, self.bytes, byte_off)
+    }
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        if self.ptr.is_null() {
+            return &mut []; // a slice may not point at null, even an empty one
+        }
         unsafe { std::slice::from_raw_parts_mut(self.ptr as *mut u8, self.bytes) }
     }
     pub fn as_f32_mut_slice(&mut self) -> &mut [f32] {
+        if self.ptr.is_null() {
+            return &mut [];
+        }
         unsafe { std::slice::from_raw_parts_mut(self.ptr as *mut f32, self.bytes / 4) }
     }
 }
@@ -427,9 +451,11 @@ impl CudaGraphExec {
         let res = f();
         let mut exec = ptr::null_mut();
         let end_rc = unsafe { ffi::glimmer_graph_end_capture(stream.ptr, &mut exec) };
+        // Take ownership before looking at errors, so that a half-recorded graph is freed.
+        let graph = Self { ptr: exec };
         res?;
         check(end_rc, "cudaStreamEndCapture")?;
-        Ok(Self { ptr: exec })
+        Ok(graph)
     }
 
     pub fn launch(&self, stream: &CudaStream) -> Result<()> {
@@ -631,8 +657,8 @@ pub fn rt_exl3_linear_ks_off(
                 stream.ptr, cublas.ptr,
                 x.as_f32_ptr(), suh.as_ptr(), svh.as_ptr(), trellis.as_ptr(), aux_ptr, y.as_f32_mut_ptr(),
                 next_suh_ptr, next_xr_ptr,
-                (ws_xr.as_mut_ptr() as *mut u8).add(ws_xr_off) as *mut c_void,
-                (ws_z.as_mut_ptr() as *mut u8).add(ws_z_off) as *mut f32,
+                ws_xr.at(ws_xr_off)? as *mut c_void,
+                ws_z.at(ws_z_off)? as *mut f32,
                 ws_xr_tmp.as_f32_mut_ptr(),
                 ws_xi8.as_mut_ptr() as *mut i8, ws_wtmp.as_mut_ptr(),
                 ws_sx.as_f32_mut_ptr(), ws_ci32.as_mut_ptr() as *mut i32,
@@ -755,6 +781,11 @@ pub fn rt_q6k_linear(
     x: &GpuBuf, w_q6k: &GpuBuf, y: &GpuBuf, ws_w16: &GpuBuf, ws_x16: &GpuBuf,
     m: i32, k: i32, n: i32,
 ) -> Result<()> {
+    // Above 16 rows the kernel first expands the whole matrix to FP16 in `ws_w16`.
+    let expanded = k as usize * n as usize * 2;
+    if m > 16 && expanded > ws_w16.len_bytes() {
+        bail!("rt_q6k_linear: {m} rows need {expanded} bytes of scratch, but only {} are available", ws_w16.len_bytes());
+    }
     check(
         unsafe {
             ffi::glimmer_rt_q6k_linear(
@@ -837,34 +868,13 @@ pub fn rt_swa_attn_slot(
         unsafe {
             ffi::glimmer_rt_swa_attn(
                 stream.ptr, q.as_f32_ptr(), k.as_f32_ptr(), v.as_f32_ptr(),
-                (k_pool.as_mut_ptr() as *mut u8).add(slot_byte_off) as *mut c_void,
-                (v_pool.as_mut_ptr() as *mut u8).add(slot_byte_off) as *mut c_void,
+                k_pool.at(slot_byte_off)? as *mut c_void,
+                v_pool.at(slot_byte_off)? as *mut c_void,
                 part_o.as_f32_mut_ptr(), part_m.as_f32_mut_ptr(), part_l.as_f32_mut_ptr(), o.as_f32_mut_ptr(),
                 start_pos, d_pos_ptr, seq_len, swa_ring, window,
             )
         },
         "rt_swa_attn_slot",
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn rt_swa_attn_dyn(
-    stream: &CudaStream, q: &GpuBuf, k: &GpuBuf, v: &GpuBuf,
-    k_pool: &GpuBuf, v_pool: &GpuBuf,
-    part_o: &GpuBuf, part_m: &GpuBuf, part_l: &GpuBuf, o: &GpuBuf,
-    start_pos: i32, d_pos: Option<&GpuBuf>, d_slot: &GpuBuf, seq_len: i32, swa_ring: i32, window: i32,
-) -> Result<()> {
-    let d_pos_ptr = d_pos.map(|b| b.as_ptr() as *const i32).unwrap_or(ptr::null());
-    check(
-        unsafe {
-            ffi::glimmer_rt_swa_attn_dyn(
-                stream.ptr, q.as_f32_ptr(), k.as_f32_ptr(), v.as_f32_ptr(),
-                k_pool.as_mut_ptr(), v_pool.as_mut_ptr(),
-                part_o.as_f32_mut_ptr(), part_m.as_f32_mut_ptr(), part_l.as_f32_mut_ptr(), o.as_f32_mut_ptr(),
-                start_pos, d_pos_ptr, d_slot.as_ptr() as *const i32, seq_len, swa_ring, window,
-            )
-        },
-        "rt_swa_attn_dyn",
     )
 }
 
@@ -886,8 +896,8 @@ pub fn rt_swa_attn_tree(
         unsafe {
             ffi::glimmer_rt_swa_attn_tree(
                 stream.ptr, q.as_f32_ptr(), k.as_f32_ptr(), v.as_f32_ptr(),
-                (k_pool.as_mut_ptr() as *mut u8).add(off) as *mut c_void,
-                (v_pool.as_mut_ptr() as *mut u8).add(off) as *mut c_void,
+                k_pool.at(off)? as *mut c_void,
+                v_pool.at(off)? as *mut c_void,
                 part_o.as_f32_mut_ptr(), part_m.as_f32_mut_ptr(), part_l.as_f32_mut_ptr(), o.as_f32_mut_ptr(),
                 start_pos, d_pos_ptr, d_slot_ptr, d_depths_ptr, d_masks_ptr,
                 seq_len, swa_ring, window,
@@ -1069,8 +1079,8 @@ pub fn rt_swa_compact_f16_slot(
         unsafe {
             ffi::glimmer_rt_swa_compact_f16(
                 stream.ptr,
-                (k_pool.as_mut_ptr() as *mut u8).add(slot_byte_off) as *mut c_void,
-                (v_pool.as_mut_ptr() as *mut u8).add(slot_byte_off) as *mut c_void,
+                k_pool.at(slot_byte_off)? as *mut c_void,
+                v_pool.at(slot_byte_off)? as *mut c_void,
                 d_path.as_ptr() as *const i32, n_commit, base_pos, swa_ring,
             )
         },
@@ -1110,7 +1120,7 @@ pub fn rt_global_compact_q4_paged(
         unsafe {
             ffi::glimmer_rt_global_compact_q4_paged(
                 stream.ptr, k_qs.as_mut_ptr(), k_sc.as_mut_ptr(), v_qs.as_mut_ptr(), v_sc.as_mut_ptr(),
-                (d_block_table.as_ptr() as *const u8).add(bt_byte_off) as *const i32,
+                d_block_table.at(bt_byte_off)? as *const i32,
                 d_path.as_ptr() as *const i32, n_commit, base_pos, max_ctx,
             )
         },
@@ -1136,7 +1146,7 @@ pub fn rt_global_compact_q4_paged_all_layers(
                 d_v_qs_arr.as_ptr() as *const *mut c_void,
                 d_v_sc_arr.as_ptr() as *const *mut c_void,
                 n_glob_layers,
-                (d_block_table.as_ptr() as *const u8).add(bt_byte_off) as *const i32,
+                d_block_table.at(bt_byte_off)? as *const i32,
                 d_path.as_ptr() as *const i32,
                 n_commit,
                 base_pos,
@@ -1182,10 +1192,10 @@ pub fn rt_swa_attn_q8_slot(
         unsafe {
             ffi::glimmer_rt_swa_attn_q8(
                 stream.ptr, q.as_f32_ptr(), k.as_f32_ptr(), v.as_f32_ptr(),
-                (k_qs.as_mut_ptr() as *mut u8).add(qs_byte_off) as *mut c_void,
-                (k_sc.as_mut_ptr() as *mut u8).add(sc_byte_off) as *mut c_void,
-                (v_qs.as_mut_ptr() as *mut u8).add(qs_byte_off) as *mut c_void,
-                (v_sc.as_mut_ptr() as *mut u8).add(sc_byte_off) as *mut c_void,
+                k_qs.at(qs_byte_off)? as *mut c_void,
+                k_sc.at(sc_byte_off)? as *mut c_void,
+                v_qs.at(qs_byte_off)? as *mut c_void,
+                v_sc.at(sc_byte_off)? as *mut c_void,
                 part_o.as_f32_mut_ptr(), part_m.as_f32_mut_ptr(), part_l.as_f32_mut_ptr(), o.as_f32_mut_ptr(),
                 start_pos, dp, seq_len, swa_ring, window,
             )
@@ -1224,7 +1234,7 @@ pub fn rt_kv_park_pages_layer(
         unsafe {
             ffi::glimmer_rt_kv_park_pages_layer(
                 stream.ptr, k_qs.as_ptr(), k_sc.as_ptr(), v_qs.as_ptr(), v_sc.as_ptr(),
-                (dst.as_mut_ptr() as *mut u8).add(dst_byte_off) as *mut c_void,
+                dst.at(dst_byte_off)? as *mut c_void,
                 pages.as_ptr(), pages.len() as i32, max_ctx,
             )
         },
@@ -1241,7 +1251,7 @@ pub fn rt_kv_restore_pages_layer(
         unsafe {
             ffi::glimmer_rt_kv_restore_pages_layer(
                 stream.ptr, k_qs.as_mut_ptr(), k_sc.as_mut_ptr(), v_qs.as_mut_ptr(), v_sc.as_mut_ptr(),
-                (src.as_ptr() as *const u8).add(src_byte_off) as *const c_void,
+                src.at(src_byte_off)? as *const c_void,
                 pages.as_ptr(), pages.len() as i32, max_ctx,
             )
         },
@@ -1257,7 +1267,7 @@ pub fn rt_kv_park_global_layer(
         unsafe {
             ffi::glimmer_rt_kv_park_global_layer(
                 stream.ptr, k_qs.as_ptr(), k_sc.as_ptr(), v_qs.as_ptr(), v_sc.as_ptr(),
-                (dst.as_mut_ptr() as *mut u8).add(dst_byte_off) as *mut c_void,
+                dst.at(dst_byte_off)? as *mut c_void,
                 seq_len, max_ctx,
             )
         },
@@ -1273,7 +1283,7 @@ pub fn rt_kv_restore_global_layer(
         unsafe {
             ffi::glimmer_rt_kv_restore_global_layer(
                 stream.ptr, k_qs.as_mut_ptr(), k_sc.as_mut_ptr(), v_qs.as_mut_ptr(), v_sc.as_mut_ptr(),
-                (src.as_ptr() as *const u8).add(src_byte_off) as *const c_void,
+                src.at(src_byte_off)? as *const c_void,
                 seq_len, max_ctx,
             )
         },
@@ -1345,7 +1355,7 @@ pub fn rt_q2k_linear_xoff(
             ffi::glimmer_rt_q2k_linear(
                 stream.ptr, cublas.ptr, x.as_f32_ptr(), w.as_ptr(), y.as_f32_mut_ptr(),
                 ws_w16.as_mut_ptr(), ws_w16.len_bytes(),
-                (ws_x16.as_mut_ptr() as *mut u8).add(ws_x16_off) as *mut c_void,
+                ws_x16.at(ws_x16_off)? as *mut c_void,
                 m, k, n,
             )
         },
@@ -1371,7 +1381,7 @@ pub fn rt_q3k_linear_xoff(
             ffi::glimmer_rt_q3k_linear(
                 stream.ptr, cublas.ptr, x.as_f32_ptr(), w.as_ptr(), y.as_f32_mut_ptr(),
                 ws_w16.as_mut_ptr(), ws_w16.len_bytes(),
-                (ws_x16.as_mut_ptr() as *mut u8).add(ws_x16_off) as *mut c_void,
+                ws_x16.at(ws_x16_off)? as *mut c_void,
                 m, k, n,
             )
         },
@@ -1397,7 +1407,7 @@ pub fn rt_q4k_linear_xoff(
             ffi::glimmer_rt_q4k_linear(
                 stream.ptr, cublas.ptr, x.as_f32_ptr(), w.as_ptr(), y.as_f32_mut_ptr(),
                 ws_w16.as_mut_ptr(), ws_w16.len_bytes(),
-                (ws_x16.as_mut_ptr() as *mut u8).add(ws_x16_off) as *mut c_void,
+                ws_x16.at(ws_x16_off)? as *mut c_void,
                 m, k, n,
             )
         },
@@ -1626,8 +1636,8 @@ pub fn rt_dflash_ring_append_slot(
                 stream.ptr,
                 k.as_f32_ptr(),
                 v.as_f32_ptr(),
-                (k_ring.as_mut_ptr() as *mut u8).add(slot_byte_off) as *mut c_void,
-                (v_ring.as_mut_ptr() as *mut u8).add(slot_byte_off) as *mut c_void,
+                k_ring.at(slot_byte_off)? as *mut c_void,
+                v_ring.at(slot_byte_off)? as *mut c_void,
                 start_pos,
                 dp_ptr,
                 seq_len,
@@ -1665,8 +1675,8 @@ pub fn rt_dflash_attn_noncausal_slot(
                 q.as_f32_ptr(),
                 k_blk.as_f32_ptr(),
                 v_blk.as_f32_ptr(),
-                (k_ring.as_ptr() as *const u8).add(slot_byte_off) as *const c_void,
-                (v_ring.as_ptr() as *const u8).add(slot_byte_off) as *const c_void,
+                k_ring.at(slot_byte_off)? as *const c_void,
+                v_ring.at(slot_byte_off)? as *const c_void,
                 part_o.as_f32_mut_ptr(),
                 part_m.as_f32_mut_ptr(),
                 part_l.as_f32_mut_ptr(),
@@ -1831,9 +1841,9 @@ pub fn rt_f16_linear_beta_xy_off(
             ffi::glimmer_rt_f16_linear_beta(
                 stream.ptr,
                 cublas.ptr,
-                (x.as_ptr() as *const u8).add(x_byte_off) as *const f32,
-                (w_f16.as_ptr() as *const u8).add(w_byte_off) as *const c_void,
-                (y.as_mut_ptr() as *mut u8).add(y_byte_off) as *mut f32,
+                x.at(x_byte_off)? as *const f32,
+                w_f16.at(w_byte_off)? as *const c_void,
+                y.at(y_byte_off)? as *mut f32,
                 ws_x16.as_mut_ptr(),
                 m,
                 k,
@@ -1855,8 +1865,8 @@ pub fn rt_vit_layernorm_off(
             ffi::glimmer_rt_vit_layernorm(
                 stream.ptr,
                 x.as_f32_ptr(),
-                (w_buf.as_ptr() as *const u8).add(w_off) as *const f32,
-                (b_buf.as_ptr() as *const u8).add(b_off) as *const f32,
+                w_buf.at(w_off)? as *const f32,
+                b_buf.at(b_off)? as *const f32,
                 out.as_f32_mut_ptr(),
                 rows,
                 dim,
@@ -1880,8 +1890,8 @@ pub fn rt_vit_add_bias_y_off(
         unsafe {
             ffi::glimmer_rt_vit_add_bias(
                 stream.ptr,
-                (y.as_mut_ptr() as *mut u8).add(y_byte_off) as *mut f32,
-                (bias_buf.as_ptr() as *const u8).add(bias_off) as *const f32,
+                y.at(y_byte_off)? as *mut f32,
+                bias_buf.at(bias_off)? as *const f32,
                 rows,
                 dim,
             )
@@ -1898,7 +1908,7 @@ pub fn rt_vit_add_bias_gelu_erf_off(
             ffi::glimmer_rt_vit_add_bias_gelu_erf(
                 stream.ptr,
                 y.as_f32_mut_ptr(),
-                (bias_buf.as_ptr() as *const u8).add(bias_off) as *const f32,
+                bias_buf.at(bias_off)? as *const f32,
                 rows,
                 dim,
             )
@@ -1916,9 +1926,9 @@ pub fn rt_vit_add_bias_residual_off(
         unsafe {
             ffi::glimmer_rt_vit_add_bias_residual(
                 stream.ptr,
-                (res.as_mut_ptr() as *mut u8).add(res_byte_off) as *mut f32,
-                (y.as_ptr() as *const u8).add(y_byte_off) as *const f32,
-                (bias_buf.as_ptr() as *const u8).add(bias_off) as *const f32,
+                res.at(res_byte_off)? as *mut f32,
+                y.at(y_byte_off)? as *const f32,
+                bias_buf.at(bias_off)? as *const f32,
                 rows,
                 dim,
             )
@@ -1938,7 +1948,7 @@ pub fn rt_f16_linear_precast_beta_off(
             ffi::glimmer_rt_f16_linear_precast_beta(
                 stream.ptr,
                 cublas.ptr,
-                (w_f16.as_ptr() as *const u8).add(w_byte_off) as *const c_void,
+                w_f16.at(w_byte_off)? as *const c_void,
                 y.as_f32_mut_ptr(),
                 ws_x16.as_ptr(),
                 m,
@@ -1983,11 +1993,25 @@ pub unsafe fn rt_memcpy_d2d_offset(
 ) -> Result<()> {
     check(
         ffi::glimmer_cuda_memcpy_d2d(
-            (dst.as_mut_ptr() as *mut u8).add(dst_off) as *mut c_void,
-            (src.as_ptr() as *const u8).add(src_off) as *const c_void,
+            dst.at(dst_off)? as *mut c_void,
+            src.at(src_off)? as *const c_void,
             nbytes,
             stream.ptr,
         ),
         "rt_memcpy_d2d_offset",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn offsets_outside_a_buffer_are_errors() {
+        let base = 0x1000 as *mut c_void;
+        assert_eq!(offset_ptr(base, 64, 63).unwrap() as usize, 0x103F);
+        assert!(offset_ptr(base, 64, 64).is_ok());
+        assert!(offset_ptr(base, 64, 65).is_err());
+        assert!(offset_ptr(base, 64, usize::MAX).is_err());
+    }
 }
