@@ -2,7 +2,7 @@ use crate::tool_fsm::{schema_types, tool_properties, TypeSet};
 use anyhow::{bail, Context, Result};
 use fancy_regex::Regex;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
@@ -22,6 +22,8 @@ pub const VID_END_ID: u32 = 200_083;
 pub const VID_SEP_ID: u32 = 200_087;
 pub const VIDEO_PATCH_ID: u32 = 200_091;
 pub const IMAGE_PATCH_ID: u32 = 200_092;
+/// The highest of these. A vocabulary has to reach at least this far.
+pub const MAX_CONTROL_ID: u32 = IMAGE_PATCH_ID;
 
 #[derive(Deserialize)]
 struct TokenizerMeta {
@@ -41,6 +43,7 @@ pub struct GlimmerTokenizer {
     /// indexed by `id_byte_spans[id] = (start, len)` for O(1) zero-allocation lookup.
     token_bytes_pool: Vec<u8>,
     id_byte_spans: Vec<(u32, u32)>,
+    id_by_bytes: OnceLock<HashMap<Box<[u8]>, u32>>,
     /// `(left, right)` symbol pair -> `(rank, merged symbol)`.
     merges: HashMap<(u32, u32), (u32, u32), BuildPairHasher>,
     /// Starting symbol for each byte.
@@ -167,6 +170,7 @@ impl GlimmerTokenizer {
             id_to_piece,
             token_bytes_pool,
             id_byte_spans,
+            id_by_bytes: OnceLock::new(),
             merges,
             byte_symbol,
             n_token_symbols: n_tokens,
@@ -252,17 +256,20 @@ impl GlimmerTokenizer {
             .iter()
             .map(|&(start, len)| token_flags(&token_bytes_pool[start as usize..(start + len) as usize]))
             .collect();
-        Ok(Self {
+        let tok = Self {
             id_to_piece,
             token_bytes_pool,
             id_byte_spans,
+            id_by_bytes: OnceLock::new(),
             merges,
             byte_symbol,
             n_token_symbols: n_tokens,
             token_flags,
             chunk_cache: Mutex::default(),
             pre_regex,
-        })
+        };
+        tok.token_with_bytes(b" "); // build the index now, not during the first request
+        Ok(tok)
     }
 
     pub fn vocab_size(&self) -> usize {
@@ -464,6 +471,15 @@ impl GlimmerTokenizer {
         self.token_bytes_pool.get(s..e)
     }
 
+    /// The normal token with exactly these bytes. The first call builds the index.
+    pub fn token_with_bytes(&self, bytes: &[u8]) -> Option<u32> {
+        let index = self.id_by_bytes.get_or_init(|| {
+            let ids = (0..self.id_byte_spans.len() as u32).rev();
+            ids.filter_map(|id| Some((self.token_bytes(id).filter(|b| !b.is_empty())?.into(), id))).collect()
+        });
+        index.get(bytes).copied()
+    }
+
     /// Return the literal piece string of a special token (`id >= 200_000`), if present.
     #[inline]
     pub fn special_token_str(&self, id: u32) -> Option<&str> {
@@ -580,6 +596,11 @@ impl Utf8TokenDecoder {
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.pending.is_empty()
+    }
+
+    /// Bytes held back because they are only the beginning of a character.
+    pub fn pending_len(&self) -> usize {
+        self.pending.len()
     }
 
     /// Push one token ID from `GlimmerTokenizer` (buffers incomplete UTF-8 on normal tokens,
@@ -1133,6 +1154,12 @@ impl Channel {
             tool => Self::Tool(tool.to_string()),
         }
     }
+
+    /// Whether the model can address a tool of this name. It can't if the name already means something
+    /// else in a message header, such as `user`.
+    pub fn is_tool_name(name: &str) -> bool {
+        matches!(Self::from_header(&format!("to={name}")), Self::Tool(tool) if tool == name)
+    }
 }
 
 enum StreamState {
@@ -1168,6 +1195,9 @@ pub struct GlimmerStreamParser {
     /// A new reasoning message started; separate it from the previous one.
     reasoning_break: bool,
     tool_param_types: Option<ToolParamTypes>,
+    /// The only tools that may be called, if there is such a list.
+    allowed_tools: Option<BTreeSet<String>>,
+    refused_tool: Option<String>,
 }
 
 impl GlimmerStreamParser {
@@ -1211,7 +1241,30 @@ impl GlimmerStreamParser {
             message_has_call: false,
             reasoning_break: false,
             tool_param_types,
+            allowed_tools: None,
+            refused_tool: None,
         }
+    }
+
+    /// Accept calls to these tools only. On any other call the parser stops before it emits anything of
+    /// it, and [`Self::refused_tool`] names the tool.
+    pub fn allow_only_tools(mut self, names: impl IntoIterator<Item = String>) -> Self {
+        self.allowed_tools = Some(names.into_iter().collect());
+        self
+    }
+
+    /// The tool of a call that was not allowed. The reply must not be used then.
+    pub fn refused_tool(&self) -> Option<&str> {
+        self.refused_tool.as_deref()
+    }
+
+    /// Whether a call to `name` may be emitted from a message addressed to `recipient`.
+    fn may_call(&mut self, name: &str, recipient: &str) -> bool {
+        let ok = self.allowed_tools.as_ref().is_none_or(|t| name == recipient && t.contains(name));
+        if !ok {
+            self.refused_tool.get_or_insert_with(|| name.to_string());
+        }
+        ok
     }
 
     pub fn hit_stop(&self) -> bool {
@@ -1223,9 +1276,10 @@ impl GlimmerStreamParser {
         !self.hit_stop && matches!(self.state, StreamState::Body(Channel::Content))
     }
 
-    /// Number of bytes currently held back for stop-sequence matching in `pending_content`.
-    pub fn pending_content_bytes(&self) -> usize {
-        self.pending_content.len()
+    /// Length of the visible text so far, including what is held back because it may become a stop
+    /// sequence or is an unfinished character.
+    pub fn content_position(&self) -> usize {
+        self.reply.content.len() + self.pending_content.len() + self.utf8_decoder.pending_len()
     }
 
     // Everything that reaches the client goes through these, which also record it for `finalize`.
@@ -1275,6 +1329,11 @@ impl GlimmerStreamParser {
                 let (name, rest) = (name.to_string(), rest.to_string());
                 self.tool_buf = rest;
                 self.tool_scanned = 0;
+                let StreamState::Body(Channel::Tool(recipient)) = &self.state else { return };
+                let recipient = recipient.clone();
+                if !self.may_call(&name, &recipient) {
+                    return;
+                }
                 let index = self.emit_call(name.clone(), "{", out);
                 self.open_call = Some(OpenCall { index, name, has_params: false });
                 continue;
@@ -1335,7 +1394,7 @@ impl GlimmerStreamParser {
             if let Some(call) = self.open_call.take() {
                 self.reply.truncated_tool_call = true;
                 self.emit_arguments(call.index, "}".to_string(), out);
-            } else if !self.message_has_call {
+            } else if !self.message_has_call && self.may_call(&tool, &tool) {
                 // Some replies address a tool with plain JSON, or plain text, and no ATEM tags.
                 let body = std::mem::take(&mut self.tool_buf);
                 let body = body.trim();
@@ -1357,7 +1416,7 @@ impl GlimmerStreamParser {
     }
 
     fn push_text_piece(&mut self, piece: &str, out: &mut Vec<StreamDelta>) {
-        if piece.is_empty() || self.hit_stop {
+        if piece.is_empty() || self.hit_stop || self.refused_tool.is_some() {
             return;
         }
         match &mut self.state {
@@ -1442,7 +1501,7 @@ impl GlimmerStreamParser {
     /// characters in ordinary text stay text.
     pub fn push_token_deltas(&mut self, token_id: u32, piece: &str) -> Vec<StreamDelta> {
         let mut out = Vec::new();
-        if self.hit_stop {
+        if self.hit_stop || self.refused_tool.is_some() {
             return out;
         }
         match token_id {
@@ -1456,6 +1515,9 @@ impl GlimmerStreamParser {
                 if let StreamState::Header(header) = &self.state {
                     let channel = Channel::from_header(header);
                     self.reasoning_break |= channel == Channel::Reasoning;
+                    if let Channel::Tool(name) = &channel {
+                        self.may_call(name, name);
+                    }
                     self.state = StreamState::Body(channel);
                 }
             }

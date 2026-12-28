@@ -209,6 +209,10 @@ async fn bad_requests_never_reach_the_scheduler() {
         r#","tool_choice":"required"}"#,
         r#","tools":[{"function":{"name":"a"}}],"tool_choice":{"type":"function","function":{"name":"b"}}}"#,
         r##","response_format":{"type":"json_schema","json_schema":{"name":"x","schema":{"anyOf":[{"$ref":"#"},{"type":"string"}]}}}}"##,
+        r#","response_format":{"type":"json_schema","json_schema":{"name":"x","schema":{"enum":[1.5,2],"multipleOf":0.5}}}}"#,
+        r#","tools":[{"function":{"name":"a"}}],"tool_choice":"a"}"#,
+        r#","tools":[{"function":{"name":"a"}}],"tool_choice":{"type":"function"}}"#,
+        r#","tools":[{"function":{"name":"user"}}],"tool_choice":{"type":"function","function":{"name":"user"}}}"#,
     ] {
         let text = request(srv.addr, "POST", "/v1/chat/completions", "", &format!("{CHAT}{extra}")).await;
         assert!(text.starts_with("HTTP/1.1 400"), "{extra}\n{text}");
@@ -488,4 +492,87 @@ async fn slow_media_does_not_hold_up_text() {
     let _conn = send(srv.addr, "POST", "/v1/chat/completions", "", &body).await;
     let job = within("a 5 KB text prompt", srv.jobs.recv()).await.unwrap();
     assert!(job.pre_tokenized.is_some());
+}
+
+/// A reply as the scheduler reports it, from its text in the model's own format.
+fn finish_parsed(job: &JobRequest, text: &[(u32, &str)], finish_reason: &'static str) {
+    let mut p = glimmer_core::tokenizer::GlimmerStreamParser::new(job.started_in_user);
+    for &(id, piece) in text {
+        p.push_token_deltas(id, piece);
+    }
+    p.flush_all();
+    let _ = job.event_tx.send(JobEvent::Finished {
+        parsed: p.finalize(),
+        stats: GenerationStats::default(),
+        finish_reason,
+        logprobs: None,
+    });
+}
+
+/// The same reply through all three ways to get one from a vision stream: a query over WebSocket or HTTP,
+/// and the watch prompt. A call that was cut off must not look like one that is ready to run.
+#[tokio::test]
+async fn vision_results_say_when_a_reply_was_cut_off() {
+    use glimmer_core::tokenizer::{EOT_ID, MESSAGE_ID};
+    use serde_json::json;
+    let call = r#"<atem:function_calls><atem:invoke name="t"><atem:parameter name="a">1</atem:parameter>"#;
+    let done = format!(r#"{call}<atem:parameter name="b">2</atem:parameter></atem:invoke></atem:function_calls>"#);
+    let to_t = |body: String| vec![(0, " to=t".to_string()), (MESSAGE_ID, String::new()), (0, body)];
+    let to_user = |body: &str| vec![(0, " to=user".to_string()), (MESSAGE_ID, String::new()), (0, body.to_string())];
+    let ended = |mut r: Vec<(u32, String)>| { r.push((EOT_ID, String::new())); r };
+    // Reply, finish reason, then the expected `truncated_tool_call`, arguments, `json` and `content`.
+    let cases = [
+        (vec![(0, " to=t".to_string())], "length", false, None, json!(null), ""),
+        (to_t(String::new()), "length", true, None, json!(null), ""),
+        (to_t("<atem:function_calls><atem:invoke name=\"t".into()), "length", true, None, json!(null), ""),
+        (to_t(call.into()), "length", true, None, json!(null), ""),
+        (to_t(format!("{call}<atem:parameter name=\"b\">2")), "length", true, None, json!(null), ""),
+        (to_t(format!("{call}</atem:inv")), "length", true, None, json!(null), ""),
+        (ended(to_t(done)), "tool_calls", false, Some(r#"{"a":1,"b":2}"#), json!(null), ""),
+        (ended(to_user("a red car")), "stop", false, None, json!(null), "a red car"),
+        (ended(to_user(r#"{"n": 12}"#)), "stop", false, None, json!({"n": 12}), r#"{"n": 12}"#),
+        (to_user("12"), "length", false, None, json!(null), "12"), // could have become 123
+        (to_user(r#"{"n": 1"#), "length", false, None, json!(null), r#"{"n": 1"#),
+    ];
+    let tools = json!([{"type": "function", "function": {"name": "t", "parameters": {
+        "type": "object", "properties": {"a": {"type": "integer"}, "b": {"type": "integer"}}, "required": ["a", "b"]
+    }}}]);
+    let mut srv = start(None).await;
+    let mut ws = Ws::open(srv.addr, "cam").await;
+    for (i, (reply, reason, truncated, arguments, parsed, content)) in cases.into_iter().enumerate() {
+        let reply: Vec<(u32, &str)> = reply.iter().map(|(id, s)| (*id, s.as_str())).collect();
+        ws.text(json!({
+            "type": "config", "mode": "watch", "min_interval_ms": 0, "tools": tools, "reasoning_effort": "low"
+        })).await;
+        ws.read_until("config_ack").await;
+        ws.frame(2, &png(if i % 2 == 0 { 0 } else { 250 })).await;
+        finish_parsed(&within("watch job", srv.jobs.recv()).await.unwrap(), &reply, reason);
+        let event = ws.read_until("event").await;
+
+        let query = json!({"type": "query", "prompt": "call t", "tools": tools, "reasoning_effort": "low"});
+        ws.text(query.clone()).await;
+        finish_parsed(&within("query", srv.jobs.recv()).await.unwrap(), &reply, reason);
+        let over_ws = ws.read_until("query_result").await;
+
+        let (addr, body) = (srv.addr, query.to_string());
+        let http = tokio::spawn(async move { request(addr, "POST", "/v1/stream/vision/cam/query", "", &body).await });
+        finish_parsed(&within("query", srv.jobs.recv()).await.unwrap(), &reply, reason);
+        let http = within("http reply", http).await.unwrap();
+        let over_http: serde_json::Value = serde_json::from_str(&http[http.find("\r\n\r\n").unwrap() + 4..]).unwrap();
+
+        for (how, got) in [("watch", event), ("ws", over_ws), ("http", over_http)] {
+            let what = format!("case {i} over {how}: {got}");
+            assert_eq!(got["finish_reason"], reason, "{what}");
+            assert_eq!(got["truncated_tool_call"], truncated, "{what}");
+            assert_eq!(got["json"], parsed, "{what}");
+            assert_eq!(got["content"], content, "{what}");
+            match arguments {
+                None => assert!(got["tool_calls"].is_null(), "{what}"),
+                Some(a) => {
+                    assert_eq!(got["tool_calls"].as_array().unwrap().len(), 1, "{what}");
+                    assert_eq!(got["tool_calls"][0]["function"]["arguments"], a, "{what}");
+                }
+            }
+        }
+    }
 }

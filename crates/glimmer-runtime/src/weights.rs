@@ -2,7 +2,7 @@ use anyhow::{bail, ensure, Context, Result};
 use glimmer_core::config::Glimmer15Config;
 use glimmer_core::exl3::Exl3Blob;
 use glimmer_core::gguf::{dequantize_slice, GgmlType, GgufFile, GgufValue};
-use glimmer_cuda::runtime::{rt_repack_kquant, rt_repack_q6k_permuted, CudaStream, GpuBuf};
+use glimmer_cuda::runtime::{rt_repack_kquant, rt_repack_q6k_permuted, CudaStream, GpuBuf, VocabOrder};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -102,8 +102,8 @@ pub struct ModelWeights {
     pub output_head: LinearWeight,
     /// Zero-VRAM permuted draft vocab shortlist size (0 or vocab_size = full unpermuted vocab).
     pub draft_vocab: usize,
-    perm_to_vocab: Option<Vec<u32>>,
-    vocab_to_perm: Option<Vec<u32>>,
+    /// The token each row of the output matrix belongs to. The GPU ranks scores by token, not by row.
+    pub order: VocabOrder,
     pub layers: Vec<LayerWeights>,
     pub total_vram_bytes: usize,
 }
@@ -168,6 +168,32 @@ impl ModelFiles {
         }
         files
     }
+}
+
+/// A size from a GGUF file's metadata, or `fallback` if the file doesn't say.
+pub(crate) fn whole_number(kv: &HashMap<String, GgufValue>, key: &str, fallback: usize) -> Result<usize> {
+    let value = match kv.get(key) {
+        None => Some(fallback),
+        Some(GgufValue::U32(v)) => usize::try_from(*v).ok(),
+        Some(GgufValue::I32(v)) => usize::try_from(*v).ok(),
+        Some(GgufValue::U64(v)) => usize::try_from(*v).ok(),
+        Some(GgufValue::I64(v)) => usize::try_from(*v).ok(),
+        Some(_) => None,
+    };
+    value.with_context(|| format!("GGUF field {key} must be a whole number, not {:?}", kv.get(key)))
+}
+
+/// The same for a positive factor or constant.
+pub(crate) fn positive_number(kv: &HashMap<String, GgufValue>, key: &str, fallback: f32) -> Result<f32> {
+    let value = match kv.get(key) {
+        None => Some(fallback),
+        Some(GgufValue::F32(v)) => Some(*v),
+        Some(GgufValue::F64(v)) => Some(*v as f32),
+        Some(_) => None,
+    };
+    value
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .with_context(|| format!("GGUF field {key} must be a positive number, not {:?}", kv.get(key)))
 }
 
 fn load_linear(
@@ -237,8 +263,9 @@ fn load_output_head_permuted(
     exl3: &Exl3Blob,
     gguf: &GgufFile,
     stream: &CudaStream,
-) -> Result<(LinearWeight, usize, Option<Vec<u32>>, Option<Vec<u32>>)> {
+) -> Result<(LinearWeight, usize, VocabOrder)> {
     if draft_vocab > 0 && draft_vocab < expected_n && exl3.get("output.weight")?.is_none() {
+        gguf.expect_dims("output.weight", &[expected_k, expected_n])?;
         let (info, raw) = gguf.tensor_bytes("output.weight")?;
         if info.dtype == GgmlType::Q6K && expected_n % 8 == 0 && expected_k % 256 == 0 {
             let dv = ((draft_vocab.max(4096) + 255) / 256) * 256;
@@ -246,21 +273,8 @@ fn load_output_head_permuted(
                 let spec_start = 200_000usize.min(expected_n);
                 let n_spec = expected_n - spec_start;
                 let n_hot = dv.saturating_sub(n_spec);
-                let mut p2v = Vec::with_capacity(expected_n);
-                for id in 0..n_hot {
-                    p2v.push(id as u32);
-                }
-                for id in spec_start..expected_n {
-                    p2v.push(id as u32);
-                }
-                for id in n_hot..spec_start {
-                    p2v.push(id as u32);
-                }
-                debug_assert_eq!(p2v.len(), expected_n);
-                let mut v2p = vec![0u32; expected_n];
-                for (p, &v) in p2v.iter().enumerate() {
-                    v2p[v as usize] = p as u32;
-                }
+                let order = VocabOrder { hot: n_hot as i32, cold: dv as i32, special: spec_start as i32 };
+                let p2v: Vec<u32> = (0..expected_n as u32).map(|row| order.id(row)).collect();
                 let p2v_bytes = unsafe {
                     std::slice::from_raw_parts(p2v.as_ptr() as *const u8, p2v.len() * 4)
                 };
@@ -288,17 +302,17 @@ fn load_output_head_permuted(
                         n: expected_n,
                     },
                     dv,
-                    Some(p2v),
-                    Some(v2p),
+                    order,
                 ));
             }
         }
     }
     let w = load_linear("output.weight", expected_k, expected_n, exl3, gguf, stream)?;
-    Ok((w, 0, None, None))
+    Ok((w, 0, VocabOrder::plain(expected_n)))
 }
 
-fn load_f32_vec_gpu(gguf: &GgufFile, name: &str, stream: &CudaStream) -> Result<GpuBuf> {
+fn load_f32_vec_gpu(gguf: &GgufFile, name: &str, len: usize, stream: &CudaStream) -> Result<GpuBuf> {
+    gguf.expect_dims(name, &[len])?;
     let v = gguf.read_f32_vec(name)?;
     GpuBuf::from_f32(&v, stream)
 }
@@ -319,23 +333,8 @@ impl ModelWeights {
         let exl3 = Exl3Blob::open(&files.exl3_dir)?;
 
         let def = Glimmer15Config::DEFAULT;
-        let dimension = |k: &str, fallback: usize| -> Result<usize> {
-            Ok(match gguf.kv.get(k) {
-                None => fallback,
-                Some(GgufValue::U32(v)) => *v as usize,
-                Some(GgufValue::I32(v)) => usize::try_from(*v)?,
-                Some(GgufValue::U64(v)) => usize::try_from(*v)?,
-                Some(GgufValue::I64(v)) => usize::try_from(*v)?,
-                Some(_) => anyhow::bail!("invalid model geometry field {k}"),
-            })
-        };
-        let get_f32 = |k: &str, fallback: f32| -> f32 {
-            match gguf.kv.get(k) {
-                Some(GgufValue::F32(v)) => *v,
-                Some(GgufValue::F64(v)) => *v as f32,
-                _ => fallback,
-            }
-        };
+        let dimension = |k: &str, fallback: usize| whole_number(&gguf.kv, k, fallback);
+        let get_f32 = |k: &str, fallback: f32| positive_number(&gguf.kv, k, fallback);
 
         let n_layers = dimension("muse-glimmer.block_count", def.n_layers)?;
         let d_model = dimension("muse-glimmer.embedding_length", def.d_model)?;
@@ -351,10 +350,10 @@ impl ModelWeights {
                 == (def.n_layers, def.d_model, def.d_ff, def.n_heads_q, def.n_heads_kv, def.head_dim, def.swa_window),
             "incompatible sm_89 model geometry: layers={n_layers}, width={d_model}, ffn={d_ff}, heads={n_q_heads}:{n_kv_heads}, dim={head_dim}, window={swa_window}"
         );
-        let rope_base = get_f32("muse-glimmer.rope.freq_base", 500_000.0);
-        let rms_eps = get_f32("muse-glimmer.attention.layer_norm_rms_epsilon", 1e-5);
-        let logit_scale = get_f32("muse-glimmer.logit_scale", 0.19611613);
-        let logit_softcap = get_f32("muse-glimmer.final_logit_softcapping", 20.0);
+        let rope_base = get_f32("muse-glimmer.rope.freq_base", 500_000.0)?;
+        let rms_eps = get_f32("muse-glimmer.attention.layer_norm_rms_epsilon", 1e-5)?;
+        let logit_scale = get_f32("muse-glimmer.logit_scale", 0.19611613)?;
+        let logit_softcap = get_f32("muse-glimmer.final_logit_softcapping", 20.0)?;
 
         let swa_pattern = match gguf.kv.get("muse-glimmer.attention.sliding_window_pattern") {
             Some(GgufValue::BoolArray(arr)) if arr.len() == n_layers => arr.clone(),
@@ -368,6 +367,10 @@ impl ModelWeights {
             .context("missing token_embd.weight in GGUF")?;
         ensure!(e_cols == d_model, "token_embd.weight cols {e_cols} != d_model {d_model}");
         let vocab_size = e_rows;
+        ensure!(
+            vocab_size > glimmer_core::tokenizer::MAX_CONTROL_ID as usize && vocab_size % 8 == 0,
+            "token_embd.weight has {vocab_size} rows, which leaves out control tokens or is not a multiple of 8"
+        );
         let embd_span = (e_dt, e_off, e_rb, e_rows);
 
         let hparams = ModelHparams {
@@ -388,10 +391,10 @@ impl ModelWeights {
         };
 
         let mut total_vram_bytes = 0usize;
-        let output_norm = load_f32_vec_gpu(&gguf, "output_norm.weight", stream)?;
+        let output_norm = load_f32_vec_gpu(&gguf, "output_norm.weight", d_model, stream)?;
         total_vram_bytes += output_norm.len_bytes();
 
-        let (output_head, draft_vocab, perm_to_vocab, vocab_to_perm) =
+        let (output_head, draft_vocab, order) =
             load_output_head_permuted(d_model, vocab_size, draft_vocab_req, &exl3, &gguf, stream)?;
         total_vram_bytes += output_head.vram_bytes();
 
@@ -404,12 +407,12 @@ impl ModelWeights {
         let mut f16_cnt = 0usize;
 
         for il in 0..n_layers {
-            let attn_norm = load_f32_vec_gpu(&gguf, &format!("blk.{il}.attn_norm.weight"), stream)?;
-            let post_attn_norm = load_f32_vec_gpu(&gguf, &format!("blk.{il}.post_attention_norm.weight"), stream)?;
-            let ffn_norm = load_f32_vec_gpu(&gguf, &format!("blk.{il}.ffn_norm.weight"), stream)?;
-            let post_ffn_norm = load_f32_vec_gpu(&gguf, &format!("blk.{il}.post_ffw_norm.weight"), stream)?;
-            let attn_q_norm = load_f32_vec_gpu(&gguf, &format!("blk.{il}.attn_q_norm.weight"), stream)?;
-            let attn_k_norm = load_f32_vec_gpu(&gguf, &format!("blk.{il}.attn_k_norm.weight"), stream)?;
+            let attn_norm = load_f32_vec_gpu(&gguf, &format!("blk.{il}.attn_norm.weight"), d_model, stream)?;
+            let post_attn_norm = load_f32_vec_gpu(&gguf, &format!("blk.{il}.post_attention_norm.weight"), d_model, stream)?;
+            let ffn_norm = load_f32_vec_gpu(&gguf, &format!("blk.{il}.ffn_norm.weight"), d_model, stream)?;
+            let post_ffn_norm = load_f32_vec_gpu(&gguf, &format!("blk.{il}.post_ffw_norm.weight"), d_model, stream)?;
+            let attn_q_norm = load_f32_vec_gpu(&gguf, &format!("blk.{il}.attn_q_norm.weight"), head_dim, stream)?;
+            let attn_k_norm = load_f32_vec_gpu(&gguf, &format!("blk.{il}.attn_k_norm.weight"), head_dim, stream)?;
 
             let attn_q = load_linear(&format!("blk.{il}.attn_q.weight"), d_model, q_dim, &exl3, &gguf, stream)?;
             let attn_k = load_linear(&format!("blk.{il}.attn_k.weight"), d_model, kv_dim, &exl3, &gguf, stream)?;
@@ -470,8 +473,7 @@ impl ModelWeights {
             output_norm,
             output_head,
             draft_vocab,
-            perm_to_vocab,
-            vocab_to_perm,
+            order,
             layers,
             total_vram_bytes,
         })
@@ -479,7 +481,7 @@ impl ModelWeights {
 
     #[inline]
     pub fn is_output_permuted(&self) -> bool {
-        self.perm_to_vocab.is_some()
+        self.order != VocabOrder::plain(self.hparams.vocab_size)
     }
 
     #[inline]
@@ -491,27 +493,17 @@ impl ModelWeights {
         }
     }
 
+    /// The token of row `perm_id` of the output matrix.
     #[inline]
     pub fn perm_to_vocab(&self, perm_id: u32) -> u32 {
-        match &self.perm_to_vocab {
-            Some(map) => map.get(perm_id as usize).copied().unwrap_or(perm_id),
-            None => perm_id,
-        }
-    }
-
-    #[inline]
-    pub fn vocab_to_perm(&self, vocab_id: u32) -> u32 {
-        match &self.vocab_to_perm {
-            Some(map) => map.get(vocab_id as usize).copied().unwrap_or(vocab_id),
-            None => vocab_id,
-        }
+        self.order.id(perm_id)
     }
 
     /// Scatter one permuted logits row into canonical vocab order (`dst[vocab_id] = src[perm_id]`).
     pub fn unpermute_logits_row(&self, src_perm: &[f32], dst_vocab: &mut [f32]) {
-        if let Some(ref p2v) = self.perm_to_vocab {
-            for (p, &v) in p2v.iter().enumerate() {
-                dst_vocab[v as usize] = src_perm[p];
+        if self.is_output_permuted() {
+            for (row, &score) in (0u32..).zip(src_perm) {
+                dst_vocab[self.order.id(row) as usize] = score;
             }
         } else {
             dst_vocab.copy_from_slice(src_perm);

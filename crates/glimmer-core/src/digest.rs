@@ -44,7 +44,8 @@ pub fn hash_bytes(seed: u64, bytes: &[u8]) -> u64 {
     finish(h)
 }
 
-fn hash_large(bytes: &[u8]) -> u64 {
+/// Hash a large buffer with several threads.
+pub fn hash_large(bytes: &[u8]) -> u64 {
     let n = bytes.len().div_ceil(CHUNK);
     let threads = std::thread::available_parallelism().map_or(1, |p| p.get()).clamp(1, 8).min(n.max(1));
     let next = AtomicUsize::new(0);

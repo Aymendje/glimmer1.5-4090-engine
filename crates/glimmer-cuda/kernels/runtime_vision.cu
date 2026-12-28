@@ -165,8 +165,8 @@ __global__ void vit_rope_2d_f32_kernel(
     const int32_t* __restrict__ pos_h,
     float rope_base
 ) {
-    int h = blockIdx.x; // 0..15
-    int t = blockIdx.y; // 0..n_tok-1
+    int t = blockIdx.x; // 0..n_tok-1: up to 65,536 and more, while grid y and z end at 65,535
+    int h = blockIdx.y; // 0..15
     int i = threadIdx.x; // 0..47 (48 pairs covering 96 dims)
 
     int half = (i >= 24) ? 1 : 0;
@@ -673,7 +673,7 @@ int glimmer_rt_vit_add_bias_residual(void* stream, float* res, const float* y, c
 int glimmer_rt_vit_rope_2d(
     void* stream, float* Q, float* K, const int32_t* pos_w, const int32_t* pos_h, int n_tok, float rope_base
 ) {
-    vit_rope_2d_f32_kernel<<<dim3(VIT_H, n_tok), 48, 0, static_cast<cudaStream_t>(stream)>>>(
+    vit_rope_2d_f32_kernel<<<dim3(n_tok, VIT_H), 48, 0, static_cast<cudaStream_t>(stream)>>>(
         Q, K, pos_w, pos_h, rope_base);
     return 0;
 }

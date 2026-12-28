@@ -1,3 +1,5 @@
+mod kernel_checks;
+
 use anyhow::{ensure, Result};
 use clap::Parser;
 use glimmer_core::config::Glimmer15Config;
@@ -25,6 +27,10 @@ struct Args {
     /// Write full structured JSON report to this path.
     #[arg(long)]
     json: Option<PathBuf>,
+
+    /// Compare single kernels with the CPU on difficult inputs instead of measuring speed.
+    #[arg(long)]
+    check_kernels: bool,
 }
 
 #[derive(Serialize)]
@@ -75,6 +81,9 @@ fn check_parity(name: &str, max_abs: f64, rel_l2: f64, tol: f64) -> Result<()> {
 
 fn main() -> Result<()> {
     let args = Args::parse();
+    if args.check_kernels {
+        return kernel_checks::run();
+    }
     let cfg = Glimmer15Config::DEFAULT;
     let hw = Rtx4090Spec::DEFAULT;
 

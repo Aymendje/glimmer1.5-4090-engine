@@ -13,6 +13,7 @@
 
 use anyhow::{anyhow, bail, ensure, Result};
 use serde_json::{Map, Value};
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
@@ -138,18 +139,30 @@ impl NumberSpec {
         self.min.is_some() || self.max.is_some() || self.int.is_some()
     }
 
-    fn accepts(&self, v: f64) -> bool {
-        if self.integer && v.fract() != 0.0 {
-            return false;
+    /// True if the number `v` is certainly outside these limits.
+    fn surely_rejects(&self, v: &Value) -> bool {
+        let Some(f) = v.as_f64() else { return false };
+        if self.integer && f.fract() != 0.0 {
+            return true;
         }
         if let Some(i) = self.int {
-            if v.abs() >= INT_LIMIT as f64 {
-                return false;
-            }
-            let x = v as i128;
-            return x >= i.min && x <= i.max && x % i.step == 0;
+            return match exact_integer(v) {
+                Some(x) => x < i.min || x > i.max || x % i.step != 0,
+                None if f.abs() < EXACT_F64 => {
+                    let x = f as i128;
+                    x < i.min || x > i.max || x % i.step != 0
+                }
+                None => f < i.min as f64 || f > i.max as f64,
+            };
         }
-        above(v, self.min) && below(v, self.max)
+        let outside = |bound: Option<Bound>, beyond: Ordering| {
+            bound.is_some_and(|b| match f.partial_cmp(&b.value) {
+                // Above 2^53, two different numbers can round to the same value.
+                Some(Ordering::Equal) => b.exclusive && f.abs() < EXACT_F64,
+                order => order == Some(beyond),
+            })
+        };
+        outside(self.min, Ordering::Less) || outside(self.max, Ordering::Greater)
     }
 }
 
@@ -816,13 +829,43 @@ impl<'a> Compiler<'a> {
                 n >= u64::from(get_count(m, "minLength")?.unwrap_or(0))
                     && get_count(m, "maxLength")?.is_none_or(|mx| n <= u64::from(mx))
             }
-            Value::Number(x) => {
-                let f = x.as_f64().unwrap_or(f64::NAN);
-                let spec = self.number_spec(false, m)?;
-                above(f, spec.min) && below(f, spec.max)
-            }
+            Value::Number(_) => self.number_allowed(m, v)?,
             _ => true,
         })
+    }
+
+    /// Whether the number `v` from `enum` or `const` satisfies the numeric keywords next to it.
+    fn number_allowed(&self, m: &Map<String, Value>, v: &Value) -> Result<bool> {
+        for (key, inside) in [
+            ("minimum", Ordering::Greater),
+            ("exclusiveMinimum", Ordering::Greater),
+            ("maximum", Ordering::Less),
+            ("exclusiveMaximum", Ordering::Less),
+        ] {
+            let limit = match m.get(key) {
+                None => continue,
+                // Draft 4 wrote `exclusiveMinimum: true` next to `minimum`.
+                Some(Value::Bool(_)) if key.starts_with("exclusive") => continue,
+                Some(limit) => limit,
+            };
+            ensure!(limit.is_number(), "JSON Schema `{key}` must be a number");
+            let draft4 = if inside == Ordering::Greater { "exclusiveMinimum" } else { "exclusiveMaximum" };
+            let exclusive = key == draft4 || m.get(draft4).and_then(Value::as_bool) == Some(true);
+            let order = compare_numbers(v, limit)?;
+            if order != inside && (exclusive || order != Ordering::Equal) {
+                return Ok(false);
+            }
+        }
+        let Some(step) = m.get("multipleOf") else { return Ok(true) };
+        ensure!(step.as_f64().is_some_and(|s| s > 0.0), "JSON Schema `multipleOf` must be a positive number");
+        let whole = |v: &Value| {
+            let small = |f: &f64| f.fract() == 0.0 && f.abs() < EXACT_F64;
+            exact_integer(v).or_else(|| v.as_f64().filter(small).map(|f| f as i128))
+        };
+        match (whole(v), whole(step)) {
+            (Some(v), Some(step)) => Ok(v % step == 0),
+            _ => self.reject_keywords(m, &["multipleOf"]).map(|()| true),
+        }
     }
 
     // ---- Schema intersection (`allOf`, and keywords next to `$ref` / `anyOf`) ----
@@ -1202,8 +1245,8 @@ impl<'a> Compiler<'a> {
     }
 
     fn disjoint_leaves(&self, a: NodeId, b: NodeId, leaves: &[Option<Box<[NodeId]>>], depth: usize) -> bool {
-        let lit = |s: &StrSet| -> Vec<f64> {
-            s.items.iter().filter_map(|x| std::str::from_utf8(x).ok()?.parse().ok()).collect()
+        let lit = |s: &StrSet| -> Vec<Value> {
+            s.items.iter().filter_map(|x| serde_json::from_slice(x).ok()).collect()
         };
         match (&self.nodes[a as usize], &self.nodes[b as usize]) {
             (Node::Any, _) | (_, Node::Any) => false,
@@ -1211,12 +1254,15 @@ impl<'a> Compiler<'a> {
             (Node::Bool(x), Node::Bool(y)) => x.is_some() && y.is_some() && x != y,
             (Node::NumberLiteral(x), Node::NumberLiteral(y)) => {
                 let ys = lit(y);
-                lit(x).iter().all(|v| !ys.contains(v))
+                lit(x).iter().all(|a| ys.iter().all(|b| compare_numbers(a, b).is_ok_and(|o| o != Ordering::Equal)))
             }
             (Node::NumberLiteral(x), Node::Number(s)) | (Node::Number(s), Node::NumberLiteral(x)) => {
-                lit(x).iter().all(|&v| !s.accepts(v))
+                lit(x).iter().all(|v| s.surely_rejects(v))
             }
             (Node::Number(x), Node::Number(y)) => {
+                if let (Some(p), Some(q)) = (x.int, y.int) {
+                    return p.max < q.min || q.max < p.min;
+                }
                 let range = |s: &NumberSpec| match s.int {
                     Some(i) => (
                         Some(Bound { value: i.min as f64, exclusive: false }),
@@ -1227,7 +1273,9 @@ impl<'a> Compiler<'a> {
                 let ((xl, xh), (yl, yh)) = (range(x), range(y));
                 let before = |hi: Option<Bound>, lo: Option<Bound>| match (hi, lo) {
                     (Some(h), Some(l)) => {
-                        h.value < l.value || (h.value == l.value && (h.exclusive || l.exclusive))
+                        h.value < l.value
+                            // Above 2^53, two different limits can round to the same value.
+                            || (h.value == l.value && (h.exclusive || l.exclusive) && h.value.abs() < EXACT_F64)
                     }
                     _ => false,
                 };
@@ -1346,12 +1394,33 @@ fn all_of(a: &Value, b: &Value) -> Value {
     }
 }
 
+/// Every whole number below this has an `f64` of its own.
+const EXACT_F64: f64 = (1u64 << 53) as f64;
+
+/// Compare two JSON numbers. Whole numbers are compared exactly; an `f64` can't tell neighbours above 2^53
+/// apart. Fails if the answer depends on digits that parsing a fraction or an exponent has already lost.
+fn compare_numbers(a: &Value, b: &Value) -> Result<Ordering> {
+    let (whole_a, whole_b) = (exact_integer(a), exact_integer(b));
+    if let (Some(a), Some(b)) = (whole_a, whole_b) {
+        return Ok(a.cmp(&b));
+    }
+    let (Some(x), Some(y)) = (a.as_f64(), b.as_f64()) else { bail!("JSON Schema limits must be numbers") };
+    // Rounding keeps the order, so only a tie can hide a difference.
+    let tie_is_real = [whole_a, whole_b].into_iter().flatten().all(|w| w == x as i128);
+    ensure!(x != y || tie_is_real, "JSON Schema compares {a} with {b}, which is too close to decide");
+    x.partial_cmp(&y).ok_or_else(|| anyhow!("JSON Schema limits must be finite"))
+}
+
 fn exact_integer(v: &Value) -> Option<i128> {
     v.as_i64().map(i128::from).or_else(|| v.as_u64().map(i128::from))
 }
 
 fn pick_number(a: &Value, b: &Value, want_max: bool) -> Value {
-    if let (Some(x), Some(y)) = (exact_integer(a), exact_integer(b)) {
+    let whole = |v: &Value| {
+        let exact = |f: &f64| f.fract() == 0.0 && f.abs() < 1e30;
+        exact_integer(v).or_else(|| v.as_f64().filter(exact).map(|f| f as i128))
+    };
+    if let (Some(x), Some(y)) = (whole(a), whole(b)) {
         return if (y > x) == want_max { b.clone() } else { a.clone() };
     }
     let (x, y) = (a.as_f64().unwrap_or(0.0), b.as_f64().unwrap_or(0.0));

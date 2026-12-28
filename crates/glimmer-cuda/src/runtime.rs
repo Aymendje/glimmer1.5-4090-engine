@@ -1,4 +1,5 @@
 use crate::ffi;
+pub use crate::ffi::VocabOrder;
 use anyhow::{bail, Result};
 use std::os::raw::c_void;
 use std::ptr;
@@ -9,6 +10,13 @@ fn check(rc: i32, op: &str) -> Result<()> {
         bail!("CUDA op `{op}` failed with code {rc}");
     }
     Ok(())
+}
+
+/// GPU memory that is not allocated by anyone, in bytes.
+pub fn free_gpu_memory() -> Result<usize> {
+    let mut bytes = 0;
+    check(unsafe { ffi::glimmer_cuda_mem_free(&mut bytes) }, "cudaMemGetInfo")?;
+    Ok(bytes)
 }
 
 /// Owned GPU device buffer (`cudaMalloc` / `cudaFree`).
@@ -612,11 +620,12 @@ pub fn rt_swiglu(stream: &CudaStream, gate: &GpuBuf, up: &GpuBuf, out: &GpuBuf, 
 }
 
 pub fn rt_logit_softcap_argmax(
-    stream: &CudaStream, logits: &GpuBuf, vocab_size: i32, scale: f32, softcap: f32, d_argmax: Option<&GpuBuf>,
+    stream: &CudaStream, logits: &GpuBuf, vocab_size: i32, scale: f32, softcap: f32, order: VocabOrder,
+    d_argmax: Option<&GpuBuf>,
 ) -> Result<()> {
     let out_ptr = d_argmax.map(|b| b.as_mut_ptr() as *mut u32).unwrap_or(ptr::null_mut());
     check(
-        unsafe { ffi::glimmer_rt_logit_softcap_argmax(stream.ptr, logits.as_f32_mut_ptr(), vocab_size, scale, softcap, out_ptr) },
+        unsafe { ffi::glimmer_rt_logit_softcap_argmax(stream.ptr, logits.as_f32_mut_ptr(), vocab_size, scale, softcap, order, out_ptr) },
         "rt_logit_softcap_argmax",
     )
 }
@@ -1451,7 +1460,7 @@ pub fn rt_q6k_gemm_m16(
 #[allow(clippy::too_many_arguments)]
 pub fn rt_batch_softcap_argmax(
     stream: &CudaStream, logits: &GpuBuf, m: i32, vocab_size: i32, scale: f32, softcap: f32,
-    apply_softcap: bool, d_argmax_out: Option<&GpuBuf>, ws_tmp: Option<&GpuBuf>,
+    apply_softcap: bool, order: VocabOrder, d_argmax_out: Option<&GpuBuf>, ws_tmp: Option<&GpuBuf>,
 ) -> Result<()> {
     let out_ptr = d_argmax_out.map(|b| b.as_mut_ptr() as *mut u32).unwrap_or(ptr::null_mut());
     let tmp_ptr = ws_tmp.map(|b| b.as_mut_ptr()).unwrap_or(ptr::null_mut());
@@ -1459,7 +1468,7 @@ pub fn rt_batch_softcap_argmax(
         unsafe {
             ffi::glimmer_rt_batch_softcap_argmax(
                 stream.ptr, logits.as_f32_mut_ptr(), m, vocab_size, scale, softcap,
-                if apply_softcap { 1 } else { 0 }, out_ptr, tmp_ptr,
+                if apply_softcap { 1 } else { 0 }, order, out_ptr, tmp_ptr,
             )
         },
         "rt_batch_softcap_argmax",
@@ -1483,13 +1492,13 @@ pub fn rt_batch_top16(
 }
 
 pub fn rt_batch_top64(
-    stream: &CudaStream, logits: &GpuBuf, m: i32, vocab_size: i32,
+    stream: &CudaStream, logits: &GpuBuf, m: i32, vocab_size: i32, order: VocabOrder,
     d_top_ids: &GpuBuf, d_top_vals: &GpuBuf, ws_tmp: &GpuBuf,
 ) -> Result<()> {
     check(
         unsafe {
             ffi::glimmer_rt_batch_top64(
-                stream.ptr, logits.as_f32_ptr(), m, vocab_size,
+                stream.ptr, logits.as_f32_ptr(), m, vocab_size, order,
                 d_top_ids.as_mut_ptr() as *mut u32, d_top_vals.as_f32_mut_ptr(),
                 ws_tmp.as_mut_ptr(),
             )
@@ -1501,12 +1510,12 @@ pub fn rt_batch_top64(
 #[allow(clippy::too_many_arguments)]
 pub fn rt_batch_softcap_top64(
     stream: &CudaStream, logits: &GpuBuf, m: i32, vocab_size: i32, scale: f32, softcap: f32,
-    d_top_ids: &GpuBuf, d_top_vals: &GpuBuf, ws_tmp: &GpuBuf,
+    order: VocabOrder, d_top_ids: &GpuBuf, d_top_vals: &GpuBuf, ws_tmp: &GpuBuf,
 ) -> Result<()> {
     check(
         unsafe {
             ffi::glimmer_rt_batch_softcap_top64(
-                stream.ptr, logits.as_f32_mut_ptr(), m, vocab_size, scale, softcap,
+                stream.ptr, logits.as_f32_mut_ptr(), m, vocab_size, scale, softcap, order,
                 d_top_ids.as_mut_ptr() as *mut u32, d_top_vals.as_f32_mut_ptr(),
                 ws_tmp.as_mut_ptr(),
             )

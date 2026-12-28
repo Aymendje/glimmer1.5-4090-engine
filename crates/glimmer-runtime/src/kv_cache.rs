@@ -1,4 +1,6 @@
 use anyhow::{ensure, Context, Result};
+use glimmer_core::config::Glimmer15Config;
+use glimmer_core::digest::{hash_bytes, hash_large};
 use glimmer_cuda::runtime::{
     rt_kv_park_global_layer, rt_kv_park_pages_layer, rt_kv_restore_global_layer,
     rt_kv_restore_pages_layer, CudaStream, GpuBuf, PinnedHostBuf,
@@ -119,18 +121,50 @@ pub enum LayerKv {
     Global(GlobalLayerKv),
 }
 
+/// The positions a ring buffer still holds, `start..end`. This is about what was physically written:
+/// shortening the token list of a conversation does not bring overwritten rows back.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RingSpan {
+    pub start: usize,
+    pub end: usize,
+}
+
+impl RingSpan {
+    /// Record a write of rows `pos..pos + rows` to a ring of `size` rows, including rows that are rejected
+    /// later. Call it before the write: if that fails half way, the old rows are gone all the same.
+    pub fn write(&mut self, pos: usize, rows: usize, size: usize) {
+        if pos < self.start || pos > self.end {
+            self.start = pos; // nothing before it belongs to this conversation
+        }
+        self.end = pos + rows;
+        self.start = self.start.max(self.end.saturating_sub(size));
+    }
+
+    /// Whether the row at position `at` can be computed, which reads the `window - 1` rows before it.
+    fn reaches(&self, at: usize, window: usize) -> bool {
+        at <= self.end && self.start <= (at + 1).saturating_sub(window)
+    }
+}
+
 /// Snapshot of an active conversation's entire hybrid KV state parked in pinned DDR4 RAM.
 /// At 1M context: 3.66 GiB global + 97.5 MiB F16 (or 51.8 MiB Q8) SWA -> parks/restores in ~165 ms over PCIe 4.0 x16!
 pub struct ParkedSlot {
     pub tokens: Vec<u32>,
     pub seq_len: usize,
+    /// What the saved sliding-window and drafter rings hold.
+    pub written: RingSpan,
+    pub taps: RingSpan,
     pub global_pinned: PinnedHostBuf,
     pub swa_pinned: PinnedHostBuf,
     pub dflash_pinned: Option<PinnedHostBuf>,
     pub last_used: Instant,
 }
 
-/// Fixed-size header of a `.kvpaged` file. Followed by the tokens, the global pages and the SWA ring.
+/// Fixed-size header of a `.kvpaged` file. Followed by the tokens, the global pages, the sliding-window
+/// rings and optionally the drafter's ring.
+///
+/// A wrong value in the cache would change replies without any error. So every section has a checksum, and
+/// so has the header, which is checked before anything is believed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SnapshotHeader {
     magic: [u8; 4],
@@ -146,10 +180,27 @@ struct SnapshotHeader {
     /// The drafter's ring, which is optional, and the position up to which it was filled.
     dflash_bytes: u64,
     dflash_end: u64,
+    /// Hash of the drafter that filled the ring.
+    drafter: u64,
+    /// Of the tokens, the global pages, the sliding-window rings and the drafter's ring.
+    checksums: [u64; 4],
+}
+
+/// What this engine writes, and what a file must match to be read.
+struct SnapshotLayout {
+    magic: [u8; 4],
+    fingerprint: u64,
+    geometry: [u64; 4],
+    page_bytes: u64,
+    swa_bytes: u64,
+    /// The hash and the ring size of the drafter in use.
+    drafter: Option<(u64, u64)>,
 }
 
 impl SnapshotHeader {
-    const LEN: usize = 4 + 6 * 8 + 1 + 6 * 8;
+    const FIELDS: usize = 4 + 6 * 8 + 1 + 6 * 8 + 5 * 8;
+    /// The fields and their checksum.
+    const LEN: usize = Self::FIELDS + 8;
 
     fn to_bytes(&self) -> [u8; Self::LEN] {
         let mut out = Vec::with_capacity(Self::LEN);
@@ -159,15 +210,20 @@ impl SnapshotHeader {
         out.extend(self.earliest_valid_pos.to_le_bytes());
         out.push(u8::from(self.abl_on));
         let sizes = [self.n_tokens, self.n_pages, self.global_bytes, self.swa_bytes, self.dflash_bytes, self.dflash_end];
-        for v in sizes {
+        for v in sizes.into_iter().chain([self.drafter]).chain(self.checksums) {
             out.extend(v.to_le_bytes());
         }
+        out.extend(hash_bytes(0, &out).to_le_bytes());
         out.try_into().expect("header size")
     }
 
-    fn from_bytes(raw: &[u8; Self::LEN]) -> Self {
+    /// `None` if the header is damaged or from another version.
+    fn from_bytes(raw: &[u8; Self::LEN]) -> Option<Self> {
         let u = |at: usize| u64::from_le_bytes(raw[at..at + 8].try_into().unwrap());
-        Self {
+        if u(Self::FIELDS) != hash_bytes(0, &raw[..Self::FIELDS]) {
+            return None;
+        }
+        Some(Self {
             magic: raw[..4].try_into().unwrap(),
             fingerprint: u(4),
             geometry: [u(12), u(20), u(28), u(36)],
@@ -179,25 +235,95 @@ impl SnapshotHeader {
             swa_bytes: u(77),
             dflash_bytes: u(85),
             dflash_end: u(93),
-        }
+            drafter: u(101),
+            checksums: [u(109), u(117), u(125), u(133)],
+        })
     }
 
     /// Check every size against the others and the real file before allocating anything from them.
-    fn is_consistent(&self, file_len: u64, page_bytes: u64, swa_bytes: u64, ring_bytes: u64) -> bool {
+    fn is_consistent(&self, file_len: u64, layout: &SnapshotLayout) -> bool {
         let page = crate::paged_kv::PAGE_SIZE as u64;
+        let sizes = [Self::LEN as u64, self.global_bytes, self.swa_bytes, self.dflash_bytes];
         self.n_pages > 0
             && self.n_pages.checked_mul(page) == Some(self.n_tokens)
             && self.n_tokens <= self.geometry[0]
             && self.earliest_valid_pos <= self.n_tokens
-            && self.n_pages.checked_mul(page_bytes) == Some(self.global_bytes)
-            && self.swa_bytes == swa_bytes
+            && self.n_pages.checked_mul(layout.page_bytes) == Some(self.global_bytes)
+            && self.swa_bytes == layout.swa_bytes
             && if self.dflash_bytes == 0 {
                 self.dflash_end == 0
             } else {
-                self.dflash_bytes == ring_bytes && (self.n_tokens..=self.geometry[0]).contains(&self.dflash_end)
+                (self.n_tokens..=self.geometry[0]).contains(&self.dflash_end)
             }
-            && Self::LEN as u64 + self.n_tokens * 4 + self.global_bytes + self.swa_bytes + self.dflash_bytes == file_len
+            && sizes.iter().try_fold(self.n_tokens * 4, |sum: u64, &v| sum.checked_add(v)) == Some(file_len)
     }
+
+    /// Whether the drafter in use can continue from the saved ring. Another drafter can't, even one of the
+    /// same shape: it would draft from numbers that mean nothing to it.
+    fn ring_fits(&self, layout: &SnapshotLayout) -> bool {
+        self.dflash_bytes > 0 && layout.drafter == Some((self.drafter, self.dflash_bytes))
+    }
+}
+
+/// Write one saved entry. `header` needs everything but the sizes and checksums of the sections.
+fn write_snapshot(
+    out: &mut impl Write,
+    mut header: SnapshotHeader,
+    tokens: &[u32],
+    global: &[u8],
+    swa: &[u8],
+    ring: &[u8],
+) -> Result<()> {
+    let tokens: Vec<u8> = tokens.iter().flat_map(|t| t.to_le_bytes()).collect();
+    let sections = [tokens.as_slice(), global, swa, ring];
+    [header.global_bytes, header.swa_bytes, header.dflash_bytes] = [global, swa, ring].map(|s| s.len() as u64);
+    header.checksums = sections.map(hash_large);
+    out.write_all(&header.to_bytes())?;
+    for section in sections {
+        out.write_all(section)?;
+    }
+    Ok(())
+}
+
+/// Read and check the header of a saved entry. `Ok(None)` if it belongs to another model, configuration or
+/// version, which is normal after a change.
+fn read_snapshot_header(f: &mut impl Read, file_len: u64, layout: &SnapshotLayout) -> Result<Option<SnapshotHeader>> {
+    let mut raw = [0u8; SnapshotHeader::LEN];
+    f.read_exact(&mut raw[..4])?;
+    if raw[..4] != layout.magic {
+        return Ok(None);
+    }
+    f.read_exact(&mut raw[4..])?;
+    let header = SnapshotHeader::from_bytes(&raw).context("the header is damaged")?;
+    if header.fingerprint != layout.fingerprint || header.geometry != layout.geometry {
+        return Ok(None);
+    }
+    ensure!(header.is_consistent(file_len, layout), "the sizes do not add up");
+    Ok(Some(header))
+}
+
+/// Read the sections after `header` into buffers of the right size, and check them. Returns the tokens, and
+/// whether the drafter's ring is good. A damaged ring only costs draft quality, so it is left out; anything
+/// else that is damaged makes the entry unusable.
+fn read_snapshot_body(
+    f: &mut impl Read,
+    header: &SnapshotHeader,
+    global: &mut [u8],
+    swa: &mut [u8],
+    ring: Option<&mut [u8]>,
+) -> Result<(Vec<u32>, bool)> {
+    let mut tokens = vec![0u8; header.n_tokens as usize * 4];
+    for (i, section) in [tokens.as_mut_slice(), global, swa].into_iter().enumerate() {
+        f.read_exact(section)?;
+        ensure!(
+            hash_large(section) == header.checksums[i],
+            "the {} are damaged",
+            ["tokens", "global pages", "sliding-window rings"][i]
+        );
+    }
+    let ring_ok = ring.is_some_and(|r| f.read_exact(r).is_ok() && hash_large(r) == header.checksums[3]);
+    let tokens = tokens.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+    Ok((tokens, ring_ok))
 }
 
 pub struct HybridKvCache {
@@ -209,6 +335,8 @@ pub struct HybridKvCache {
     /// incompatible disk snapshots are automatically ignored on startup. `None` until
     /// `GlimmerEngine::enable_snapshots`; without it, nothing is saved or restored.
     pub config_fingerprint: Option<u64>,
+    /// The same for the drafter, whose rings are saved along with the target model's.
+    pub drafter_fingerprint: Option<u64>,
     pub layers: Vec<LayerKv>,
     pub n_global: usize,
     pub n_swa: usize,
@@ -217,6 +345,8 @@ pub struct HybridKvCache {
     /// Currently resident tokens in GPU KV cache (single-request CLI / legacy path).
     pub active_slot_id: String,
     pub active_tokens: Vec<u32>,
+    /// What slot 0's sliding-window rings hold (same path; paged requests keep their own account).
+    pub active_written: RingSpan,
 
     /// Multi-slot DDR4 parked sessions (keyed by slot_id) so a short request never wipes a long session!
     pub parked: HashMap<String, ParkedSlot>,
@@ -315,12 +445,14 @@ impl HybridKvCache {
             max_batch,
             swa_q8,
             config_fingerprint: None,
+            drafter_fingerprint: None,
             layers,
             n_global,
             n_swa,
             total_vram_bytes,
             active_slot_id: "default".to_string(),
             active_tokens: Vec::new(),
+            active_written: RingSpan::default(),
             parked: HashMap::new(),
             max_parked_bytes: 64 * 1024 * 1024 * 1024, // up to 64 GiB of the 128 GiB DDR4!
             slot_idle_ttl: Some(Duration::from_secs(7200)), // 2 hours default idle TTL
@@ -332,8 +464,15 @@ impl HybridKvCache {
         })
     }
 
-    fn snapshot_geometry(&self) -> [u64; 4] {
-        [self.max_ctx, self.swa_ring, self.n_global, self.n_swa].map(|v| v as u64)
+    fn snapshot_layout(&self) -> Result<SnapshotLayout> {
+        Ok(SnapshotLayout {
+            magic: if self.swa_q8 { *b"GKPA" } else { *b"GKP9" },
+            fingerprint: self.config_fingerprint.context("snapshots are not enabled for this engine")?,
+            geometry: [self.max_ctx, self.swa_ring, self.n_global, self.n_swa].map(|v| v as u64),
+            page_bytes: (self.n_global * Self::global_page_layer_bytes()) as u64,
+            swa_bytes: self.swa_slot_total_bytes() as u64,
+            drafter: self.drafter_fingerprint.map(|hash| (hash, self.ring_bytes as u64)),
+        })
     }
 
     #[inline]
@@ -671,6 +810,11 @@ impl HybridKvCache {
         self.active_tokens.clear();
     }
 
+    /// Announce that `rows` rows are about to be written after the active tokens.
+    pub fn before_write(&mut self, rows: usize) {
+        self.active_written.write(self.active_tokens.len(), rows, self.swa_ring);
+    }
+
     fn global_layer_active_bytes(&self, seq_len: usize) -> usize {
         seq_len * 288
     }
@@ -684,10 +828,6 @@ impl HybridKvCache {
                     + p.dflash_pinned.as_ref().map(|b| b.len_bytes()).unwrap_or(0)
             })
             .sum()
-    }
-
-    fn paged_snapshot_magic(&self) -> &'static [u8; 4] {
-        if self.swa_q8 { b"GKP8" } else { b"GKP7" }
     }
 
     /// Park the currently active GPU KV cache (slot 0 + optional DFlash 2 ring) into pinned DDR4 RAM over PCIe 4.0 x16!
@@ -752,6 +892,8 @@ impl HybridKvCache {
             ParkedSlot {
                 tokens: self.active_tokens.clone(),
                 seq_len,
+                written: self.active_written,
+                taps: dflash.map(|d| d.solo_taps()).unwrap_or_default(),
                 global_pinned,
                 swa_pinned,
                 dflash_pinned,
@@ -765,10 +907,13 @@ impl HybridKvCache {
     pub fn restore_slot(
         &mut self,
         slot_id: &str,
-        dflash: Option<&crate::dflash::DFlash2Drafter>,
+        dflash: Option<&mut crate::dflash::DFlash2Drafter>,
         stream: &CudaStream,
     ) -> Result<f64> {
         let t0 = Instant::now();
+        ensure!(self.parked.contains_key(slot_id), "no parked KV slot `{slot_id}`");
+        // If a copy below fails, slot 0 holds a mix of two conversations. Neither may be continued then.
+        self.clear_active();
         let (seq_len, swa_ptr, dflash_ptr) = {
             let slot = self
                 .parked
@@ -804,7 +949,7 @@ impl HybridKvCache {
         unsafe {
             self.restore_swa_slot(0, &*swa_ptr, stream)?;
             if let (Some(df), Some(df_ptr)) = (dflash, dflash_ptr) {
-                df.restore_rings(&*df_ptr, stream)?;
+                df.restore_solo_rings(&*df_ptr, self.parked[slot_id].taps, stream)?;
             }
         }
         stream.sync()?;
@@ -814,29 +959,22 @@ impl HybridKvCache {
         slot_mut.last_used = Instant::now();
         self.active_slot_id = slot_id.to_string();
         self.active_tokens = slot_mut.tokens.clone();
+        self.active_written = slot_mut.written;
         Ok(ms)
     }
 
-    pub fn safe_prefix_len(&self, cached: &[u32], prompt: &[u32]) -> usize {
-        let mut lcp = 0usize;
-        let limit = cached.len().min(prompt.len());
-        while lcp < limit && cached[lcp] == prompt[lcp] {
-            lcp += 1;
-        }
-        if lcp == prompt.len() && lcp > 0 {
-            lcp -= 1;
-        }
-        // The last step may have written up to 15 rejected drafts past the end of `cached`.
-        if (cached.len() + 15).saturating_sub(lcp) > self.swa_ring.saturating_sub(2048) {
-            return 0;
-        }
-        lcp
+    /// How much of `prompt` can be taken from a slot with the tokens `cached`, whose sliding-window rings
+    /// hold `written`. At least one token is left to compute, since the reply needs its scores.
+    pub fn safe_prefix_len(&self, cached: &[u32], written: RingSpan, prompt: &[u32]) -> usize {
+        let common = cached.iter().zip(prompt).take_while(|(a, b)| a == b).count();
+        let len = common.min(prompt.len().saturating_sub(1));
+        if written.reaches(len, Glimmer15Config::DEFAULT.swa_window) { len } else { 0 }
     }
 
     /// Persist up to `max_entries` warm Radix+SWA snapshots from `PagedKvPool` to `dir` as `.kvpaged`
     /// files on graceful SIGTERM so warm prefixes survive container restarts in Unified Paged Mode!
-    /// Uses versioned magic (`GKP7`/`GKP8`, coalesced plane-major pages), model/config fingerprint,
-    /// `earliest_valid_pos`, `abl_on`, checked writes, and atomic rename publication.
+    /// See `SnapshotHeader` for the format (`GKP9`, or `GKPA` with Q8 rings). The files become visible
+    /// together, once all of them are complete.
     pub fn save_paged_radix_to_dir(
         &self,
         pool: &crate::paged_kv::PagedKvPool,
@@ -844,10 +982,9 @@ impl HybridKvCache {
         max_entries: usize,
         stream: &CudaStream,
     ) -> Result<usize> {
-        let fingerprint = self.config_fingerprint.context("snapshots are not enabled for this engine")?;
+        let layout = self.snapshot_layout()?;
         std::fs::create_dir_all(dir)?;
         let snaps = pool.export_intact_snapshots(max_entries);
-        let magic = self.paged_snapshot_magic();
         let t0 = Instant::now();
         if snaps.is_empty() { return Ok(0); }
         let saved = snaps.len();
@@ -856,24 +993,28 @@ impl HybridKvCache {
                 let global_buf = self.park_global_pages(&pages, stream)
                     .with_context(|| format!("copying snapshot {idx}"))?;
                 let mut f = std::fs::File::create_new(stage.join(format!("radix_{idx:02}.kvpaged")))?;
+                let bytes = |buf: &PinnedHostBuf| unsafe {
+                    std::slice::from_raw_parts(buf.as_ptr() as *const u8, buf.len_bytes())
+                };
+                let ring = snap.dflash_pinned.as_ref().zip(self.drafter_fingerprint);
                 let header = SnapshotHeader {
-                    magic: *magic,
-                    fingerprint,
-                    geometry: self.snapshot_geometry(),
+                    magic: layout.magic,
+                    fingerprint: layout.fingerprint,
+                    geometry: layout.geometry,
                     earliest_valid_pos: snap.earliest_valid_pos as u64,
                     abl_on: snap.abl_on,
                     n_tokens: snap.tokens.len() as u64,
                     n_pages: pages.len() as u64,
-                    global_bytes: global_buf.len_bytes() as u64,
-                    swa_bytes: snap.swa_pinned.len_bytes() as u64,
-                    dflash_bytes: snap.dflash_pinned.as_ref().map_or(0, |b| b.len_bytes()) as u64,
-                    dflash_end: snap.dflash_pinned.as_ref().map_or(0, |_| snap.dflash_end) as u64,
+                    dflash_end: ring.map_or(0, |_| snap.dflash_end) as u64,
+                    drafter: ring.map_or(0, |(_, hash)| hash),
+                    // Filled in by `write_snapshot`.
+                    global_bytes: 0,
+                    swa_bytes: 0,
+                    dflash_bytes: 0,
+                    checksums: [0; 4],
                 };
-                f.write_all(&header.to_bytes())?;
-                f.write_all(&snap.tokens.iter().flat_map(|t| t.to_le_bytes()).collect::<Vec<u8>>())?;
-                for buf in [Some(&global_buf), Some(&snap.swa_pinned), snap.dflash_pinned.as_ref()].into_iter().flatten() {
-                    f.write_all(unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u8, buf.len_bytes()) })?;
-                }
+                let ring = ring.map_or(&[][..], |(buf, _)| bytes(buf));
+                write_snapshot(&mut f, header, &snap.tokens, bytes(&global_buf), bytes(&snap.swa_pinned), ring)?;
                 f.sync_all()?;
             }
             Ok(())
@@ -888,8 +1029,62 @@ impl HybridKvCache {
         Ok(saved)
     }
 
+    /// Load one saved entry into `pool`. `Ok(false)` if it isn't for this engine or doesn't fit any more.
+    fn load_snapshot(
+        &mut self,
+        path: &Path,
+        layout: &SnapshotLayout,
+        pool: &mut crate::paged_kv::PagedKvPool,
+        stream: &CudaStream,
+    ) -> Result<bool> {
+        let mut f = std::fs::File::open(path)?;
+        let file_len = f.metadata()?.len();
+        let Some(header) = read_snapshot_header(&mut f, file_len, layout)? else { return Ok(false) };
+        let n_pages = header.n_pages as usize;
+        if !pool.can_alloc_pages(n_pages) {
+            return Ok(false);
+        }
+        let mut global = PinnedHostBuf::alloc(header.global_bytes as usize)?;
+        let mut swa = self.acquire_swa_pinned()?;
+        // Without the ring the entry is still worth loading: the drafter then starts from what follows.
+        let mut ring = if header.ring_fits(layout) { self.acquire_ring_pinned().ok() } else { None };
+        // Everything is checked before the GPU or the pool sees any of it.
+        let body = read_snapshot_body(
+            &mut f, &header, global.as_mut_slice(), swa.as_mut_slice(), ring.as_mut().map(|r| r.as_mut_slice()),
+        );
+        let (tokens, ring_ok) = match body {
+            Ok(body) => body,
+            Err(e) => {
+                ring.into_iter().chain([swa]).for_each(|buf| self.recycle_pinned(buf));
+                return Err(e);
+            }
+        };
+        if !ring_ok {
+            ring.take().into_iter().for_each(|buf| self.recycle_pinned(buf));
+        }
+        let restored = pool.alloc_pages(n_pages).and_then(|pages| {
+            self.restore_global_pages(&pages, &global, stream).inspect_err(|_| pool.release_pages(&pages))?;
+            Ok(pages)
+        });
+        let pages = match restored {
+            Ok(pages) => pages,
+            Err(e) => {
+                ring.into_iter().chain([swa]).for_each(|buf| self.recycle_pinned(buf));
+                return Err(e);
+            }
+        };
+        let dflash_end = if ring.is_some() { header.dflash_end as usize } else { 0 };
+        let unused = pool.register_prefix_full(
+            &tokens, &pages, swa, None, ring, header.earliest_valid_pos as usize, header.abl_on, &[],
+        );
+        pool.set_dflash_end(&tokens, header.abl_on, dflash_end);
+        unused.into_iter().for_each(|b| self.recycle_pinned(b));
+        pool.release_pages(&pages); // ref_count=0 so cached & evictable!
+        Ok(true)
+    }
+
     /// Reload persisted `.kvpaged` Radix+SWA snapshots directly into `PagedKvPool` on startup!
-    /// Rejects legacy snapshots without `GKP7`/`GKP8` magic or mismatched `config_fingerprint`.
+    /// Files of other versions, models or settings are left alone; damaged ones are reported and skipped.
     pub fn load_paged_radix_from_dir(
         &mut self,
         pool: &mut crate::paged_kv::PagedKvPool,
@@ -899,7 +1094,7 @@ impl HybridKvCache {
         if !dir.is_dir() {
             return Ok(0);
         }
-        let fingerprint = self.config_fingerprint.context("snapshots are not enabled for this engine")?;
+        let layout = self.snapshot_layout()?;
         let t0 = Instant::now();
         let mut loaded = 0usize;
         if let Err(e) = remove_leftovers(dir) {
@@ -911,64 +1106,10 @@ impl HybridKvCache {
             if path.extension().and_then(|s| s.to_str()) != Some("kvpaged") {
                 continue;
             }
-            let Ok(mut f) = std::fs::File::open(&path) else { continue };
-            let Ok(file_len) = f.metadata().map(|m| m.len()) else { continue };
-            let mut raw = [0u8; SnapshotHeader::LEN];
-            if f.read_exact(&mut raw).is_err() {
-                continue;
-            }
-            let header = SnapshotHeader::from_bytes(&raw);
-            if header.magic != *self.paged_snapshot_magic()
-                || header.fingerprint != fingerprint
-                || header.geometry != self.snapshot_geometry()
-            {
-                continue; // written by another model, configuration or version
-            }
-            let page_bytes = (self.n_global * Self::global_page_layer_bytes()) as u64;
-            let swa_bytes = self.swa_slot_total_bytes() as u64;
-            if !header.is_consistent(file_len, page_bytes, swa_bytes, self.ring_bytes as u64) {
-                eprintln!("[glimmer-kv] Ignoring damaged snapshot {}", path.display());
-                continue;
-            }
-            let n_pages = header.n_pages as usize;
-            if !pool.can_alloc_pages(n_pages) {
-                continue;
-            }
-            let mut tok_bytes = vec![0u8; header.n_tokens as usize * 4];
-            if f.read_exact(&mut tok_bytes).is_err() { continue; }
-            let tokens: Vec<u32> = tok_bytes
-                .chunks_exact(4)
-                .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
-                .collect();
-            let Ok(mut g_buf) = PinnedHostBuf::alloc(header.global_bytes as usize) else { continue };
-            let Ok(mut s_buf) = self.acquire_swa_pinned() else { continue };
-            if f.read_exact(g_buf.as_mut_slice()).is_err() { continue; }
-            if f.read_exact(s_buf.as_mut_slice()).is_err() { continue; }
-            let mut ring = None;
-            if header.dflash_bytes > 0 {
-                let Ok(mut buf) = self.acquire_ring_pinned() else { continue };
-                if f.read_exact(buf.as_mut_slice()).is_err() { continue; }
-                ring = Some(buf);
-            }
-
-            let Ok(pages) = pool.alloc_pages(n_pages) else { continue };
-            if self.restore_global_pages(&pages, &g_buf, stream).is_ok() {
-                let unused = pool.register_prefix_full(
-                    &tokens,
-                    &pages,
-                    s_buf,
-                    None,
-                    ring,
-                    header.earliest_valid_pos as usize,
-                    header.abl_on,
-                    &[],
-                );
-                pool.set_dflash_end(&tokens, header.abl_on, header.dflash_end as usize);
-                unused.into_iter().for_each(|b| self.recycle_pinned(b));
-                pool.release_pages(&pages); // ref_count=0 so cached & evictable!
-                loaded += 1;
-            } else {
-                pool.release_pages(&pages);
+            match self.load_snapshot(&path, &layout, pool, stream) {
+                Ok(true) => loaded += 1,
+                Ok(false) => {}
+                Err(e) => eprintln!("[glimmer-kv] Ignoring saved cache {}: {e:#}", path.display()),
             }
         }
         if loaded > 0 {
@@ -986,35 +1127,198 @@ impl HybridKvCache {
 mod tests {
     use super::*;
 
+    /// A ring buffer that remembers which position each row belongs to.
+    #[derive(Clone)]
+    struct Slot {
+        rows: Vec<Option<usize>>,
+        tokens: Vec<u32>,
+        span: RingSpan,
+    }
+
+    impl Slot {
+        fn new(ring: usize) -> Self {
+            Self { rows: vec![None; ring], tokens: Vec::new(), span: RingSpan::default() }
+        }
+
+        /// Write `tokens`, then `rejected` more rows that are not kept.
+        fn write(&mut self, tokens: &[u32], rejected: usize) {
+            let (pos, n, ring) = (self.tokens.len(), tokens.len() + rejected, self.rows.len());
+            self.span.write(pos, n, ring);
+            for p in pos..pos + n {
+                self.rows[p % ring] = Some(p);
+            }
+            self.tokens.extend_from_slice(tokens);
+        }
+
+        /// Whether every row that the token at position `at` attends to is still there.
+        fn can_continue(&self, at: usize) -> bool {
+            ((at + 1).saturating_sub(2048)..at).all(|p| self.rows[p % self.rows.len()] == Some(p))
+        }
+    }
+
     #[test]
-    fn damaged_snapshot_headers_are_rejected_before_allocating() {
-        let good = SnapshotHeader {
-            magic: *b"GKP5",
+    fn a_second_rewind_does_not_reuse_overwritten_rows() {
+        let kv = HybridKvCache::new(&[], 8192, 2560, 1, false).unwrap();
+        let mut slot = Slot::new(2560);
+        slot.write(&vec![0; 4096], 0);
+        let prompt = |same: usize, last: u32| [vec![0; same], vec![last]].concat();
+        let hit = kv.safe_prefix_len(&slot.tokens, slot.span, &prompt(3696, 1));
+        assert_eq!(hit, 3696);
+        slot.tokens.truncate(hit);
+        slot.write(&[1], 0);
+        assert_eq!(slot.span, RingSpan { start: 1536, end: 3697 }, "rewinding brings no row back");
+        assert_eq!(kv.safe_prefix_len(&slot.tokens, slot.span, &prompt(3296, 2)), 0, "287 rows are missing");
+        // Position 1536 is the oldest one left, so 3583 is the first token that can still be computed.
+        assert_eq!(kv.safe_prefix_len(&slot.tokens, slot.span, &prompt(3583, 2)), 3583);
+        assert_eq!(kv.safe_prefix_len(&slot.tokens, slot.span, &prompt(3582, 2)), 0);
+        // The same prompt again: its last token is computed once more.
+        let again = slot.tokens.clone();
+        assert_eq!(kv.safe_prefix_len(&slot.tokens, slot.span, &again), 3696);
+        assert_eq!(kv.safe_prefix_len(&slot.tokens, slot.span, &[]), 0);
+    }
+
+    #[test]
+    fn reuse_matches_what_the_ring_really_holds() {
+        let mut rng = 0x5EEDu64;
+        let mut below = |n: usize| {
+            rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (rng >> 33) as usize % n
+        };
+        let (mut hits, mut misses) = (0, 0);
+        for ring in [2048, 2049, 2064, 2560, 3072] {
+            let kv = HybridKvCache::new(&[], 16_384, ring, 1, false).unwrap();
+            // Conversations share a prefix of zeros, so that prompts rewind to all kinds of places.
+            let mut slots = [Slot::new(ring), Slot::new(ring)]; // one active, one parked
+            for turn in 0..400u32 {
+                let same = below(6000);
+                let prompt: Vec<u32> = [vec![0; same], vec![turn + 1; 1 + below(40)]].concat();
+                if below(4) == 0 {
+                    slots.swap(0, 1);
+                }
+                let slot = &mut slots[0];
+                let hit = kv.safe_prefix_len(&slot.tokens, slot.span, &prompt);
+                let common = slot.tokens.iter().zip(&prompt).take_while(|(a, b)| a == b).count();
+                let best = common.min(prompt.len() - 1);
+                assert_eq!(hit, if slot.can_continue(best) { best } else { 0 }, "ring {ring}, turn {turn}");
+                *(if hit > 0 { &mut hits } else { &mut misses }) += 1;
+                slot.tokens.truncate(hit);
+                for chunk in prompt[hit..].chunks(512) {
+                    slot.write(chunk, 0);
+                }
+                for _ in 0..below(6) {
+                    let kept = 1 + below(16);
+                    slot.write(&vec![0; kept], below(17 - kept)); // a speculative step
+                }
+            }
+        }
+        assert!(hits > 200 && misses > 200, "{hits} hits, {misses} misses");
+    }
+
+    const RING: u64 = 77;
+
+    fn layout() -> SnapshotLayout {
+        SnapshotLayout {
+            magic: *b"GKP9",
             fingerprint: 0x1234,
             geometry: [1 << 20, 2560, 13, 39],
-            earliest_valid_pos: 64,
-            abl_on: true,
-            n_tokens: 192,
-            n_pages: 3,
-            global_bytes: 3 * 1000,
+            page_bytes: 1000,
             swa_bytes: 500,
-            dflash_bytes: 0,
-            dflash_end: 0,
+            drafter: Some((0xD4AF, RING)),
+        }
+    }
+
+    /// A saved entry of three pages, with or without the drafter's ring.
+    fn saved(with_ring: bool) -> Vec<u8> {
+        let l = layout();
+        let header = SnapshotHeader {
+            magic: l.magic, fingerprint: l.fingerprint, geometry: l.geometry, earliest_valid_pos: 64, abl_on: true,
+            n_tokens: 192, n_pages: 3, global_bytes: 0, swa_bytes: 0, dflash_bytes: 0,
+            dflash_end: if with_ring { 200 } else { 0 }, drafter: if with_ring { 0xD4AF } else { 0 }, checksums: [0; 4],
         };
-        let raw = good.to_bytes();
-        assert_eq!(SnapshotHeader::from_bytes(&raw), good);
-        let file_len = SnapshotHeader::LEN as u64 + 192 * 4 + 3000 + 500;
-        assert!(good.is_consistent(file_len, 1000, 500, 77));
-        assert!(!good.is_consistent(file_len - 1, 1000, 500, 77), "truncated file");
-        // Any changed size field, however large, must be caught without overflowing.
-        for at in 44..SnapshotHeader::LEN {
-            if at == 52 {
-                continue; // `abl_on` is a flag, not a size
+        let fill = |n: usize, seed: usize| (0..n).map(|i| (i * 31 + seed) as u8).collect::<Vec<u8>>();
+        let mut out = Vec::new();
+        let ring = if with_ring { fill(RING as usize, 3) } else { Vec::new() };
+        write_snapshot(&mut out, header, &(0..192).collect::<Vec<u32>>(), &fill(3000, 1), &fill(500, 2), &ring).unwrap();
+        out
+    }
+
+    /// The tokens and whether the drafter's ring came back; `Ok(None)` if the file is for another engine.
+    fn load(file: &[u8], layout: &SnapshotLayout) -> Result<Option<(Vec<u32>, bool)>> {
+        let mut f = file;
+        let Some(header) = read_snapshot_header(&mut f, file.len() as u64, layout)? else { return Ok(None) };
+        let (mut global, mut swa) = (vec![0; header.global_bytes as usize], vec![0; header.swa_bytes as usize]);
+        let mut ring = header.ring_fits(layout).then(|| vec![0; header.dflash_bytes as usize]);
+        let (tokens, ring_ok) = read_snapshot_body(&mut f, &header, &mut global, &mut swa, ring.as_deref_mut())?;
+        assert_eq!((global[7], swa[7]), ((7 * 31 + 1) as u8, (7 * 31 + 2) as u8));
+        assert_eq!((header.earliest_valid_pos, header.abl_on), (64, true));
+        Ok(Some((tokens, ring_ok)))
+    }
+
+    #[test]
+    fn saved_entries_survive_the_round_trip_and_nothing_damaged_does() {
+        let tokens: Vec<u32> = (0..192).collect();
+        for with_ring in [true, false] {
+            let good = saved(with_ring);
+            assert_eq!(load(&good, &layout()).unwrap(), Some((tokens.clone(), with_ring)));
+            for len in 0..good.len() {
+                assert!(load(&good[..len], &layout()).is_err(), "cut off after {len} bytes");
             }
-            for v in [0xFF, 0xFE] {
-                let mut bad = raw;
-                bad[at] = v;
-                assert!(!SnapshotHeader::from_bytes(&bad).is_consistent(file_len, 1000, 500, 77), "byte {at}");
+            // One changed bit, anywhere. The length stays the same, so only the content gives it away.
+            let ring_at = good.len() - if with_ring { RING as usize } else { 0 };
+            for at in 0..good.len() {
+                let mut bad = good.clone();
+                bad[at] ^= 1 << (at % 8);
+                let got = load(&bad, &layout());
+                match at {
+                    0..4 => assert_eq!(got.unwrap(), None, "another version"),
+                    _ if at >= ring_at => assert_eq!(got.unwrap(), Some((tokens.clone(), false)), "ring, byte {at}"),
+                    _ => assert!(got.is_err(), "byte {at}"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn saved_entries_are_only_used_by_the_engine_they_fit() {
+        let (good, tokens) = (saved(true), (0..192).collect::<Vec<u32>>());
+        let with = |change: fn(&mut SnapshotLayout)| {
+            let mut l = layout();
+            change(&mut l);
+            load(&good, &l)
+        };
+        // Another drafter, of the same shape or not, or none: the target model's part is still good.
+        for other in [Some((0xBEEF, RING)), Some((0xD4AF, RING + 1)), None] {
+            let mut l = layout();
+            l.drafter = other;
+            assert_eq!(load(&good, &l).unwrap(), Some((tokens.clone(), false)), "{other:?}");
+        }
+        assert_eq!(with(|l| l.fingerprint ^= 1).unwrap(), None);
+        assert_eq!(with(|l| l.geometry[1] = 2048).unwrap(), None);
+        assert_eq!(with(|l| l.magic = *b"GKPA").unwrap(), None);
+        assert!(with(|l| l.swa_bytes = 501).is_err());
+        assert!(with(|l| l.page_bytes = 1001).is_err());
+        for old in [b"GKP5", b"GKP7", b"GKP8"] {
+            let mut file = good.clone();
+            file[..4].copy_from_slice(old);
+            assert_eq!(load(&file, &layout()).unwrap(), None, "older versions are ignored, not misread");
+        }
+    }
+
+    #[test]
+    fn impossible_sizes_are_refused_even_with_a_valid_checksum() {
+        let good = saved(true);
+        let header = SnapshotHeader::from_bytes(good[..SnapshotHeader::LEN].try_into().unwrap()).unwrap();
+        let len = good.len() as u64;
+        assert!(header.is_consistent(len, &layout()));
+        let changes: [fn(&mut SnapshotHeader, u64); 7] = [
+            |h, v| h.n_tokens = v, |h, v| h.n_pages = v, |h, v| h.global_bytes = v, |h, v| h.swa_bytes = v,
+            |h, v| h.dflash_bytes = v, |h, v| h.dflash_end = v, |h, v| h.earliest_valid_pos = v,
+        ];
+        for (i, change) in changes.into_iter().enumerate() {
+            for v in [u64::MAX, u64::MAX / 4, 1 << 40, 1 << 20 | 1] {
+                let mut bad = header.clone();
+                change(&mut bad, v);
+                assert!(!bad.is_consistent(len, &layout()), "field {i} = {v}");
             }
         }
     }

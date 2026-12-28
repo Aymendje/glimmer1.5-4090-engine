@@ -32,6 +32,21 @@
         }                                                                                       \
     } while (0)
 
+// Vocabulary ID of each row of the output matrix. With a draft shortlist the matrix is stored as `hot`
+// ordinary tokens, then the special ones (IDs from `special`), then the rest from row `cold` on. Equal
+// scores are ranked by ID, so every ranking step has to use the ID and not the row.
+struct GlimmerVocabOrder {
+    int hot;
+    int cold;
+    int special;
+#ifdef __CUDACC__
+    __device__ __forceinline__ uint32_t id(int row) const {
+        if (row < hot) return static_cast<uint32_t>(row);
+        return static_cast<uint32_t>(row < cold ? row + (special - hot) : row - (cold - hot));
+    }
+#endif
+};
+
 extern "C" {
 
 struct GlimmerDeviceInfo {

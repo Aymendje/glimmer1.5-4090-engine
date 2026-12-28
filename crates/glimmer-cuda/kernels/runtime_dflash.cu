@@ -497,7 +497,7 @@ __global__ void df_batch_softcap_kernel(
 }
 
 __global__ void df_batch_argmax_kernel(
-    const float* __restrict__ logits, int M, int V, uint32_t* __restrict__ out_ids
+    const float* __restrict__ logits, int M, int V, GlimmerVocabOrder order, uint32_t* __restrict__ out_ids
 ) {
     int m = blockIdx.x;
     if (m >= M) return;
@@ -506,7 +506,10 @@ __global__ void df_batch_argmax_kernel(
     int best_i = 0;
     for (int i = threadIdx.x; i < V; i += blockDim.x) {
         float v = row[i];
-        if (v > best_v) { best_v = v; best_i = i; }
+        if (v >= best_v) {
+            int id = static_cast<int>(order.id(i));
+            if (v > best_v || id < best_i) { best_v = v; best_i = id; }
+        }
     }
     __shared__ float sv[8];
     __shared__ int si[8];
@@ -532,7 +535,7 @@ __global__ void df_batch_argmax_kernel(
 
 // Fused 16-split Softcap + Argmax (eliminates redundant 12.9 MiB DRAM read + saturates all 128 SMs!)
 __global__ void df_batch_softcap_argmax_stage1_kernel(
-    float* __restrict__ logits, int M, int V, int splits, float scale, float softcap,
+    float* __restrict__ logits, int M, int V, int splits, float scale, float softcap, GlimmerVocabOrder order,
     uint32_t* __restrict__ tmp_ids, float* __restrict__ tmp_vals
 ) {
     int sp = blockIdx.x;
@@ -550,7 +553,10 @@ __global__ void df_batch_softcap_argmax_stage1_kernel(
         float v = row[i] * scale;
         if (softcap > 0.0f) v = softcap * tanhf(v * inv_cap);
         row[i] = v;
-        if (v > best_v) { best_v = v; best_i = static_cast<uint32_t>(i); }
+        if (v >= best_v) {
+            uint32_t id = order.id(i);
+            if (v > best_v || id < best_i) { best_v = v; best_i = id; }
+        }
     }
     __shared__ float sv[8];
     __shared__ uint32_t si[8];
@@ -612,6 +618,13 @@ __device__ __forceinline__ void df_insert_top8(float tv[8], uint32_t ti[8], floa
             }
         }
     }
+}
+
+// The same for a row of a permuted output matrix. Most rows lose on their score alone and need no ID.
+__device__ __forceinline__ void df_insert_top8(
+    float tv[8], uint32_t ti[8], float v, int row, const GlimmerVocabOrder& order
+) {
+    if (v >= tv[7]) df_insert_top8(tv, ti, v, order.id(row));
 }
 
 // v2.10.0 Mathematically 100% Exact 1-Pass Register Top-8 + Refill-on-Exhaustion Split-V Top-16!
@@ -758,7 +771,7 @@ __global__ void df_batch_top16_stage2_kernel(
 
 // Fused Softcap + Exact 2-Stage Split-V GPU Batched Top-64 (register top-8 + exact refill fallback!)
 __global__ void df_batch_softcap_top64_stage1_kernel(
-    float* __restrict__ logits, int M, int V, int splits, float scale, float softcap,
+    float* __restrict__ logits, int M, int V, int splits, float scale, float softcap, GlimmerVocabOrder order,
     uint32_t* __restrict__ tmp_ids, float* __restrict__ tmp_vals
 ) {
     int sp = blockIdx.x;
@@ -780,7 +793,7 @@ __global__ void df_batch_softcap_top64_stage1_kernel(
         if (softcap > 0.0f) v = softcap * tanhf(v * inv_cap);
         row[i] = v;
         scanned++;
-        df_insert_top8(tv, ti, v, static_cast<uint32_t>(i));
+        df_insert_top8(tv, ti, v, i, order);
     }
 
     int ptr = 0;
@@ -833,7 +846,7 @@ __global__ void df_batch_softcap_top64_stage1_kernel(
                 for (int r = 0; r < 8; ++r) { tv[r] = -1e30f; ti[r] = 0xFFFFFFFFu; }
                 int rem_cnt = 0;
                 for (int i = v_start + tid; i < v_end; i += blockDim.x) {
-                    uint32_t uid = static_cast<uint32_t>(i);
+                    uint32_t uid = order.id(i);
                     float v = row[i];
                     if (df_better(last_v, last_i, v, uid)) {
                         rem_cnt++;
@@ -851,7 +864,7 @@ __global__ void df_batch_softcap_top64_stage1_kernel(
 // Exact 2-Stage Split-V GPU Batched Top-64 across M rows of vocab V=202048!
 // Register top-8 + exact refill-on-exhaustion guarantees 100% equivalence to full sort on EVERY input.
 __global__ void df_batch_top64_stage1_kernel(
-    const float* __restrict__ logits, int M, int V, int splits,
+    const float* __restrict__ logits, int M, int V, int splits, GlimmerVocabOrder order,
     uint32_t* __restrict__ tmp_ids, float* __restrict__ tmp_vals
 ) {
     int sp = blockIdx.x;
@@ -869,7 +882,7 @@ __global__ void df_batch_top64_stage1_kernel(
     int scanned = 0;
     for (int i = v_start + threadIdx.x; i < v_end; i += blockDim.x) {
         scanned++;
-        df_insert_top8(tv, ti, __ldg(row + i), static_cast<uint32_t>(i));
+        df_insert_top8(tv, ti, __ldg(row + i), i, order);
     }
 
     int ptr = 0;
@@ -922,7 +935,7 @@ __global__ void df_batch_top64_stage1_kernel(
                 for (int r = 0; r < 8; ++r) { tv[r] = -1e30f; ti[r] = 0xFFFFFFFFu; }
                 int rem_cnt = 0;
                 for (int i = v_start + tid; i < v_end; i += blockDim.x) {
-                    uint32_t uid = static_cast<uint32_t>(i);
+                    uint32_t uid = order.id(i);
                     float v = __ldg(row + i);
                     if (df_better(last_v, last_i, v, uid)) {
                         rem_cnt++;
@@ -2067,7 +2080,7 @@ int glimmer_rt_q6k_gemm_m16(
 
 int glimmer_rt_batch_softcap_argmax(
     void* stream, float* logits, int M, int vocab_size, float scale, float softcap,
-    int apply_softcap, uint32_t* d_argmax_out, void* ws_tmp
+    int apply_softcap, GlimmerVocabOrder order, uint32_t* d_argmax_out, void* ws_tmp
 ) {
     cudaStream_t s = static_cast<cudaStream_t>(stream);
     if (apply_softcap && d_argmax_out != nullptr && ws_tmp != nullptr) {
@@ -2075,7 +2088,7 @@ int glimmer_rt_batch_softcap_argmax(
         uint32_t* tmp_ids = static_cast<uint32_t*>(ws_tmp);
         float* tmp_vals = reinterpret_cast<float*>(tmp_ids + static_cast<size_t>(M) * SPLITS);
         df_batch_softcap_argmax_stage1_kernel<<<dim3(SPLITS, M), 256, 0, s>>>(
-            logits, M, vocab_size, SPLITS, scale, softcap, tmp_ids, tmp_vals);
+            logits, M, vocab_size, SPLITS, scale, softcap, order, tmp_ids, tmp_vals);
         df_batch_softcap_argmax_stage2_kernel<<<M, 32, 0, s>>>(
             tmp_ids, tmp_vals, M, SPLITS, d_argmax_out);
         return 0;
@@ -2085,7 +2098,7 @@ int glimmer_rt_batch_softcap_argmax(
         df_batch_softcap_kernel<<<(total + 255) / 256, 256, 0, s>>>(logits, M, vocab_size, scale, softcap);
     }
     if (d_argmax_out != nullptr) {
-        df_batch_argmax_kernel<<<M, 256, 0, s>>>(logits, M, vocab_size, d_argmax_out);
+        df_batch_argmax_kernel<<<M, 256, 0, s>>>(logits, M, vocab_size, order, d_argmax_out);
     }
     return 0;
 }
@@ -2104,14 +2117,15 @@ int glimmer_rt_batch_top16(
 }
 
 int glimmer_rt_batch_top64(
-    void* stream, const float* logits, int M, int vocab_size,
+    void* stream, const float* logits, int M, int vocab_size, GlimmerVocabOrder order,
     uint32_t* d_top_ids, float* d_top_vals, void* ws_tmp
 ) {
     cudaStream_t s = static_cast<cudaStream_t>(stream);
     constexpr int SPLITS = 16;
     uint32_t* tmp_ids = static_cast<uint32_t*>(ws_tmp);
     float* tmp_vals = reinterpret_cast<float*>(tmp_ids + static_cast<size_t>(M) * SPLITS * 64);
-    df_batch_top64_stage1_kernel<<<dim3(SPLITS, M), 256, 0, s>>>(logits, M, vocab_size, SPLITS, tmp_ids, tmp_vals);
+    df_batch_top64_stage1_kernel<<<dim3(SPLITS, M), 256, 0, s>>>(
+        logits, M, vocab_size, SPLITS, order, tmp_ids, tmp_vals);
     df_batch_top64_stage2_kernel<<<M, 256, 0, s>>>(tmp_ids, tmp_vals, M, SPLITS * 64, d_top_ids, d_top_vals);
     return 0;
 }
@@ -2177,6 +2191,7 @@ int glimmer_rt_dflash_copy_tap(
 
 int glimmer_rt_batch_softcap_top64(
     void* stream, float* logits, int M, int vocab_size, float scale, float softcap,
+    GlimmerVocabOrder order,
     uint32_t* d_top_ids, float* d_top_vals, void* ws_tmp
 ) {
     cudaStream_t s = static_cast<cudaStream_t>(stream);
@@ -2184,7 +2199,7 @@ int glimmer_rt_batch_softcap_top64(
     uint32_t* tmp_ids = static_cast<uint32_t*>(ws_tmp);
     float* tmp_vals = reinterpret_cast<float*>(tmp_ids + static_cast<size_t>(M) * SPLITS * 64);
     df_batch_softcap_top64_stage1_kernel<<<dim3(SPLITS, M), 256, 0, s>>>(
-        logits, M, vocab_size, SPLITS, scale, softcap, tmp_ids, tmp_vals);
+        logits, M, vocab_size, SPLITS, scale, softcap, order, tmp_ids, tmp_vals);
     df_batch_top64_stage2_kernel<<<M, 256, 0, s>>>(tmp_ids, tmp_vals, M, SPLITS * 64, d_top_ids, d_top_vals);
     return 0;
 }

@@ -1,7 +1,10 @@
-use crate::weights::ModelWeights;
+use crate::kv_cache::RingSpan;
+use crate::weights::{positive_number, whole_number, ModelHparams, ModelWeights};
 use crate::zero_entropy::Race;
 use anyhow::{bail, ensure, Context, Result};
-use glimmer_core::gguf::{dequantize_slice, f16_bits_to_f32, GgmlType, GgufFile, GgufValue};
+use glimmer_core::gguf::{
+    dequantize_slice, expect_dims, f16_bits_to_f32, GgmlType, GgufFile, GgufTensorInfo, GgufValue,
+};
 use glimmer_cuda::runtime::{
     rt_add_f32, rt_batch_top16, rt_dflash_attn_noncausal_batched, rt_dflash_attn_noncausal_slot,
     rt_dflash_compact_taps, rt_dflash_conv, rt_dflash_conv_batched, rt_dflash_copy_tap,
@@ -15,6 +18,8 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 pub const MAX_DFLASH_SLOTS: usize = 4;
+/// Candidates the selector weighs per draft position, and the size of its buffers on the stack.
+const SELECTOR_MAX_RANK: usize = 256;
 /// Rings kept on the GPU (50 MiB each). The last one belongs to the fast lane, so that a short question
 /// is drafted at full speed even while four other requests hold the rest.
 pub const DFLASH_RING_SLOTS: usize = MAX_DFLASH_SLOTS + 1;
@@ -174,6 +179,8 @@ pub struct DrafterLayer {
 }
 
 pub struct DFlash2Drafter {
+    /// The file it was loaded from. Its content decides whether saved rings can be used again.
+    pub path: PathBuf,
     /// Kept mmap'd in host RAM so the 197 MiB BF16 selector_predecessor/successor tables stay off VRAM!
     gguf: GgufFile,
     pub n_layers: usize,
@@ -233,6 +240,8 @@ pub struct DFlash2Drafter {
     d_batch_seq_base_pos: GpuBuf, // 4 x i32 per-seq base_pos for single-pass B=2..4 draft!
     d_batch_seq_min_pos: GpuBuf,  // 4 x i32 per-seq earliest valid tap position for single-pass B=2..4 draft!
     slot_valid_start: [usize; DFLASH_RING_SLOTS],
+    /// What slot 0's ring holds when it is filled through `inject_taps`.
+    solo_taps: RingSpan,
     ws_taps_stage: GpuBuf,   // [16, 5 * d_model] f32 staging for per-sequence slice inject in B=2..4!
     draft_graphs: HashMap<(usize, usize), CudaGraphExec>,         // (df_slot, offer)
     inject_graphs: HashMap<(usize, usize), CudaGraphExec>,        // (df_slot, seq_len)
@@ -328,53 +337,166 @@ fn load_f32_gpu(gguf: &GgufFile, name: &str, stream: &CudaStream) -> Result<GpuB
     GpuBuf::from_f32(&v, stream)
 }
 
+/// The drafter's dimensions. `read` and `check_tensors` compare them with what the kernels, the buffers and
+/// the target model can take, before anything is allocated or divided by them.
+struct DrafterShape {
+    n_layers: usize,
+    d_model: usize,
+    d_ff: usize,
+    n_q_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    block_size: usize,
+    conv_groups: usize,
+    rank: usize,
+    top_k: usize,
+    swa_window: usize,
+    rope_base: f32,
+    eps: f32,
+    mask_token_id: u32,
+    target_layers: Vec<usize>,
+}
+
+impl DrafterShape {
+    fn read(kv: &HashMap<String, GgufValue>, target: &ModelHparams) -> Result<Self> {
+        let size = |key: &str, fallback: usize| whole_number(kv, key, fallback);
+        // The kernels are written for exactly these.
+        let fixed = |key: &str, value: usize| -> Result<usize> {
+            let got = size(key, value)?;
+            ensure!(got == value, "unsupported DFlash drafter: {key} is {got}, expected {value}");
+            Ok(got)
+        };
+        let n_layers = size("dflash.block_count", 5)?;
+        ensure!((1..=64).contains(&n_layers), "unsupported DFlash drafter: {n_layers} layers");
+        let d_model = fixed("dflash.embedding_length", target.d_model)?;
+        let conv_group_size = size("dflash.conv_group_size", 16)?;
+        ensure!(
+            conv_group_size > 0 && d_model % conv_group_size == 0,
+            "unsupported DFlash drafter: conv_group_size {conv_group_size} does not divide width {d_model}"
+        );
+        let rank = size("dflash.selector_rank", 256)?;
+        ensure!(
+            (1..=SELECTOR_MAX_RANK).contains(&rank),
+            "unsupported DFlash drafter: selector_rank {rank} is not in 1..={SELECTOR_MAX_RANK}"
+        );
+        let mask_token_id = size("tokenizer.ggml.mask_token_id", 201818)?;
+        ensure!(
+            mask_token_id < target.vocab_size,
+            "unsupported DFlash drafter: mask token {mask_token_id} is outside the vocabulary of {}",
+            target.vocab_size
+        );
+        let target_layers: Vec<usize> = match kv.get("dflash.target_layers") {
+            None => vec![2, 14, 26, 38, 50],
+            Some(GgufValue::I32Array(v)) => {
+                v.iter().map(|&x| usize::try_from(x)).collect::<std::result::Result<_, _>>().ok()
+                    .with_context(|| format!("DFlash target_layers {v:?} has a negative entry"))?
+            }
+            Some(other) => bail!("DFlash target_layers must be a list of whole numbers, not {other:?}"),
+        };
+        ensure!(
+            !target_layers.is_empty()
+                && target_layers.windows(2).all(|w| w[0] < w[1])
+                && target_layers.iter().all(|&l| l < target.n_layers),
+            "DFlash target_layers {target_layers:?} must be ascending layers of a model with {}",
+            target.n_layers
+        );
+        Ok(Self {
+            n_layers,
+            d_model,
+            d_ff: fixed("dflash.feed_forward_length", 19968)?,
+            n_q_heads: fixed("dflash.attention.head_count", 32)?,
+            n_kv_heads: fixed("dflash.attention.head_count_kv", 8)?,
+            head_dim: fixed("dflash.attention.key_length", 128)?,
+            block_size: fixed("dflash.block_size", 16)?,
+            conv_groups: d_model / conv_group_size,
+            rank,
+            top_k: fixed("dflash.selector_top_k", 16)?,
+            swa_window: fixed("dflash.attention.sliding_window", target.swa_window)?,
+            rope_base: positive_number(kv, "dflash.rope.freq_base", 500_000.0)?,
+            eps: positive_number(kv, "dflash.attention.layer_norm_rms_epsilon", 1e-5)?,
+            mask_token_id: mask_token_id as u32,
+            target_layers,
+        })
+    }
+
+    /// Every tensor the drafter uses, with the shape it must have.
+    fn tensors(&self) -> Vec<(String, Vec<usize>)> {
+        let (d, q, kv) = (self.d_model, self.n_q_heads * self.head_dim, self.n_kv_heads * self.head_dim);
+        let mut all = vec![
+            ("fc.weight".to_string(), vec![self.target_layers.len() * d, d]),
+            ("enc.output_norm.weight".to_string(), vec![d]),
+            ("output_norm.weight".to_string(), vec![d]),
+            ("selector_hidden.weight".to_string(), vec![d, self.rank]),
+        ];
+        for il in 0..self.n_layers {
+            for (name, dims) in [
+                ("attn_norm.weight", vec![d]),
+                ("ffn_norm.weight", vec![d]),
+                ("attn_q_norm.weight", vec![self.head_dim]),
+                ("attn_k_norm.weight", vec![self.head_dim]),
+                ("attn_conv_proj.weight", vec![d, 4 * self.conv_groups]),
+                ("ffn_conv_proj.weight", vec![d, 4 * self.conv_groups]),
+                ("attn_q.weight", vec![d, q]),
+                ("attn_k.weight", vec![d, kv]),
+                ("attn_v.weight", vec![d, kv]),
+                ("attn_output.weight", vec![q, d]),
+                ("ffn_gate.weight", vec![d, self.d_ff]),
+                ("ffn_up.weight", vec![d, self.d_ff]),
+                ("ffn_down.weight", vec![self.d_ff, d]),
+            ] {
+                all.push((format!("blk.{il}.{name}"), dims));
+            }
+        }
+        all
+    }
+
+    fn check_tensors(&self, tensors: &HashMap<String, GgufTensorInfo>, vocab: usize) -> Result<()> {
+        for (name, dims) in self.tensors() {
+            expect_dims(tensors, &name, &dims)?;
+        }
+        // The kernel reads 2 sides x 2 taps of one value per channel, however the file folds them.
+        for il in 0..self.n_layers {
+            for name in ["attn_conv_base", "ffn_conv_base"].map(|n| format!("blk.{il}.{n}")) {
+                let info = tensors.get(&name).with_context(|| format!("missing GGUF tensor {name}"))?;
+                ensure!(
+                    info.n_elements() == 4 * self.d_model,
+                    "GGUF tensor {name} has shape {:?}, expected {} values",
+                    info.dims,
+                    4 * self.d_model
+                );
+            }
+        }
+        // The selector looks up any token, by row.
+        for name in ["selector_predecessor.weight", "selector_successor.weight"] {
+            let info = tensors.get(name).with_context(|| format!("missing GGUF tensor {name}"))?;
+            ensure!(
+                info.dims.len() == 2 && info.dims[0] as usize == self.rank && info.dims[1] as usize >= vocab,
+                "GGUF tensor {name} has shape {:?}, expected {} values for each of {vocab} tokens",
+                info.dims,
+                self.rank
+            );
+        }
+        Ok(())
+    }
+}
+
 impl DFlash2Drafter {
-    pub fn try_load(model_dir: &Path, ubatch: usize, stream: &CudaStream) -> Result<Option<Self>> {
+    pub fn try_load(model_dir: &Path, ubatch: usize, target: &ModelHparams, stream: &CudaStream) -> Result<Option<Self>> {
         let Some(path) = find_dflash_gguf(model_dir) else {
             return Ok(None);
         };
         let t0 = Instant::now();
         let gguf = GgufFile::open(&path)?;
-
-        let get_u32 = |k: &str, fb: usize| -> usize {
-            match gguf.kv.get(k) {
-                Some(GgufValue::U32(v)) => *v as usize,
-                Some(GgufValue::I32(v)) => *v as usize,
-                _ => fb,
-            }
-        };
-        let get_f32 = |k: &str, fb: f32| -> f32 {
-            match gguf.kv.get(k) {
-                Some(GgufValue::F32(v)) => *v,
-                Some(GgufValue::F64(v)) => *v as f32,
-                _ => fb,
-            }
-        };
-
-        let n_layers = get_u32("dflash.block_count", 5);
-        let d_model = get_u32("dflash.embedding_length", 6656);
-        let d_ff = get_u32("dflash.feed_forward_length", 19968);
-        let n_q_heads = get_u32("dflash.attention.head_count", 32);
-        let n_kv_heads = get_u32("dflash.attention.head_count_kv", 8);
-        let head_dim = get_u32("dflash.attention.key_length", 128);
-        let block_size = get_u32("dflash.block_size", 16);
-        let conv_group_size = get_u32("dflash.conv_group_size", 16);
-        let conv_groups = d_model / conv_group_size;
-        let rank = get_u32("dflash.selector_rank", 256);
-        let top_k = get_u32("dflash.selector_top_k", 16);
-        let swa_window = get_u32("dflash.attention.sliding_window", 2048);
+        let shape = DrafterShape::read(&gguf.kv, target)
+            .and_then(|s| s.check_tensors(&gguf.tensors, target.vocab_size).map(|()| s))
+            .with_context(|| format!("cannot use the drafter {}", path.display()))?;
+        let DrafterShape {
+            n_layers, d_model, d_ff, n_q_heads, n_kv_heads, head_dim, block_size, conv_groups, rank, top_k,
+            swa_window, rope_base, eps, mask_token_id, target_layers,
+        } = shape;
         let inj_cap = ubatch.min(512);
         let ring_size = swa_window + inj_cap; // Always 2560 (inject_taps_slot sub-chunks >512 cleanly!)
-        let rope_base = get_f32("dflash.rope.freq_base", 500_000.0);
-        let eps = get_f32("dflash.attention.layer_norm_rms_epsilon", 1e-5);
-        let mask_token_id = get_u32("tokenizer.ggml.mask_token_id", 201818) as u32;
-
-        let target_layers: Vec<usize> = match gguf.kv.get("dflash.target_layers") {
-            Some(GgufValue::I32Array(v)) => v.iter().map(|&x| x as usize).collect(),
-            _ => vec![2, 14, 26, 38, 50],
-        };
         let n_taps = target_layers.len();
-        ensure!(n_kv_heads == 8 && head_dim == 128 && block_size == 16 && top_k == 16);
 
         let mut vram = 0usize;
         let fc = load_drafter_linear(&gguf, "fc.weight", n_taps * d_model, d_model, stream)?;
@@ -490,7 +612,7 @@ impl DFlash2Drafter {
 
         let (sp_dt, sp_off, sp_rb, sp_rows, sp_cols) = gguf.tensor_data_span("selector_predecessor.weight")?;
         let (ss_dt, ss_off, ss_rb, ss_rows, ss_cols) = gguf.tensor_data_span("selector_successor.weight")?;
-        ensure!(sp_cols == rank && ss_cols == rank, "selector table rank mismatch");
+        debug_assert!(sp_cols == rank && ss_cols == rank, "checked above");
 
         eprintln!(
             "[glimmer-runtime] Loaded DFlash 2 drafter ({n_layers}L, block={block_size}, slots={max_slots}, taps={target_layers:?}, mask={mask_token_id}) in {:.2}s | VRAM={:.2} GiB (selector 197 MiB in host RAM)",
@@ -499,6 +621,7 @@ impl DFlash2Drafter {
         );
 
         Ok(Some(Self {
+            path,
             gguf,
             n_layers,
             d_model,
@@ -552,6 +675,7 @@ impl DFlash2Drafter {
             d_batch_seq_base_pos,
             d_batch_seq_min_pos,
             slot_valid_start: [0usize; DFLASH_RING_SLOTS],
+            solo_taps: RingSpan::default(),
             ws_taps_stage,
             draft_graphs: HashMap::new(),
             inject_graphs: HashMap::new(),
@@ -810,7 +934,8 @@ impl DFlash2Drafter {
         Ok(())
     }
 
-    /// Backwards-compatible slot-0 tap injection.
+    /// Tap injection into slot 0 for the single-request path, which also keeps account of what the ring
+    /// holds: after a rewind or a gap, the drafter must not read rows of another conversation.
     pub fn inject_taps(
         &mut self,
         stream: &CudaStream,
@@ -820,7 +945,13 @@ impl DFlash2Drafter {
         ws_w16: &GpuBuf,
         use_cuda_graphs: bool,
     ) -> Result<()> {
+        self.solo_taps.write(start_pos, seq_len, self.ring_size);
+        self.slot_valid_start[0] = self.solo_taps.start;
         self.inject_taps_slot(0, stream, cublas, start_pos, seq_len, ws_w16, use_cuda_graphs)
+    }
+
+    pub fn solo_taps(&self) -> RingSpan {
+        self.solo_taps
     }
 
     /// Fuse tapped residual streams `[seq_len, 33280]` and inject into drafter slot `df_slot` (0..4)!
@@ -1195,7 +1326,7 @@ impl DFlash2Drafter {
         let inv_t = if temperature > 0.0 { 1.0 / temperature.max(1e-5) } else { 1.0 };
 
         for i in 0..offer {
-            let mut g_row = [0.0f32; 256];
+            let mut g_row = [0.0f32; SELECTOR_MAX_RANK];
             g_row[..self.rank].copy_from_slice(&self.host_gate[i * self.rank..(i + 1) * self.rank]);
             self.load_gated_pred(prev, &g_row[..self.rank])
                 .context("selector_predecessor lookup failed")?;
@@ -1334,7 +1465,7 @@ impl DFlash2Drafter {
         if cap_nodes > 1 && max_depth > 0 {
             // (cum_prob, parent_idx, cand_token)
             let mut frontier: Vec<(f32, usize, u32)> = Vec::with_capacity(64);
-            let mut g_row = [0.0f32; 256];
+            let mut g_row = [0.0f32; SELECTOR_MAX_RANK];
             let mut scores = [0.0f32; 16];
             let mut probs = [0.0f32; 16];
             let mut cand_ids = [0u32; 16];
@@ -1753,7 +1884,7 @@ impl DFlash2Drafter {
 
             for local_i in 0..want {
                 let i = s * offer_per_seq + local_i;
-                let mut g_row = [0.0f32; 256];
+                let mut g_row = [0.0f32; SELECTOR_MAX_RANK];
                 g_row[..self.rank].copy_from_slice(&self.host_gate[i * self.rank..(i + 1) * self.rank]);
                 self.load_gated_pred(prev, &g_row[..self.rank])
                     .context("selector_predecessor lookup failed")?;
@@ -2089,7 +2220,7 @@ impl DFlash2Drafter {
             .collect();
         let max_depths: Vec<usize> = max_offers.iter().map(|&o| o.min(offer_per_seq)).collect();
         let branch_cap = max_branch.clamp(1, self.top_k);
-        let mut g_row = [0.0f32; 256];
+        let mut g_row = [0.0f32; SELECTOR_MAX_RANK];
         let mut scores = [0.0f32; 16];
         let mut probs = [0.0f32; 16];
         let mut cand_ids = [0u32; 16];
@@ -2232,7 +2363,10 @@ impl DFlash2Drafter {
         Ok(())
     }
 
-    pub fn restore_rings(&self, buf: &PinnedHostBuf, stream: &CudaStream) -> Result<()> {
+    /// Bring back slot 0's ring, which held `taps` when it was saved.
+    pub fn restore_solo_rings(&mut self, buf: &PinnedHostBuf, taps: RingSpan, stream: &CudaStream) -> Result<()> {
+        self.solo_taps = taps;
+        self.slot_valid_start[0] = taps.start;
         self.restore_rings_slot(0, buf, stream)
     }
 
@@ -2678,6 +2812,92 @@ pub fn graft_suffix_into_tree(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn hparams() -> ModelHparams {
+        ModelHparams {
+            n_layers: 52, d_model: 6656, d_ff: 19968, n_q_heads: 32, n_kv_heads: 2, head_dim: 128, vocab_size: 202_048,
+            rope_base: 5e5, rms_eps: 1e-5, post_norm_eps: 1e-8, logit_scale: 0.196, logit_softcap: 20.0,
+            swa_window: 2048, swa_pattern: Vec::new(),
+        }
+    }
+
+    /// The tensor list of a drafter with this shape, as its file would describe it.
+    fn tensor_list(shape: &DrafterShape) -> HashMap<String, GgufTensorInfo> {
+        let mut all = shape.tensors();
+        for il in 0..shape.n_layers {
+            all.push((format!("blk.{il}.attn_conv_base"), vec![shape.d_model, 2, 2]));
+            all.push((format!("blk.{il}.ffn_conv_base"), vec![shape.d_model, 2, 2]));
+        }
+        for table in ["selector_predecessor.weight", "selector_successor.weight"] {
+            all.push((table.to_string(), vec![shape.rank, 202_048]));
+        }
+        all.into_iter()
+            .map(|(name, dims)| {
+                let dims = dims.into_iter().map(|d| d as u64).collect();
+                (name.clone(), GgufTensorInfo { name, dims, dtype: GgmlType::F16, offset: 0 })
+            })
+            .collect()
+    }
+
+    #[test]
+    fn an_unusable_drafter_is_refused_before_it_is_loaded() {
+        let target = hparams();
+        let good = DrafterShape::read(&HashMap::new(), &target).unwrap();
+        assert_eq!((good.conv_groups, good.rank, good.target_layers.len()), (416, 256, 5));
+        good.check_tensors(&tensor_list(&good), target.vocab_size).unwrap();
+        let read = |key: &str, value: GgufValue| DrafterShape::read(&HashMap::from([(key.to_string(), value)]), &target);
+        // Still fine: another number of layers and taps, a smaller selector.
+        for (key, value) in [
+            ("dflash.block_count", GgufValue::U32(3)),
+            ("dflash.selector_rank", GgufValue::U32(128)),
+            ("dflash.conv_group_size", GgufValue::I32(32)),
+            ("dflash.target_layers", GgufValue::I32Array(vec![0, 51])),
+        ] {
+            let shape = read(key, value).unwrap_or_else(|e| panic!("{key}: {e}"));
+            shape.check_tensors(&tensor_list(&shape), target.vocab_size).unwrap();
+        }
+        for (key, value) in [
+            ("dflash.conv_group_size", GgufValue::U32(0)),
+            ("dflash.conv_group_size", GgufValue::U32(17)),
+            ("dflash.selector_rank", GgufValue::U32(257)),
+            ("dflash.selector_rank", GgufValue::U32(0)),
+            ("dflash.selector_rank", GgufValue::I32(-1)),
+            ("dflash.block_count", GgufValue::U32(0)),
+            ("dflash.block_count", GgufValue::Str("5".into())),
+            ("dflash.embedding_length", GgufValue::U32(4096)),
+            ("dflash.attention.head_count", GgufValue::U32(16)),
+            ("dflash.attention.head_count_kv", GgufValue::U32(4)),
+            ("dflash.attention.sliding_window", GgufValue::U32(4096)),
+            ("dflash.target_layers", GgufValue::I32Array(vec![2, 14, 26, 38, 52])),
+            ("dflash.target_layers", GgufValue::I32Array(vec![2, 2])),
+            ("dflash.target_layers", GgufValue::I32Array(vec![-1, 2])),
+            ("dflash.target_layers", GgufValue::I32Array(vec![])),
+            ("dflash.target_layers", GgufValue::SkippedArray(5)),
+            ("dflash.rope.freq_base", GgufValue::F32(f32::NAN)),
+            ("tokenizer.ggml.mask_token_id", GgufValue::U32(202_048)),
+        ] {
+            let what = format!("{key} = {value:?}");
+            let err = read(key, value).err().unwrap_or_else(|| panic!("{what} was accepted")).to_string();
+            assert!(err.contains(key.rsplit('.').next().unwrap()) || err.contains("layers") || err.contains("mask"), "{what}: {err}");
+        }
+        // Every single tensor is checked, also if the metadata is fine.
+        let list = tensor_list(&good);
+        for name in list.keys() {
+            let mut missing = list.clone();
+            missing.remove(name);
+            assert!(good.check_tensors(&missing, target.vocab_size).is_err(), "{name} missing");
+            let mut short = list.clone();
+            *short.get_mut(name).unwrap().dims.last_mut().unwrap() -= 1;
+            let err = good.check_tensors(&short, target.vocab_size).expect_err(name).to_string();
+            assert!(err.contains(name.as_str()) && err.contains("expected"), "{err}");
+        }
+        // Matching tables of a rank that the metadata doesn't mention.
+        let mut wide = list.clone();
+        for table in ["selector_predecessor.weight", "selector_successor.weight"] {
+            wide.get_mut(table).unwrap().dims[0] = 257;
+        }
+        assert!(good.check_tensors(&wide, target.vocab_size).is_err());
+    }
 
     #[test]
     fn joint_tree_allocator_fills_all_16_rows_at_b3_and_donates_from_cooldown() {

@@ -18,7 +18,7 @@ use axum::{
 };
 use clap::Parser;
 use glimmer_core::json_schema::{CompiledSchema, SchemaOptions};
-use glimmer_core::tokenizer::{ChatMessage, StreamDelta};
+use glimmer_core::tokenizer::{Channel, ChatMessage, StreamDelta};
 use glimmer_runtime::{EngineOptions, GlimmerEngine, SampleParams};
 use scheduler::{
     preprocess_job_media, spawn_scheduler, IngestConfig, JobEvent, JobRequest, SchedulerCmd,
@@ -756,37 +756,44 @@ fn resolve_priority(headers: &HeaderMap, slot_id: &str, model: &str, fast_lane: 
     }
 }
 
-fn extract_forced_tool_name(tool_choice: Option<&serde_json::Value>) -> Option<String> {
-    let tc = tool_choice?;
-    if tc.get("type").and_then(|v| v.as_str()) == Some("function") {
-        if let Some(name) = tc.get("function").and_then(|f| f.get("name")).and_then(|n| n.as_str()) {
-            if !name.is_empty() {
-                return Some(name.to_string());
-            }
+/// What the request's `tool_choice` asks for.
+#[derive(Debug, PartialEq)]
+enum ToolChoice {
+    Auto,
+    None,
+    Required,
+    Named(String),
+}
+
+/// Read `tool_choice`, and check that it can be satisfied. A mistake in it is reported, not guessed about:
+/// the client relies on it to know which calls it can get.
+fn parse_tool_choice(choice: Option<&serde_json::Value>, tools: &[serde_json::Value]) -> Result<ToolChoice, String> {
+    let Some(choice) = choice.filter(|c| !c.is_null()) else { return Ok(ToolChoice::Auto) };
+    match choice.as_str().or_else(|| choice.get("type")?.as_str()) {
+        Some("auto") => Ok(ToolChoice::Auto),
+        Some("none") => Ok(ToolChoice::None),
+        Some("required") if tools.is_empty() => {
+            Err("invalid tool_choice: \"required\" needs at least one tool in `tools`".to_string())
         }
+        Some("required") => Ok(ToolChoice::Required),
+        Some("function") if choice.is_object() => match tool_name(choice) {
+            Some(name) if !tools.iter().any(|t| tool_name(t) == Some(name)) => {
+                Err(format!("invalid tool_choice: \"{name}\" is not declared in `tools`"))
+            }
+            Some(name) if !Channel::is_tool_name(name) => {
+                Err(format!("invalid tool_choice: the model can't call a tool named \"{name}\""))
+            }
+            Some(name) => Ok(ToolChoice::Named(name.to_string())),
+            None => Err("invalid tool_choice: the function has no name".to_string()),
+        },
+        _ => Err(format!(
+            "invalid tool_choice: expected \"auto\", \"none\", \"required\" or a function, not {choice}"
+        )),
     }
-    None
 }
 
 fn tool_name(tool: &serde_json::Value) -> Option<&str> {
     tool.get("function").unwrap_or(tool).get("name")?.as_str().filter(|n| !n.is_empty())
-}
-
-/// A `tool_choice` that can't be satisfied is a mistake in the request, not something to guess about.
-fn check_tool_choice(
-    mode: Option<&str>,
-    forced: Option<&str>,
-    tools: &[serde_json::Value],
-) -> Result<(), String> {
-    if mode == Some("required") && tools.is_empty() {
-        return Err("invalid tool_choice: \"required\" needs at least one tool in `tools`".to_string());
-    }
-    match forced {
-        Some(name) if !tools.iter().any(|t| tool_name(t) == Some(name)) => {
-            Err(format!("invalid tool_choice: \"{name}\" is not declared in `tools`"))
-        }
-        _ => Ok(()),
-    }
 }
 
 async fn chat_completions(
@@ -829,18 +836,15 @@ async fn chat_completions(
         );
     }
 
-    let tc_str = req.tool_choice.as_ref().and_then(|v| v.as_str());
-    let tools = if tc_str == Some("none") {
-        None
-    } else {
-        req.tools
+    let choice = match parse_tool_choice(req.tool_choice.as_ref(), req.tools.as_deref().unwrap_or_default()) {
+        Ok(choice) => choice,
+        Err(msg) => return openai_error_response(StatusCode::BAD_REQUEST, "invalid_request_error", msg),
     };
-    let mut forced_tool_name = extract_forced_tool_name(req.tool_choice.as_ref());
-    if let Err(msg) = check_tool_choice(tc_str, forced_tool_name.as_deref(), tools.as_deref().unwrap_or(&[])) {
-        return openai_error_response(StatusCode::BAD_REQUEST, "invalid_request_error", msg);
-    }
+    let tools = req.tools.filter(|_| choice != ToolChoice::None);
+    let required = choice == ToolChoice::Required;
+    let mut forced_tool_name = if let ToolChoice::Named(name) = choice { Some(name) } else { None };
     let mut require_tool_call = false;
-    if tc_str == Some("required") {
+    if required {
         if let Some(ref tlist) = tools {
             if tlist.len() == 1 {
                 forced_tool_name = tool_name(&tlist[0]).map(str::to_string);
@@ -1459,13 +1463,30 @@ mod tests {
     }
 
     #[test]
-    fn tool_choice_must_name_a_declared_tool() {
-        let tools = [serde_json::json!({"type": "function", "function": {"name": "read"}})];
-        assert!(check_tool_choice(None, Some("read"), &tools).is_ok());
-        assert!(check_tool_choice(None, Some("write"), &tools).is_err());
-        assert!(check_tool_choice(Some("required"), None, &tools).is_ok());
-        assert!(check_tool_choice(Some("required"), None, &[]).is_err());
-        assert!(check_tool_choice(Some("auto"), None, &[]).is_ok());
+    fn tool_choice_is_understood_or_refused() {
+        use serde_json::json;
+        let tools = [json!({"type": "function", "function": {"name": "read"}}), json!({"name": "user"})];
+        let parse = |c: serde_json::Value| parse_tool_choice(Some(&c), &tools);
+        let named = |n: &str| json!({"type": "function", "function": {"name": n}});
+        assert_eq!(parse_tool_choice(None, &[]), Ok(ToolChoice::Auto));
+        for (choice, want) in [
+            (json!(null), ToolChoice::Auto),
+            (json!("auto"), ToolChoice::Auto),
+            (json!("none"), ToolChoice::None),
+            (json!({"type": "none"}), ToolChoice::None),
+            (json!("required"), ToolChoice::Required),
+            (named("read"), ToolChoice::Named("read".into())),
+            (json!({"type": "function", "name": "read"}), ToolChoice::Named("read".into())),
+        ] {
+            assert_eq!(parse(choice.clone()), Ok(want), "{choice}");
+        }
+        for bad in [
+            named("write"), named(""), named("user"), json!("read"), json!("function"), json!(""), json!(1),
+            json!({"type": "function"}), json!({"type": "allowed_tools"}), json!({}), json!(["auto"]),
+        ] {
+            assert!(parse(bad.clone()).is_err(), "{bad}");
+        }
+        assert!(parse_tool_choice(Some(&json!("required")), &[]).is_err());
     }
 
     #[test]

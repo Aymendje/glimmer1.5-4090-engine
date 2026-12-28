@@ -20,6 +20,7 @@ This engine targets one model (Muse Glimmer 1.5 30B, EXL3) on one card (RTX 4090
 2. If you changed a kernel, or anything that affects decoding, also run this on an RTX 4090:
 
    ```bash
+   glimmer-bench --check-kernels
    glimmer-cli --model-dir /models --parity-suite
    ```
 

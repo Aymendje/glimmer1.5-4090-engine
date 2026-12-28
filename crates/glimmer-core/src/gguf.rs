@@ -105,6 +105,18 @@ pub struct GgufFile {
     pub tensors: HashMap<String, GgufTensorInfo>,
 }
 
+/// [`GgufFile::expect_dims`] on a list of tensors. A vector may also be stored with leading or trailing 1s.
+pub fn expect_dims(tensors: &HashMap<String, GgufTensorInfo>, name: &str, dims: &[usize]) -> Result<()> {
+    let info = tensors.get(name).with_context(|| format!("missing GGUF tensor {name}"))?;
+    let same = info.dims.iter().map(|&d| d as usize).eq(dims.iter().copied());
+    let same_vector = dims.len() == 1 && {
+        let mut long = info.dims.iter().filter(|&&d| d != 1);
+        long.next() == Some(&(dims[0] as u64)) && long.next().is_none()
+    };
+    ensure!(same || same_vector, "GGUF tensor {name} has shape {:?}, expected {dims:?}", info.dims);
+    Ok(())
+}
+
 struct Cursor<'a> {
     buf: &'a [u8],
     pos: usize,
@@ -264,6 +276,11 @@ impl GgufFile {
         }
     }
 
+    /// Check that `name` exists with exactly these dimensions, before anything is computed from it.
+    pub fn expect_dims(&self, name: &str, dims: &[usize]) -> Result<()> {
+        expect_dims(&self.tensors, name, dims)
+    }
+
     #[inline]
     pub fn mmap_bytes(&self) -> &[u8] {
         &self.mmap
@@ -275,6 +292,7 @@ impl GgufFile {
         let cols = info.dims[0] as usize;
         let rows = info.dims[1] as usize;
         let (bs, bb) = info.dtype.block_size_and_bytes()?;
+        ensure!(cols % bs == 0, "tensor {name} has rows of {cols} values, but its blocks hold {bs}");
         let row_bytes = (cols / bs) * bb;
         let nbytes = rows.checked_mul(row_bytes).with_context(|| format!("tensor {name} is too large"))?;
         let start = self.span(info, nbytes)?.start;

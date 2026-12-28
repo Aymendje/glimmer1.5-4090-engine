@@ -17,7 +17,7 @@ For a complete technical blueprint of every kernel, memory layout, speculative d
 - **Lossless DFlash 2 + Joint-Frontier DDTree + SWA-Aware Suffix Grafting**:
   - Branching tree drafting (`K=4`, 16-token parallel verification) with exact greedy parity and TVD=0 max-coupling sampling, **dynamic 16-row joint-frontier allocation** across `B=2..4`, **SWA-aware Suffix-Retrieval Grafting** (`GLIMMER_SUFFIX_DRAFT=1`, recovering `+31–36%` decode speed on 8K+ code edits & RAG quotes beyond DFlash 2's 2,048-token SWA window with zero short-JSON/prose regression), **batched DFlash tap recording** so concurrent prefills never starve speculation (`6.3×` faster streaming during 26K cold prefill), **shared Q-tiled Split-K Global Q4 batched attention** (`128 regs`, `0 spill`, 1-wave SM occupancy), and **2-launch fused all-layer KV compaction**.
 - **Continuous Batching, Reasoning-Safe Prefix Caching & Paged Radix Sharing (`B=1..16`)**:
-  - Unified paged global KV pool with **system+tools boundary + prompt-end pooled SWA snapshots** (`97%–99%` cache reuse across multi-turn reasoning chats even when OpenAI clients drop `reasoning_content`, and `13×` faster cold-chat TTFT with shared system prompts), 128-bit `MediaSpanIdentity` + `abl_on` prefix hashing, `GKP5`/`GKP6` atomic snapshots tied to a full content hash of the weights, tokenizer and ABL sidecar (`glimmer-kv-fp-v3`), non-blocking fast-finish pooled SWA snapshotting (`0.04 ms` median SSE finish tail), and priority preemption with pinned DDR4 + optional NVMe pause/resume.
+  - Unified paged global KV pool with **system+tools boundary + prompt-end pooled SWA snapshots** (`97%–99%` cache reuse across multi-turn reasoning chats even when OpenAI clients drop `reasoning_content`, and `13×` faster cold-chat TTFT with shared system prompts), 128-bit `MediaSpanIdentity` + `abl_on` prefix hashing, checksummed atomic snapshots (`GKP9`/`GKPA`) tied to a full content hash of the weights, tokenizer and ABL sidecar, and separately to the drafter, non-blocking fast-finish pooled SWA snapshotting (`0.04 ms` median SSE finish tail), and priority preemption with pinned DDR4 + optional NVMe pause/resume.
 - **Zero-Extra-VRAM Non-Blocking Multimodal & Document Pipeline**:
   - GPU-streamed 50-layer ViT (`0.00 GiB` permanent VRAM) with **async bounded CPU ingest workers** (`Semaphore(4)` + `spawn_blocking` covering HTTP fetches, PDF rasterization, video `ffmpeg` extraction, Office extraction, and audio STT, with separate workers for tokenizing long text) supporting images (`data:` & URLs), video (`ffmpeg` + Lanczos + `temporal_pair` 2×2 pooling + scene detection), **Hybrid Digital + Scanned PDF OCR** (up to 128 pages @ 185 DPI with `pdfinfo` count validation and zero-copy `Arc` DDR4 LRU caching), Office documents (`.docx`, `.xlsx`, `.pptx`, read in memory with 16 MiB/entry + 32 MiB archive caps), and optional OpenAI-compatible Speech-to-Text (`GLIMMER_STT_URL`).
 - **Real-Time Push Vision Streaming (`WS /v1/stream/vision` + Companion HTTP API)**:
@@ -167,7 +167,10 @@ On macOS, run the first one in a container:
 docker run --rm -v "$PWD:/src" -w /src rust:1.100.1-slim-bookworm scripts/test-no-gpu.sh
 ```
 
-On the RTX 4090, `glimmer-cli --model-dir /models --parity-suite` compares drafted and plain decoding token by token.
+On the RTX 4090:
+
+- `glimmer-bench --check-kernels` compares the ranking and vision kernels with the CPU on difficult inputs. It takes a few seconds and needs no model.
+- `glimmer-cli --model-dir /models --parity-suite` compares drafted and plain decoding token by token. They can differ where two tokens are almost tied; add `--allow-parity-drift` to go on after such a difference.
 
 ### Push Vision Streaming CLI
 
@@ -232,6 +235,12 @@ Short interactive requests, such as a voice assistant's, go ahead of long ones:
 - Keys that the schema doesn't declare are allowed, as the JSON Schema standard says. Set `strict: true` or `additionalProperties: false` to forbid them.
 - A reply cut off by `max_tokens` can still be incomplete JSON. Check that `finish_reason` isn't `length`.
 
+### Tool Calls, Stop Sequences and Cut-Off Replies
+
+- **Tools**: the model can only call tools that the request declares, and with a named `tool_choice` only that one. Without `tools`, or with `tool_choice: "none"`, it can't call any. A `tool_choice` that isn't valid gets HTTP 400.
+- **`logprobs`**: every visible token has one entry, sent with the text that completes the token. If a stop sequence begins inside a token, that token has no entry, because its bytes would show hidden text.
+- **Vision streams**: `query_result`, `event` and the HTTP query reply have a `finish_reason` (`stop`, `tool_calls` or `length`), as in chat completions. If it is `length`, `json` is null. If the reply was cut off inside a tool call, `truncated_tool_call` is true and `tool_calls` is null.
+
 ### Security & Operational Defaults
 - **SSRF Protection**: Remote `http(s)://` media URLs are resolved, checked against private/loopback/link-local/metadata/CGNAT/ULA ranges (including IPv6 forms that carry an IPv4 address: mapped, NAT64, 6to4 and Teredo), DNS-pinned via `--resolve`, and re-validated across up to 5 redirects unless `GLIMMER_ALLOW_PRIVATE_MEDIA_URLS=1`. Proxy variables and `~/.curlrc` are ignored.
 - **Upload Bounds**: Office files are read in memory, capped at `16 MiB`/entry, `32 MiB`/archive and `10,000` entries. Images are capped at 67 megapixels before decoding. `ffmpeg`, `pdftoppm` and the other tools have time limits, and FFmpeg only opens known media formats, never playlists. Request bodies cap at `128 MiB` and vision stream frames at `16 MiB`.
@@ -239,6 +248,13 @@ Short interactive requests, such as a voice assistant's, go ahead of long ones:
 - **Vision Streams**: Without a key, a web page from another machine can only connect if its address is in `GLIMMER_ALLOWED_ORIGINS`. Each connection can run up to 4 queries at a time, and they stop when it closes.
 - **Liveness & Graceful Shutdown**: `/health` returns `503` if the scheduler thread panics or stalls busy for `>120 s`. On SIGTERM, running replies get `6 s` to finish and saving the cache gets `20 s`, inside Compose's `stop_grace_period: 30s`.
 - **Verification**: The Docker build runs every test. So does CI, on every push.
+
+### Upgrading from `v2.18.0`
+
+- **Saved cache**: old snapshots are ignored once, because the new ones carry checksums.
+- **Tools**: calls to undeclared tools no longer reach the client, and an unknown `tool_choice` is an error instead of `auto`.
+- **Vision streams**: `json` and `tool_calls` are null in replies that were cut off. See [above](#tool-calls-stop-sequences-and-cut-off-replies).
+- **Drafter**: a DFlash file whose shapes don't fit stops the server at startup, with the name of the tensor.
 
 ### Upgrading from `v2.15.0`
 

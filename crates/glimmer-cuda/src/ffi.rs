@@ -72,6 +72,37 @@ pub struct GlimmerExl3Result {
     pub rel_l2_err: f64,
 }
 
+/// Which token each row of the output matrix belongs to. See `GlimmerVocabOrder` in `common.cuh`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VocabOrder {
+    /// Rows before this one hold the token of the same number.
+    pub hot: c_int,
+    /// The special tokens lie between `hot` and this row; the remaining ordinary tokens follow.
+    pub cold: c_int,
+    /// ID of the first special token.
+    pub special: c_int,
+}
+
+impl VocabOrder {
+    /// Every row holds the token of the same number.
+    pub fn plain(vocab: usize) -> Self {
+        Self { hot: vocab as c_int, cold: vocab as c_int, special: vocab as c_int }
+    }
+
+    pub fn id(&self, row: u32) -> u32 {
+        let row = row as c_int;
+        let id = if row < self.hot {
+            row
+        } else if row < self.cold {
+            row + (self.special - self.hot)
+        } else {
+            row - (self.cold - self.hot)
+        };
+        id as u32
+    }
+}
+
 extern "C" {
     pub fn glimmer_get_device_info(device_id: c_int, out: *mut GlimmerDeviceInfo) -> c_int;
     pub fn glimmer_bench_bandwidth(out: *mut GlimmerBwResult) -> c_int;
@@ -98,6 +129,7 @@ extern "C" {
     ) -> c_int;
 
     // Runtime memory, streams, cuBLAS, CUDA Graphs
+    pub fn glimmer_cuda_mem_free(bytes: *mut usize) -> c_int;
     pub fn glimmer_cuda_malloc(ptr: *mut *mut c_void, bytes: usize) -> c_int;
     pub fn glimmer_cuda_free(ptr: *mut c_void) -> c_int;
     pub fn glimmer_cuda_host_alloc_pinned(ptr: *mut *mut c_void, bytes: usize) -> c_int;
@@ -163,7 +195,7 @@ extern "C" {
     ) -> c_int;
     pub fn glimmer_rt_logit_softcap_argmax(
         stream: *mut c_void, logits: *mut c_float, vocab_size: c_int, scale: c_float, softcap: c_float,
-        d_argmax_out: *mut u32,
+        order: VocabOrder, d_argmax_out: *mut u32,
     ) -> c_int;
     pub fn glimmer_rt_apply_penalties(
         stream: *mut c_void, logits: *mut c_float, pen_ids: *const u32, pen_counts: *const u32,
@@ -390,19 +422,20 @@ extern "C" {
     ) -> c_int;
     pub fn glimmer_rt_batch_softcap_argmax(
         stream: *mut c_void, logits: *mut c_float, m: c_int, vocab_size: c_int,
-        scale: c_float, softcap: c_float, apply_softcap: c_int, d_argmax_out: *mut u32, ws_tmp: *mut c_void,
+        scale: c_float, softcap: c_float, apply_softcap: c_int, order: VocabOrder, d_argmax_out: *mut u32,
+        ws_tmp: *mut c_void,
     ) -> c_int;
     pub fn glimmer_rt_batch_top16(
         stream: *mut c_void, logits: *const c_float, m: c_int, vocab_size: c_int,
         d_top_ids: *mut u32, d_top_vals: *mut c_float, ws_tmp: *mut c_void,
     ) -> c_int;
     pub fn glimmer_rt_batch_top64(
-        stream: *mut c_void, logits: *const c_float, m: c_int, vocab_size: c_int,
+        stream: *mut c_void, logits: *const c_float, m: c_int, vocab_size: c_int, order: VocabOrder,
         d_top_ids: *mut u32, d_top_vals: *mut c_float, ws_tmp: *mut c_void,
     ) -> c_int;
     pub fn glimmer_rt_batch_softcap_top64(
         stream: *mut c_void, logits: *mut c_float, m: c_int, vocab_size: c_int,
-        scale: c_float, softcap: c_float,
+        scale: c_float, softcap: c_float, order: VocabOrder,
         d_top_ids: *mut u32, d_top_vals: *mut c_float, ws_tmp: *mut c_void,
     ) -> c_int;
     pub fn glimmer_rt_dflash_conv(

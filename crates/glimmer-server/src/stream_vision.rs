@@ -1020,8 +1020,13 @@ pub struct StreamInferTimings {
 pub struct StreamInferOutput {
     pub content: String,
     pub reasoning_content: Option<String>,
+    /// `content` as JSON. Missing if the reply was cut off: what is left can be valid JSON by accident.
     pub json: Option<serde_json::Value>,
+    /// Missing if the reply was cut off inside a call, as its arguments may be incomplete.
     pub tool_calls: Option<serde_json::Value>,
+    /// As in chat completions: `stop`, `tool_calls` or `length`.
+    pub finish_reason: &'static str,
+    pub truncated_tool_call: bool,
     pub frames_used: usize,
     pub timings: StreamInferTimings,
 }
@@ -1212,10 +1217,10 @@ async fn run_stream_inference(
                     let _ = tx.send(delta);
                 }
             }
-            JobEvent::Finished { parsed, stats, .. } => {
+            JobEvent::Finished { parsed, stats, finish_reason, .. } => {
                 let content = parsed.content.trim().to_string();
-                let parsed_json = serde_json::from_str::<serde_json::Value>(&content).ok();
-                let tool_calls = if parsed.tool_calls.is_empty() {
+                let parsed_json = (finish_reason != "length").then(|| serde_json::from_str(&content).ok()).flatten();
+                let tool_calls = if parsed.tool_calls.is_empty() || parsed.truncated_tool_call {
                     None
                 } else {
                     Some(serde_json::Value::Array(
@@ -1250,6 +1255,8 @@ async fn run_stream_inference(
                     },
                     json: parsed_json,
                     tool_calls,
+                    finish_reason,
+                    truncated_tool_call: parsed.truncated_tool_call,
                     frames_used,
                     timings: StreamInferTimings {
                         encode_ms,
@@ -1443,6 +1450,8 @@ async fn process_pushed_frame(
             "reasoning_content": inf.reasoning_content,
             "json": inf.json,
             "tool_calls": inf.tool_calls,
+            "finish_reason": inf.finish_reason,
+            "truncated_tool_call": inf.truncated_tool_call,
             "frames_used": inf.frames_used,
             "timings": inf.timings
         });
@@ -1735,6 +1744,8 @@ async fn run_ws_query(
             "reasoning_content": res.reasoning_content,
             "json": res.json,
             "tool_calls": res.tool_calls,
+            "finish_reason": res.finish_reason,
+            "truncated_tool_call": res.truncated_tool_call,
             "frames_used": res.frames_used,
             "timings": res.timings
         }),
@@ -1969,6 +1980,8 @@ pub async fn http_query_vision_stream(
             "reasoning_content": res.reasoning_content,
             "json": res.json,
             "tool_calls": res.tool_calls,
+            "finish_reason": res.finish_reason,
+            "truncated_tool_call": res.truncated_tool_call,
             "frames_used": res.frames_used,
             "timings": res.timings
         }))

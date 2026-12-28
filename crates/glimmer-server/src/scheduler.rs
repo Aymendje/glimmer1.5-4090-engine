@@ -258,7 +258,7 @@ struct ActiveJob {
     next_tok: u32,
     generated_count: usize,
     token_counts: HashMap<u32, u32>,
-    guards: Option<SamplingGuards>,
+    guards: SamplingGuards,
     parser: GlimmerStreamParser,
     rng_state: u64,
     stats: GenerationStats,
@@ -281,10 +281,8 @@ struct ActiveJob {
     spec_ema_tok_per_step: f32,
     spec_steps_seen: usize,
     spec_cooldown: usize,
-    /// Collected exact `to=user` content token log-probabilities (only populated if `params.want_logprobs`).
-    content_logprobs: Vec<TokenLogprob>,
-    /// Buffered content logprobs awaiting multi-token UTF-8 / stop-sequence release!
-    pending_content_logprobs: VecDeque<TokenLogprob>,
+    /// Only filled if `params.want_logprobs`.
+    logprobs: ContentLogprobs,
 }
 
 struct PausedJob {
@@ -1267,34 +1265,31 @@ fn enqueue_by_priority(pending: &mut VecDeque<PreparedJob>, job: PreparedJob) {
     pending.insert(pos, job);
 }
 
-fn build_sampling_guards(req: &JobRequest) -> Option<SamplingGuards> {
-    let json = if req.params.json_constrained {
-        if let Some(ref schema) = req.json_schema {
-            Some(JsonChannelGuard::from_schema(req.started_in_user, Arc::clone(schema)))
-        } else {
-            Some(JsonChannelGuard::new(
-                req.started_in_user,
-                req.params.json_require_object,
-            ))
-        }
-    } else {
-        None
-    };
-    let allow_self = req.effort != "off" && req.effort != "none";
-    let tool = req.tools.as_deref().and_then(|t| {
-        ToolCallChannelGuard::new(
-            t,
-            req.forced_tool_prefix.as_deref(),
-            req.started_in_user,
-            req.require_tool_call,
-            allow_self,
-        )
+fn build_sampling_guards(req: &JobRequest) -> SamplingGuards {
+    let json = req.params.json_constrained.then(|| match &req.json_schema {
+        Some(schema) => JsonChannelGuard::from_schema(req.started_in_user, Arc::clone(schema)),
+        None => JsonChannelGuard::new(req.started_in_user, req.params.json_require_object),
     });
-    if json.is_some() || tool.is_some() {
-        Some(SamplingGuards { json, tool })
-    } else {
-        None
-    }
+    let tool = ToolCallChannelGuard::new(
+        req.tools.as_deref().unwrap_or_default(),
+        req.forced_tool_prefix.as_deref(),
+        req.started_in_user,
+        req.require_tool_call,
+        req.effort != "off" && req.effort != "none",
+    );
+    SamplingGuards { json, tool: Some(tool) }
+}
+
+/// The parser for a reply. It accepts the same tools as `guards`, which keep the model from calling any
+/// other in the first place.
+fn build_parser(req: &JobRequest, guards: &SamplingGuards) -> GlimmerStreamParser {
+    GlimmerStreamParser::with_options_and_types(
+        req.started_in_user,
+        req.stop_sequences.clone(),
+        req.forced_tool_prefix.as_deref(),
+        Some(extract_tool_param_types(req.tools.as_deref())),
+    )
+    .allow_only_tools(guards.tool.iter().flat_map(|t| t.tool_names()).map(str::to_string))
 }
 
 /// OpenAI `finish_reason`. A tool call that was cut off must not look like one that is ready to run.
@@ -1514,23 +1509,19 @@ fn cache_prompt_end(job: &mut ActiveJob, engine: &mut GlimmerEngine, pool: &mut 
     }
 }
 
-/// Finalize a completed job:
-/// v2.13.0 (Perf #4c): Flushes and emits `JobEvent::Finished` FIRST (< 1 ms client SSE tail!),
-/// THEN snapshots SWA into the pre-allocated pinned pool (`snapshot_swa_slot_pooled`, ~3.5 ms,
-/// zero `cudaHostAlloc`!) and recycles any evicted/replaced buffer back into `kv.swa_pinned_pool`!
-fn finalize_active_job(
-    mut job: ActiveJob,
-    engine: &mut GlimmerEngine,
-    pool: &mut PagedKvPool,
-    free_dflash_slots: &mut VecDeque<usize>,
-    metrics: &Arc<RwLock<MetricsSnapshot>>,
-) {
+/// Send the client the rest of its reply and the final result, or the error, and count the request.
+fn send_result(job: &mut ActiveJob, metrics: &RwLock<MetricsSnapshot>) {
     if let Some(t0) = job.decode_start {
         job.stats.decode_ms = t0.elapsed().as_secs_f64() * 1000.0;
     }
     job.stats.generated_tokens = job.generated_count;
-    // Capture cancel state BEFORE emitting Finished (client close after [DONE] sets cancel=true!).
-    let was_cancelled = job.req.cancel.load(Ordering::Relaxed);
+    if job.failure.is_none() {
+        for delta in job.parser.flush_all() {
+            let logprobs = job.logprobs.for_delta(&delta);
+            let _ = job.req.event_tx.send(JobEvent::Delta { delta, logprobs });
+        }
+        job.failure = job.parser.refused_tool().map(undeclared_tool);
+    }
 
     if let Ok(mut m) = metrics.write() {
         // `report_error` counts the request itself if it failed.
@@ -1546,29 +1537,6 @@ fn finalize_active_job(
         m.decode_seconds_total += job.stats.decode_ms * 1e-3;
     }
 
-    let hit_stop_pre_flush = job.parser.hit_stop();
-    let flushed = job.parser.flush_all();
-    let hit_stop = hit_stop_pre_flush || job.parser.hit_stop();
-    for delta in flushed {
-        let delta_lps = if let StreamDelta::Content(ref s) = delta {
-            drain_emitted_logprobs(
-                &mut job.pending_content_logprobs,
-                s.len(),
-                !hit_stop,
-                &mut job.content_logprobs,
-            )
-        } else {
-            Vec::new()
-        };
-        let _ = job.req.event_tx.send(JobEvent::Delta { delta, logprobs: delta_lps });
-    }
-    if !hit_stop && !job.pending_content_logprobs.is_empty() {
-        while let Some(lp) = job.pending_content_logprobs.pop_front() {
-            job.content_logprobs.push(lp);
-        }
-    } else {
-        job.pending_content_logprobs.clear();
-    }
     match job.failure.take() {
         Some(msg) => report_error(&job.req, metrics, msg),
         None => {
@@ -1577,10 +1545,26 @@ fn finalize_active_job(
                 finish_reason: finish_reason(job.ended, &parsed),
                 parsed,
                 stats: job.stats.clone(),
-                logprobs: job.req.params.want_logprobs.then(|| std::mem::take(&mut job.content_logprobs)),
+                logprobs: job.req.params.want_logprobs.then(|| std::mem::take(&mut job.logprobs.all)),
             });
         }
     }
+}
+
+/// Finalize a completed job:
+/// v2.13.0 (Perf #4c): Flushes and emits `JobEvent::Finished` FIRST (< 1 ms client SSE tail!),
+/// THEN snapshots SWA into the pre-allocated pinned pool (`snapshot_swa_slot_pooled`, ~3.5 ms,
+/// zero `cudaHostAlloc`!) and recycles any evicted/replaced buffer back into `kv.swa_pinned_pool`!
+fn finalize_active_job(
+    mut job: ActiveJob,
+    engine: &mut GlimmerEngine,
+    pool: &mut PagedKvPool,
+    free_dflash_slots: &mut VecDeque<usize>,
+    metrics: &Arc<RwLock<MetricsSnapshot>>,
+) {
+    // Capture cancel state BEFORE emitting Finished (client close after [DONE] sets cancel=true!).
+    let was_cancelled = job.req.cancel.load(Ordering::Relaxed);
+    send_result(&mut job, metrics);
 
     // Register completed conversation's full pages into warm Radix+SWA cache using pooled pinned DDR4!
     if !was_cancelled
@@ -1598,42 +1582,40 @@ fn finalize_active_job(
     release_job(&mut job, pool, free_dflash_slots);
 }
 
-/// Drain byte-aligned `TokenLogprob` entries corresponding to an emitted `StreamDelta::Content` string.
-/// When `drain_all` is true (no stop-sequence holdback and no incomplete UTF-8 tail), flushes the entire
-/// pending queue so multi-token UTF-8 characters (e.g. 4-token `🚀`) emit every byte's logprob cleanly!
-fn drain_emitted_logprobs(
-    pending: &mut VecDeque<TokenLogprob>,
-    emitted_bytes: usize,
-    drain_all: bool,
-    collected: &mut Vec<TokenLogprob>,
-) -> Vec<TokenLogprob> {
-    if pending.is_empty() || emitted_bytes == 0 {
-        return Vec::new();
-    }
-    let mut out = Vec::new();
-    if drain_all {
-        while let Some(lp) = pending.pop_front() {
-            collected.push(lp.clone());
-            out.push(lp);
-        }
-        return out;
-    }
-    let mut acc = 0usize;
-    while let Some(front) = pending.front() {
-        let blen = front.bytes.len().max(1);
-        if acc + blen <= emitted_bytes || acc == 0 {
-            let lp = pending.pop_front().unwrap();
-            acc += blen;
-            collected.push(lp.clone());
-            out.push(lp);
-            if acc >= emitted_bytes {
-                break;
-            }
-        } else {
-            break;
+/// Logprobs of the visible text. A token's entry goes out with the piece of text that completes the token.
+/// So a token that a stop sequence cuts short has none: its bytes would give away hidden text.
+#[derive(Default)]
+struct ContentLogprobs {
+    /// Entries still waiting for the end of their token to be sent, with its position in the text.
+    waiting: VecDeque<(usize, TokenLogprob)>,
+    sent_text: usize,
+    all: Vec<TokenLogprob>,
+}
+
+impl ContentLogprobs {
+    /// Add the entry of the content token that `parser` has just taken.
+    fn add(&mut self, entry: TokenLogprob, parser: &GlimmerStreamParser) {
+        // The token that completes a stop sequence always ends in hidden text.
+        if !parser.hit_stop() {
+            self.waiting.push_back((parser.content_position(), entry));
         }
     }
-    out
+
+    /// Entries that go out together with `delta`.
+    fn for_delta(&mut self, delta: &StreamDelta) -> Vec<TokenLogprob> {
+        let StreamDelta::Content(text) = delta else { return Vec::new() };
+        self.sent_text += text.len();
+        let mut out = Vec::new();
+        while let Some((_, entry)) = self.waiting.pop_front_if(|(end, _)| *end <= self.sent_text) {
+            out.push(entry);
+        }
+        self.all.extend_from_slice(&out);
+        out
+    }
+}
+
+fn undeclared_tool(name: &str) -> String {
+    format!("the model tried to call the tool \"{name}\", which this request does not allow")
 }
 
 fn push_and_check_finish(
@@ -1645,43 +1627,25 @@ fn push_and_check_finish(
     job.generated_count += 1;
     if let Some(pos) = &mut job.req.params.ze_position { *pos = job.generated_count; }
     *job.token_counts.entry(tok).or_insert(0) += 1;
-    if let Some(ref mut gd) = job.guards {
-        gd.commit_token(tok, tokenizer);
-        if let Some(why) = gd.failure() {
-            job.failure = Some(why.to_string());
-            return true;
-        }
+    job.guards.commit_token(tok, tokenizer);
+    if let Some(why) = job.guards.failure() {
+        job.failure = Some(why.to_string());
+        return true;
     }
     let was_content = job.parser.is_in_content_channel();
-    if was_content && tok < 200_000 {
-        if let Some(lp) = logprob {
-            job.pending_content_logprobs.push_back(lp);
-        }
-    }
     let deltas = job.parser.push_token_id(tok, tokenizer);
-    let drain_all = job.req.stop_sequences.is_empty() && job.parser.pending_content_bytes() == 0;
+    if let Some(entry) = logprob.filter(|_| was_content && tok < 200_000) {
+        job.logprobs.add(entry, &job.parser);
+    }
     for delta in deltas {
-        let delta_lps = if let StreamDelta::Content(ref s) = delta {
-            drain_emitted_logprobs(
-                &mut job.pending_content_logprobs,
-                s.len(),
-                drain_all,
-                &mut job.content_logprobs,
-            )
-        } else {
-            Vec::new()
-        };
-        if job
-            .req
-            .event_tx
-            .send(JobEvent::Delta {
-                delta,
-                logprobs: delta_lps,
-            })
-            .is_err()
-        {
+        let logprobs = job.logprobs.for_delta(&delta);
+        if job.req.event_tx.send(JobEvent::Delta { delta, logprobs }).is_err() {
             return true;
         }
+    }
+    if let Some(name) = job.parser.refused_tool() {
+        job.failure = Some(undeclared_tool(name));
+        return true;
     }
     job.ended = job.parser.hit_stop() || tok == EOS_ID || tok == EOT_ID;
     job.ended
@@ -2376,17 +2340,7 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
 
                     let rng_state = init_rng_state(job.req.params.seed);
                     let guards = build_sampling_guards(&job.req);
-                    let tool_param_types = extract_tool_param_types(job.req.tools.as_deref());
-                    let parser = GlimmerStreamParser::with_options_and_types(
-                        job.req.started_in_user,
-                        job.req.stop_sequences.clone(),
-                        job.req.forced_tool_prefix.as_deref(),
-                        if tool_param_types.is_empty() {
-                            None
-                        } else {
-                            Some(tool_param_types)
-                        },
-                    );
+                    let parser = build_parser(&job.req, &guards);
                     let stats = GenerationStats {
                         prompt_tokens: job.prompt_tokens.len(),
                         cached_tokens: cached_len,
@@ -2431,8 +2385,7 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                         spec_ema_tok_per_step: 3.5,
                         spec_steps_seen: 0,
                         spec_cooldown: 0,
-                        content_logprobs: Vec::new(),
-                        pending_content_logprobs: VecDeque::new(),
+                        logprobs: ContentLogprobs::default(),
                     };
                     if prio > 0 {
                         active_prefill.push_front(active);
@@ -2677,7 +2630,7 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                                     &job.req.params,
                                     &mut job.rng_state,
                                     &job.token_counts,
-                                    job.guards.as_ref(),
+                                    Some(&job.guards),
                                     job.req.logit_bias.as_ref(),
                                 ) {
                                     Ok((tok, lp)) => {
@@ -2874,7 +2827,7 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                                     let mut rng = active_decode[u_idx].rng_state;
                                     match engine.sample_from_prefill_logits(
                                         &params, &mut rng, &active_decode[u_idx].token_counts,
-                                        active_decode[u_idx].guards.as_ref(),
+                                        Some(&active_decode[u_idx].guards),
                                         active_decode[u_idx].req.logit_bias.as_ref(),
                                     ) {
                                         Ok((new_tok, new_lp)) => {
@@ -2975,7 +2928,7 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                             &params,
                             &mut rng,
                             &active_decode[0].token_counts,
-                            active_decode[0].guards.as_ref(),
+                            Some(&active_decode[0].guards),
                             active_decode[0].req.logit_bias.as_ref(),
                             abl_on,
                         );
@@ -3070,7 +3023,7 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                         let step_res = {
                             let bt_refs: Vec<&[i32]> = active_decode.iter().map(|j| j.block_table.as_slice()).collect();
                             let cnt_refs: Vec<&HashMap<u32, u32>> = active_decode.iter().map(|j| &j.token_counts).collect();
-                            let gd_refs: Vec<Option<&SamplingGuards>> = active_decode.iter().map(|j| j.guards.as_ref()).collect();
+                            let gd_refs: Vec<Option<&SamplingGuards>> = active_decode.iter().map(|j| Some(&j.guards)).collect();
                             let lb_refs: Vec<Option<&HashMap<u32, f32>>> = active_decode.iter().map(|j| j.req.logit_bias.as_ref()).collect();
                             engine.dflash_batched_step_paged(
                                 &swa_slots,
@@ -3208,7 +3161,7 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                             let step_res = {
                                 let bt_refs: Vec<&[i32]> = grp.iter().map(|&i| active_decode[i].block_table.as_slice()).collect();
                                 let cnt_refs: Vec<&HashMap<u32, u32>> = grp.iter().map(|&i| &active_decode[i].token_counts).collect();
-                                let gd_refs: Vec<Option<&SamplingGuards>> = grp.iter().map(|&i| active_decode[i].guards.as_ref()).collect();
+                                let gd_refs: Vec<Option<&SamplingGuards>> = grp.iter().map(|&i| Some(&active_decode[i].guards)).collect();
                                 let lb_refs: Vec<Option<&HashMap<u32, f32>>> = grp.iter().map(|&i| active_decode[i].req.logit_bias.as_ref()).collect();
                                 engine.decode_batched_paged(
                                     &slots,
@@ -3328,23 +3281,24 @@ mod tests {
         // 4 single-byte tokens spelling 🚀 (F0 9F 9A 80)
         let tok = GlimmerTokenizer::from_test_vocab(&[&[0xF0], &[0x9F], &[0x9A], &[0x80]]);
         let mut parser = GlimmerStreamParser::with_options(true, Vec::new(), None);
-        let mut pending: VecDeque<TokenLogprob> = VecDeque::new();
-        let mut collected: Vec<TokenLogprob> = Vec::new();
+        let mut logprobs = ContentLogprobs::default();
         let mut emitted_deltas: Vec<(String, Vec<TokenLogprob>)> = Vec::new();
 
         for (tid, byte) in [0xF0u8, 0x9F, 0x9A, 0x80].into_iter().enumerate() {
             assert!(parser.is_in_content_channel());
-            pending.push_back(TokenLogprob {
-                token: format!("b{tid}"),
-                logprob: -(tid as f32) - 0.1,
-                bytes: vec![byte],
-                top_logprobs: Vec::new(),
-            });
             let deltas = parser.push_token_id(tid as u32, &tok);
-            let drain_all = parser.pending_content_bytes() == 0;
+            logprobs.add(
+                TokenLogprob {
+                    token: format!("b{tid}"),
+                    logprob: -(tid as f32) - 0.1,
+                    bytes: vec![byte],
+                    top_logprobs: Vec::new(),
+                },
+                &parser,
+            );
             for d in deltas {
+                let lps = logprobs.for_delta(&d);
                 if let StreamDelta::Content(s) = d {
-                    let lps = drain_emitted_logprobs(&mut pending, s.len(), drain_all, &mut collected);
                     emitted_deltas.push((s, lps));
                 }
             }
@@ -3352,8 +3306,268 @@ mod tests {
         assert_eq!(emitted_deltas.len(), 1);
         assert_eq!(emitted_deltas[0].0, "🚀");
         assert_eq!(emitted_deltas[0].1.len(), 4, "SSE delta must include all 4 byte-level logprobs");
-        assert_eq!(collected.len(), 4, "Finished logprobs must include all 4 byte-level logprobs");
-        assert!(pending.is_empty());
+        assert_eq!(logprobs.all.len(), 4, "Finished logprobs must include all 4 byte-level logprobs");
+        assert!(logprobs.waiting.is_empty());
+    }
+
+    fn test_request(tools: Option<serde_json::Value>) -> (JobRequest, mpsc::UnboundedReceiver<JobEvent>) {
+        let (event_tx, events) = mpsc::unbounded_channel();
+        let req = JobRequest {
+            slot_id: "t".into(),
+            priority: 0,
+            messages: Vec::new(),
+            tools: tools.map(|t| t.as_array().unwrap().clone()),
+            effort: "low".into(),
+            rf_instruction: None,
+            forced_tool_name: None,
+            forced_tool_prefix: None,
+            require_tool_call: false,
+            params: SampleParams::default(),
+            logit_bias: None,
+            json_schema: None,
+            stop_sequences: Vec::new(),
+            started_in_user: false,
+            pre_encoded_chunks: Vec::new(),
+            preprocessed_media: Vec::new(),
+            pre_tokenized: None,
+            cancel: Arc::default(),
+            event_tx,
+        };
+        (req, events)
+    }
+
+    fn test_job(req: JobRequest) -> ActiveJob {
+        let guards = build_sampling_guards(&req);
+        ActiveJob {
+            id: 1,
+            parser: build_parser(&req, &guards),
+            guards,
+            req,
+            prompt_tokens: Vec::new(),
+            sys_snap_pos: 0,
+            all_tokens: Vec::new(),
+            vision_map: Default::default(),
+            media_spans: Vec::new(),
+            swa_slot: 0,
+            block_table: Vec::new(),
+            prefill_pos: 0,
+            seq_len: 0,
+            swa_earliest_valid: 0,
+            next_tok: 0,
+            generated_count: 0,
+            token_counts: HashMap::new(),
+            rng_state: 1,
+            stats: GenerationStats::default(),
+            prefill_burst_start: None,
+            decode_start: None,
+            abl_on: false,
+            dflash_slot: None,
+            dflash_synced: false,
+            taps: (0, 0),
+            prompt_end_due: false,
+            ended: false,
+            failure: None,
+            spec_ema_tok_per_step: 0.0,
+            spec_steps_seen: 0,
+            spec_cooldown: 0,
+            logprobs: ContentLogprobs::default(),
+        }
+    }
+
+    /// What the client receives: the deltas as they were streamed, and the result or the error.
+    struct Received {
+        content: String,
+        delta_logprobs: Vec<TokenLogprob>,
+        /// `(name, arguments)` put together from the deltas.
+        calls: Vec<(String, String)>,
+        end: std::result::Result<(ParsedGlimmerReply, &'static str, Option<Vec<TokenLogprob>>), String>,
+    }
+
+    /// Run `reply` through everything between the sampler and the client. With `sampler_errs`, the guard
+    /// is told nothing, as if the sampler had let a forbidden token through.
+    fn deliver(
+        (req, mut events): (JobRequest, mpsc::UnboundedReceiver<JobEvent>),
+        tok: &GlimmerTokenizer,
+        reply: &[u32],
+        sampler_errs: bool,
+    ) -> Received {
+        let mut job = test_job(req);
+        if sampler_errs {
+            job.guards = SamplingGuards::default();
+        }
+        for &id in reply {
+            let lp = job.req.params.want_logprobs.then(|| TokenLogprob {
+                token: tok.decode_token(id),
+                bytes: tok.token_bytes(id).unwrap_or_default().to_vec(),
+                logprob: -(id as f32),
+                top_logprobs: Vec::new(),
+            });
+            if push_and_check_finish(&mut job, id, lp, tok) {
+                break;
+            }
+        }
+        assert_eq!(job.generated_count, reply.len(), "every token was needed");
+        send_result(&mut job, &RwLock::new(MetricsSnapshot::default()));
+        let mut got = Received {
+            content: String::new(), delta_logprobs: Vec::new(), calls: Vec::new(), end: Err("no result".into()),
+        };
+        while let Ok(event) = events.try_recv() {
+            match event {
+                JobEvent::Delta { delta, logprobs } => {
+                    got.delta_logprobs.extend(logprobs);
+                    match delta {
+                        StreamDelta::Content(s) => got.content += &s,
+                        StreamDelta::Reasoning(_) => {}
+                        StreamDelta::ToolCall { index, name, arguments, .. } => {
+                            if let Some(name) = name {
+                                got.calls.push((name, String::new()));
+                            }
+                            got.calls[index].1 += &arguments;
+                        }
+                    }
+                }
+                JobEvent::Finished { parsed, finish_reason, logprobs, .. } => {
+                    assert_eq!(parsed.content, got.content, "the stream and the result must agree");
+                    let whole: Vec<_> =
+                        parsed.tool_calls.iter().map(|c| (c.function.name.clone(), c.function.arguments.clone())).collect();
+                    assert_eq!(whole, got.calls, "the stream and the result must agree");
+                    got.end = Ok((parsed, finish_reason, logprobs));
+                }
+                JobEvent::Error(e) => got.end = Err(e),
+            }
+        }
+        got
+    }
+
+    #[test]
+    fn a_call_to_an_undeclared_tool_never_reaches_the_client() {
+        use glimmer_core::tokenizer::{EOM_ID, MESSAGE_ID, START_ID};
+        let tok = GlimmerTokenizer::from_test_vocab(&[
+            b" to=forecast", b" to=unknown", b" to=user", b"{}", b"sunny", b"<atem:invoke name=\"forecast\">",
+            b"<atem:invoke name=\"unknown\">", b"<atem:parameter name=\"n\">4</atem:parameter>", b"</atem:invoke>",
+            b"assistant", b" to=un", b"known",
+        ]);
+        let (forecast, unknown, user, empty, words, open, open_other, param, close, assistant, un, known) =
+            (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11);
+        let tools = |names: &[&str]| {
+            let schema = serde_json::json!({"type": "object", "properties": {"n": {"type": "string"}}});
+            Some(names.iter().map(|n| serde_json::json!({"function": {"name": n, "parameters": schema}})).collect())
+        };
+        let call = [forecast, MESSAGE_ID, open, param, close];
+        let then = |rest: &[u32]| [&call[..], &[EOM_ID, START_ID, assistant], rest].concat();
+
+        for (declared, reply) in [
+            (tools(&["forecast"]), vec![unknown, MESSAGE_ID]),
+            (tools(&["forecast"]), vec![un, known, MESSAGE_ID]),
+            (tools(&["forecast"]), vec![forecast, MESSAGE_ID, open_other]),
+            (tools(&["forecast"]), then(&[unknown, MESSAGE_ID])),
+            (tools(&[]), vec![forecast, MESSAGE_ID]),
+            (None, vec![forecast, MESSAGE_ID]),
+        ] {
+            let first_call_is_fine = reply.len() > call.len();
+            // Even if the sampler failed to keep the model from it.
+            let got = deliver(test_request(declared.clone()), &tok, &reply, true);
+            let why = got.end.expect_err("a refused call is an error, not a result");
+            assert!(why.contains("does not allow"), "{why}");
+            let expected = if first_call_is_fine { vec![("forecast".to_string(), r#"{"n":"4"}"#.to_string())] } else { vec![] };
+            assert_eq!(got.calls, expected, "nothing of the refused call may be sent");
+            // And the sampler does: the last token of the reply is not legal.
+            let guards = build_sampling_guards(&test_request(declared).0);
+            let mut guards = guards;
+            let illegal = reply.iter().position(|&id| {
+                let ok = guards.allows_token(id, &tok);
+                guards.commit_token(id, &tok);
+                !ok
+            });
+            assert!(illegal.is_some(), "{reply:?}");
+        }
+
+        for sampler_errs in [false, true] {
+            let got = deliver(test_request(tools(&["forecast"])), &tok, &[&call[..], &[EOT_ID]].concat(), sampler_errs);
+            let (_, reason, _) = got.end.unwrap();
+            assert_eq!((got.calls, reason), (vec![("forecast".into(), r#"{"n":"4"}"#.into())], "tool_calls"));
+            let got = deliver(test_request(tools(&["forecast"])), &tok, &then(&[user, MESSAGE_ID, words, EOT_ID]), sampler_errs);
+            assert_eq!((got.calls.len(), got.content.as_str()), (1, "sunny"));
+            let got = deliver(test_request(None), &tok, &[user, MESSAGE_ID, words, EOT_ID], sampler_errs);
+            assert_eq!((got.content.as_str(), got.end.unwrap().1), ("sunny", "stop"));
+        }
+        // Bodies without tags: plain JSON and nothing at all are calls, if the tool was declared.
+        for body in [&[forecast, MESSAGE_ID, empty, EOT_ID][..], &[forecast, MESSAGE_ID, EOT_ID]] {
+            let got = deliver(test_request(tools(&["forecast"])), &tok, body, true);
+            assert_eq!(got.calls, [("forecast".to_string(), "{}".to_string())]);
+        }
+        // Cut off inside a call: visible in the stream, but marked.
+        let got = deliver(test_request(tools(&["forecast"])), &tok, &call[..4], false);
+        let (parsed, reason, _) = got.end.unwrap();
+        assert!(parsed.truncated_tool_call && reason == "length");
+    }
+
+    #[test]
+    fn a_forced_or_required_call_starts_the_parser_and_the_guard_alike() {
+        use glimmer_core::tokenizer::{EOM_ID, MESSAGE_ID, START_ID};
+        let tok = GlimmerTokenizer::from_test_vocab(&[b"</atem:invoke>", b"assistant", b" to=b", b" to=user", b"ok", b" to=a"]);
+        let tools = serde_json::json!([{"function": {"name": "a"}}, {"function": {"name": "b"}}]);
+        let forced = || {
+            let (mut req, events) = test_request(Some(tools.clone()));
+            req.forced_tool_name = Some("a".into());
+            req.forced_tool_prefix =
+                Some(" to=a<|message|><atem:function_calls>\n<atem:invoke name=\"a\">\n".into());
+            (req, events)
+        };
+        let got = deliver(forced(), &tok, &[0, EOT_ID], false);
+        assert_eq!(got.calls, [("a".to_string(), "{}".to_string())]);
+        assert_eq!(got.end.unwrap().1, "tool_calls");
+        // Another declared tool is no substitute for the one that was named.
+        let got = deliver(forced(), &tok, &[0, EOM_ID, START_ID, 1, 2, MESSAGE_ID], true);
+        assert!(got.end.is_err() && got.calls.len() == 1);
+
+        let (mut req, events) = test_request(Some(tools));
+        req.require_tool_call = true;
+        let got = deliver((req, events), &tok, &[3, MESSAGE_ID], false);
+        assert!(got.end.is_err(), "an answer in place of the required call");
+        let (mut req, _events) = test_request(Some(serde_json::json!([{"function": {"name": "a"}}])));
+        req.require_tool_call = true;
+        let guards = build_sampling_guards(&req);
+        assert!(!guards.allows_token(3, &tok) && !guards.allows_token(EOT_ID, &tok) && guards.allows_token(5, &tok));
+    }
+
+    #[test]
+    fn logprobs_cover_exactly_the_visible_text() {
+        use glimmer_core::tokenizer::MESSAGE_ID;
+        // Each reply as its tokens, the stop sequences, the visible text, and how many tokens keep an entry.
+        let rocket = "🚀".as_bytes();
+        let cases: &[(&[&[u8]], &[&str], &str, usize)] = &[
+            (&[b"Hi", b"!"], &["!"], "Hi", 1),                   // at a token boundary
+            (&[b"Hi!"], &["!"], "Hi", 0),                        // inside a token
+            (&[b"ab", b"cS", b"TO", b"Pd"], &["STOP"], "abc", 1), // across several tokens
+            (&[b"ab", b"cS", b"TO", b"x", b"y"], &["STOP"], "abcSTOxy", 5), // a false alarm
+            (&[b"a", b"ST", b"ST", b"OP"], &["STOP"], "aST", 2), // the alarm starts again
+            (&[b"x", b"abc", b"d"], &["cd", "abcd"], "x", 1),    // overlapping stops
+            (&[b"x", b"ST"], &["STOP"], "xST", 2),               // the reply ends while text is held back
+            (&[&rocket[..1], &rocket[1..3], &rocket[3..], b"!"], &[], "🚀!", 4),
+            (&[&rocket[..1], &rocket[1..], b"S", b"!"], &["S!"], "🚀", 2),
+            (&[b"a\xF0", b"\x9F\x9A", b"\x80b"], &["b"], "a🚀", 2),
+            (&[b"a\xFF", b"b", b"cS", b"T"], &["ST"], "a\u{FFFD}bc", 2), // bytes that are not UTF-8
+            (&[b"ab", &rocket[..2]], &[], "ab\u{FFFD}", 2),       // cut off inside a character
+            (&[b"plain", b" text"], &[], "plain text", 2),
+        ];
+        for &(tokens, stops, visible, entries) in cases {
+            let mut vocab = tokens.to_vec();
+            vocab.push(b" to=user");
+            let tok = GlimmerTokenizer::from_test_vocab(&vocab);
+            let (mut req, events) = test_request(None);
+            req.stop_sequences = stops.iter().map(|s| s.to_string()).collect();
+            req.params.want_logprobs = true;
+            let header = [tokens.len() as u32, MESSAGE_ID];
+            let reply: Vec<u32> = header.into_iter().chain(0..tokens.len() as u32).collect();
+            let got = deliver((req, events), &tok, &reply, false);
+            let (parsed, _, all) = got.end.unwrap();
+            assert_eq!(parsed.content, visible);
+            let bytes = |lps: &[TokenLogprob]| lps.iter().map(|lp| lp.bytes.clone()).collect::<Vec<_>>();
+            let want: Vec<Vec<u8>> = tokens[..entries].iter().map(|t| t.to_vec()).collect();
+            assert_eq!(bytes(&all.unwrap()), want, "{visible:?}");
+            assert_eq!(bytes(&got.delta_logprobs), want, "{visible:?}: the stream must carry the same entries");
+        }
     }
 
     #[test]

@@ -2,6 +2,7 @@ use crate::external::{run_tool, Limits};
 use anyhow::{bail, ensure, Context, Result};
 use glimmer_core::gguf::{GgufFile, GgufValue};
 use glimmer_cuda::runtime::{
+    free_gpu_memory,
     rt_add_f32, rt_f16_linear_beta, rt_f16_linear_beta_off, rt_f16_linear_beta_xy_off,
     rt_f16_linear_precast_beta_off, rt_vit_add_bias_gelu_erf_off, rt_vit_add_bias_off,
     rt_vit_add_bias_residual_off, rt_vit_attn, rt_vit_avgpool_2x2, rt_vit_gather_rows,
@@ -358,6 +359,21 @@ fn extract_rgb_patches(
     out
 }
 
+/// Patches that go through the feed-forward layers at a time.
+const FFN_TILE: usize = 2048;
+
+/// The most GPU memory that encoding `rows` patches into `out` tokens holds at any moment. The rows count
+/// before pooling: a pair of video frames has four times as many as its tokens suggest.
+fn workspace_bytes(rows: usize, out: usize, d: usize, ff: usize, patch: usize, proj: usize) -> usize {
+    let patch_dim = 3 * patch * patch;
+    let half = 2 * (rows * d).max(rows.min(FFN_TILE) * ff).max(out * 6144).max(rows * patch_dim);
+    let kept = 2 * rows * d * 4 + half + 9 * rows * 4; // two activations, their FP16 copy, index lists
+    let patches = rows * patch_dim * 4;
+    let blocks = 4 * rows * d * 4 + rows.min(FFN_TILE) * ff * 4;
+    let projector = out * (4 * d + 2 * 4096 + proj) * 4;
+    kept + patches.max(blocks).max(projector)
+}
+
 impl GlimmerVisionEncoder {
     pub fn try_load(model_dir: &Path) -> Result<Option<Self>> {
         let Some(path) = find_mmproj_gguf(model_dir) else {
@@ -669,6 +685,17 @@ impl GlimmerVisionEncoder {
             }
         }
 
+        let rgb_bytes = src_wh.map_or(0, |(w, h)| 2 * w * h * 3);
+        let need = workspace_bytes(n_tok_total, n_out_total, d, ff, self.patch_size, self.proj_dim) + rgb_bytes;
+        let free = free_gpu_memory()?;
+        ensure!(
+            need <= free,
+            "not enough GPU memory for a picture of {n_tok_total} patches: it needs {} MiB and {} MiB are free. \
+             Use a smaller picture or fewer vision tokens",
+            need.div_ceil(1 << 20),
+            free >> 20
+        );
+
         // 2. Temporary GPU activation workspace (freed automatically on return -> 0 permanent VRAM!)
         let i32_to_bytes = |v: &[i32]| -> &[u8] {
             unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) }
@@ -684,7 +711,7 @@ impl GlimmerVisionEncoder {
         let d_ds_perm = GpuBuf::from_bytes(i32_to_bytes(&ds_perm), stream)?;
 
         let p_dim = 3 * self.patch_size * self.patch_size;
-        let ffn_chunk = n_tok_total.min(2048); // chunk FFN in 2048-token tiles -> saves ~870 MiB peak ViT VRAM (0 quality loss!)
+        let ffn_chunk = n_tok_total.min(FFN_TILE); // chunk FFN in 2048-token tiles -> saves ~870 MiB peak ViT VRAM (0 quality loss!)
         let x16_elems = (n_tok_total * d)
             .max(ffn_chunk * ff)
             .max(n_out_total * 6144)
@@ -1744,6 +1771,20 @@ fn parse_ppm_p6(data: &[u8]) -> Result<(Vec<u8>, u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_largest_frame_pair_is_sized_by_its_patches() {
+        // Two 3,584 x 3,584 frames with the full budget: 64 x 64 tokens, but 256 x 256 patches.
+        let (w, h) = muse_glimmer_grid_size(3584, 3584, 14 * 2 * 2, 4096);
+        let rows = (w / 14) * (h / 14);
+        assert_eq!(rows, 65_536);
+        let mib = |rows, out| workspace_bytes(rows, out, 1536, 8960, 14, 6656) >> 20;
+        assert!((2_566..2_580).contains(&mib(rows, 4096)), "{}", mib(rows, 4096));
+        // One frame less than that stays the same picture, only smaller.
+        let (w, h) = muse_glimmer_grid_size(3584, 3584, 14 * 2 * 2, 4095);
+        assert!((w / 14) * (h / 14) < 65_536);
+        assert!(mib(1024, 256) < 200);
+    }
 
     #[test]
     fn grid_never_exceeds_the_token_budget() {

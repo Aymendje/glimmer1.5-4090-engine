@@ -16,7 +16,7 @@ use glimmer_core::digest::{hash_bytes, hash_files};
 use glimmer_core::json_fsm::JsonFsm;
 use glimmer_core::json_schema::CompiledSchema;
 use glimmer_core::tokenizer::{
-    GlimmerTokenizer, EOM_ID, EOS_ID, EOT_ID, IMAGE_PATCH_ID, MESSAGE_ID, START_ID,
+    Channel, GlimmerTokenizer, EOM_ID, EOS_ID, EOT_ID, IMAGE_PATCH_ID, MESSAGE_ID, START_ID,
     TOKEN_NO_TAG, TOKEN_PLAIN_JSON, VIDEO_PATCH_ID,
 };
 use glimmer_core::tool_fsm::{ToolCallFsm, ToolParamSchema};
@@ -538,7 +538,7 @@ impl GlimmerEngine {
             Some(Duration::from_secs(opts.slot_idle_ttl_secs))
         };
         let dflash = if opts.use_dflash {
-            DFlash2Drafter::try_load(model_dir, opts.ubatch, &stream)?
+            DFlash2Drafter::try_load(model_dir, opts.ubatch, &weights.hparams, &stream)?
         } else {
             None
         };
@@ -704,6 +704,11 @@ impl GlimmerEngine {
             ),
         );
         self.kv.config_fingerprint = Some(hash_bytes(content, settings.as_bytes()));
+        // On its own, so that changing the drafter costs its rings and not the whole cache.
+        self.kv.drafter_fingerprint = match &self.dflash {
+            Some(df) => Some(hash_files([df.path.as_path()])?),
+            None => None,
+        };
         eprintln!(
             "[glimmer-runtime] Hashed {} model files for cache snapshots in {:.2}s",
             files.len(),
@@ -759,15 +764,6 @@ impl GlimmerEngine {
         self.stream.sync()?;
         self.unpermute_host_logits_m16_range(start_row, n_rows);
         Ok(())
-    }
-
-    #[inline]
-    fn unpermute_top64_ids(&mut self, n_rows: usize) {
-        if self.weights.is_output_permuted() {
-            for id in &mut self.host_top64_ids[..n_rows * 64] {
-                *id = self.weights.perm_to_vocab(*id);
-            }
-        }
     }
 
     /// Compact a sequence's winning DDTree KV path `path[0..n_commit]` into contiguous `[pos..pos+n_commit)`.
@@ -1554,6 +1550,7 @@ impl GlimmerEngine {
                     hp.logit_scale,
                     hp.logit_softcap,
                     true,
+                    self.weights.order,
                     Some(&self.ws.d_argmax_m16),
                     Some(&self.ws.ws_top64_tmp),
                 )?;
@@ -1577,6 +1574,7 @@ impl GlimmerEngine {
                     hp.vocab_size as i32,
                     hp.logit_scale,
                     hp.logit_softcap,
+                    self.weights.order,
                     Some(&self.ws.d_argmax),
                 )?;
             }
@@ -1596,7 +1594,7 @@ impl GlimmerEngine {
         let mut restore_ms = 0.0;
 
         // 1. Check active GPU slot first
-        let active_lcp = self.kv.safe_prefix_len(&self.kv.active_tokens, prompt_tokens);
+        let active_lcp = self.kv.safe_prefix_len(&self.kv.active_tokens, self.kv.active_written, prompt_tokens);
         if self.kv.active_slot_id == slot_id && active_lcp > 0 {
             self.kv.active_tokens.truncate(active_lcp);
             return Ok((active_lcp, 0.0, 0.0));
@@ -1607,7 +1605,7 @@ impl GlimmerEngine {
             .kv
             .parked
             .iter()
-            .map(|(k, slot)| (k.clone(), self.kv.safe_prefix_len(&slot.tokens, prompt_tokens)))
+            .map(|(k, slot)| (k.clone(), self.kv.safe_prefix_len(&slot.tokens, slot.written, prompt_tokens)))
             .filter(|(k, lcp)| *lcp > active_lcp || (k == slot_id && *lcp > 0))
             .max_by_key(|(_, lcp)| *lcp);
 
@@ -1617,7 +1615,7 @@ impl GlimmerEngine {
                 let prev_id = self.kv.active_slot_id.clone();
                 park_ms = self.kv.park_active(&prev_id, self.dflash.as_ref(), &self.stream)?;
             }
-            restore_ms = self.kv.restore_slot(&target_id, self.dflash.as_ref(), &self.stream)?;
+            restore_ms = self.kv.restore_slot(&target_id, self.dflash.as_mut(), &self.stream)?;
             self.kv.active_tokens.truncate(target_lcp);
             return Ok((target_lcp, park_ms, restore_ms));
         }
@@ -2081,6 +2079,7 @@ impl GlimmerEngine {
                 self.kv.max_ctx
             );
 
+            self.kv.before_write(chunk_len);
             // Parallel CPU embedding into pinned DDR4 + async 25 GB/s H2D (overlaps with previous chunk's GPU layers!)
             self.upload_embeddings(&new_tokens[off..off + chunk_len], vision_map, chunk_len)?;
 
@@ -2122,6 +2121,7 @@ impl GlimmerEngine {
         ensure!(m >= 1 && m <= 16, "verify_batch requires 1..=16 tokens, got {m}");
         let pos = self.kv.seq_len();
         ensure!(pos + m <= self.kv.max_ctx, "context length {} exceeds max_ctx {}", pos + m, self.kv.max_ctx);
+        self.kv.before_write(m);
 
         self.upload_embeddings(tokens, None, m)?;
         let use_tc_v2 = (pos + m) > 32_768;
@@ -2158,6 +2158,7 @@ impl GlimmerEngine {
     pub fn decode_one(&mut self, token: u32, abl_on: bool) -> Result<()> {
         let pos = self.kv.seq_len();
         ensure!(pos < self.kv.max_ctx, "context length {pos} reached max_ctx {}", self.kv.max_ctx);
+        self.kv.before_write(1);
 
         // 1. CPU embed single token into pinned DDR4 + write GPU `d_pos` (4 bytes)
         self.upload_embeddings(&[token], None, 1)?;
@@ -2204,9 +2205,8 @@ impl GlimmerEngine {
         Ok(())
     }
 
-    /// Sample next token from `ws.logits` using the unified exact sampler:
-    /// - Fast GPU argmax / GPU top-64 ONLY when no penalties, bias, active guards, logprobs, or `top_k == 0 / > 64`.
-    /// - Otherwise evaluates full unpermuted host logits so penalties, bias, and guards always apply BEFORE top-k truncation.
+    /// Sample the next token from `ws.logits`. The GPU's argmax or Top-64 decides if it can; otherwise the
+    /// complete scores do, so that penalties, bias and guards always apply before the top-k cut.
     fn sample_next_with_state(
         &mut self,
         params: &SampleParams,
@@ -2218,10 +2218,8 @@ impl GlimmerEngine {
         let vocab = self.weights.hparams.vocab_size;
         let has_pen = params.has_penalties() && !counts.is_empty();
         let has_bias = logit_bias.is_some_and(|b| !b.is_empty());
-        let need_mask = guards.is_some_and(|g| g.is_masking_active());
         let need_full_host = has_pen
             || has_bias
-            || need_mask
             || (params.temperature > 0.0 && (params.top_k == 0 || params.top_k > 64));
 
         if !need_full_host {
@@ -2229,8 +2227,8 @@ impl GlimmerEngine {
                 let mut id_bytes = [0u8; 4];
                 self.ws.d_argmax.copy_to_host(&mut id_bytes, &self.stream)?;
                 self.stream.sync()?;
-                let id = self.weights.perm_to_vocab(u32::from_le_bytes(id_bytes));
-                if !guards.is_some_and(|g| g.ends_too_early(id)) {
+                let id = u32::from_le_bytes(id_bytes);
+                if guards.is_none_or(|g| g.allows_token(id, &self.tokenizer)) {
                     return Ok(id);
                 }
                 return self.sample_prefill_row(params, rng_state, counts, guards, logit_bias);
@@ -2240,6 +2238,7 @@ impl GlimmerEngine {
                 &self.ws.logits,
                 1,
                 vocab as i32,
+                self.weights.order,
                 &self.ws.d_top64_ids,
                 &self.ws.d_top64_vals,
                 &self.ws.ws_top64_tmp,
@@ -2250,18 +2249,10 @@ impl GlimmerEngine {
             self.ws.d_top64_ids.copy_to_host(id_bytes, &self.stream)?;
             self.ws.d_top64_vals.copy_to_f32(&mut self.host_top64_vals[..64], &self.stream)?;
             self.stream.sync()?;
-            self.unpermute_top64_ids(1);
-            let probs = build_target_dist_from_topk(
-                &self.host_top64_ids[..64],
-                &self.host_top64_vals[..64],
-                params.temperature,
-                params.top_k,
-                params.min_p,
-                params.top_p,
-            );
-            let id = params.draw(&probs, rng_state);
-            if !guards.is_some_and(|g| g.ends_too_early(id)) {
-                return Ok(id);
+            if let Some(dist) =
+                dist_from_top64(&self.host_top64_ids[..64], &self.host_top64_vals[..64], params, guards, &self.tokenizer)
+            {
+                return Ok(params.draw(&dist, rng_state));
             }
         }
         self.sample_prefill_row(params, rng_state, counts, guards, logit_bias)
@@ -2470,7 +2461,7 @@ impl GlimmerEngine {
             rt_rmsnorm(&self.stream, &self.ws.last_hid, Some(&self.weights.output_norm), &self.ws.last_hid, 1, d_i32, hp.rms_eps)?;
             self.run_linear(&self.weights.output_head, &self.ws.last_hid, &self.ws.logits, 1, false)?;
             rt_logit_softcap_argmax(
-                &self.stream, &self.ws.logits, hp.vocab_size as i32, hp.logit_scale, hp.logit_softcap, Some(&self.ws.d_argmax),
+                &self.stream, &self.ws.logits, hp.vocab_size as i32, hp.logit_scale, hp.logit_softcap, self.weights.order, Some(&self.ws.d_argmax),
             )?;
         }
         Ok(())
@@ -2572,7 +2563,7 @@ impl GlimmerEngine {
         }
         rt_batch_softcap_argmax(
             &self.stream, &self.ws.logits_m16, m_i32, hp.vocab_size as i32,
-            hp.logit_scale, hp.logit_softcap, true, Some(&self.ws.d_argmax_m16), Some(&self.ws.ws_top64_tmp),
+            hp.logit_scale, hp.logit_softcap, true, self.weights.order, Some(&self.ws.d_argmax_m16), Some(&self.ws.ws_top64_tmp),
         )?;
         Ok(())
     }
@@ -2662,7 +2653,7 @@ impl GlimmerEngine {
                 self.record_verify_paged(swa_slot, m, pos, false, abl_on, true)?;
             }
 
-            let need_full_host = needs_full_host_logits_multi(params, guards, logit_bias);
+            let need_full_host = needs_full_host_logits_multi(params, logit_bias);
 
             let (path, emitted_tokens) = if params.temperature <= 0.0 && !need_full_host {
                 let mut argmax_bytes = [0u8; 64];
@@ -2670,8 +2661,7 @@ impl GlimmerEngine {
                 self.stream.sync()?;
                 let mut argmax_ids = [0u32; 16];
                 for i in 0..m {
-                    let raw_id = u32::from_le_bytes(argmax_bytes[i * 4..(i + 1) * 4].try_into().unwrap());
-                    argmax_ids[i] = self.weights.perm_to_vocab(raw_id);
+                    argmax_ids[i] = u32::from_le_bytes(argmax_bytes[i * 4..(i + 1) * 4].try_into().unwrap());
                 }
                 let mut tmp_guard = guards.filter(|g| g.has_any()).cloned();
                 let mut path = Vec::with_capacity(m);
@@ -2679,15 +2669,7 @@ impl GlimmerEngine {
                 let mut cur = 0usize;
                 loop {
                     path.push(cur);
-                    let tid = if let Some(ref g) = tmp_guard.as_ref().filter(|g| g.is_masking_active()) {
-                        // Rare mid-step transition into tool/JSON channel: lazily fetch ONLY this 1 row (808 KB pinned)!
-                        self.fetch_logits_m16_rows(cur, 1)?;
-                        let row = &self.host_logits_m16_slice()[cur * vocab..(cur + 1) * vocab];
-                        pick_best_guarded_token(row, g, &self.tokenizer)
-                    } else {
-                        let id = argmax_ids[cur];
-                        self.redo_early_end(id, cur, params, tmp_guard.as_ref(), rng_state)?.unwrap_or(id)
-                    };
+                    let tid = self.best_legal(argmax_ids[cur], cur, tmp_guard.as_ref())?;
                     emitted.push(tid);
                     if let Some(ref mut g) = tmp_guard {
                         g.commit_token(tid, &self.tokenizer);
@@ -2704,6 +2686,7 @@ impl GlimmerEngine {
                 if use_gpu_top64 {
                     rt_batch_top64(
                         &self.stream, &self.ws.logits_m16, m as i32, vocab as i32,
+                        self.weights.order,
                         &self.ws.d_top64_ids, &self.ws.d_top64_vals, &self.ws.ws_top64_tmp,
                     )?;
                     let id_bytes = unsafe {
@@ -2712,7 +2695,6 @@ impl GlimmerEngine {
                     self.ws.d_top64_ids.copy_to_host(id_bytes, &self.stream)?;
                     self.ws.d_top64_vals.copy_to_f32(&mut self.host_top64_vals[..m * 64], &self.stream)?;
                     self.stream.sync()?;
-                    self.unpermute_top64_ids(m);
                 }
                 self.verify_tree_rows(
                     0, &tree, params, rng_state, token_counts, guards, logit_bias, use_gpu_top64,
@@ -2855,7 +2837,7 @@ impl GlimmerEngine {
             self.record_verify_paged(swa_slot, m, pos, false, abl_on, false)?;
         }
 
-        let need_full_host = needs_full_host_logits_multi(params, guards, logit_bias);
+        let need_full_host = needs_full_host_logits_multi(params, logit_bias);
 
         let mut accept = 0usize;
         let bonus: u32;
@@ -2866,15 +2848,8 @@ impl GlimmerEngine {
             let mut tmp_guard = guards.filter(|g| g.has_any()).cloned();
             let mut chosen = 0u32;
             for i in 0..m {
-                let tid = if let Some(ref g) = tmp_guard.as_ref().filter(|g| g.is_masking_active()) {
-                    self.fetch_logits_m16_rows(i, 1)?;
-                    let row = &self.host_logits_m16_slice()[i * vocab..(i + 1) * vocab];
-                    pick_best_guarded_token(row, g, &self.tokenizer)
-                } else {
-                    let raw_id = u32::from_le_bytes(argmax_bytes[i * 4..(i + 1) * 4].try_into().unwrap());
-                    let id = self.weights.perm_to_vocab(raw_id);
-                    self.redo_early_end(id, i, params, tmp_guard.as_ref(), rng_state)?.unwrap_or(id)
-                };
+                let best = u32::from_le_bytes(argmax_bytes[i * 4..(i + 1) * 4].try_into().unwrap());
+                let tid = self.best_legal(best, i, tmp_guard.as_ref())?;
                 chosen = tid;
                 if let Some(ref mut g) = tmp_guard {
                     g.commit_token(tid, &self.tokenizer);
@@ -2891,6 +2866,7 @@ impl GlimmerEngine {
             if use_gpu_top64 {
                 rt_batch_top64(
                     &self.stream, &self.ws.logits_m16, m as i32, vocab as i32,
+                    self.weights.order,
                     &self.ws.d_top64_ids, &self.ws.d_top64_vals, &self.ws.ws_top64_tmp,
                 )?;
                 let id_bytes = unsafe {
@@ -2899,7 +2875,6 @@ impl GlimmerEngine {
                 self.ws.d_top64_ids.copy_to_host(id_bytes, &self.stream)?;
                 self.ws.d_top64_vals.copy_to_f32(&mut self.host_top64_vals[..m * 64], &self.stream)?;
                 self.stream.sync()?;
-                self.unpermute_top64_ids(m);
             }
 
             let (acc, bon) = self.verify_sequence_rows(
@@ -3109,7 +3084,7 @@ impl GlimmerEngine {
             // Copy lightweight GPU Top-64 (<= 8 KiB) for all rows, and ONLY copy full pinned logits for
             // individual sequences that actually need them (so 1 logprobs/masked seq NEVER slows its neighbors!).
             let need_full_seq: Vec<bool> = (0..b)
-                .map(|s| needs_full_host_logits_multi(&params_list[s], guards_list[s], logit_biases[s]))
+                .map(|s| needs_full_host_logits_multi(&params_list[s], logit_biases[s]))
                 .collect();
             let any_top64 = need_full_seq.iter().any(|&f| !f);
             if any_top64 {
@@ -3119,7 +3094,6 @@ impl GlimmerEngine {
                 self.ws.d_top64_ids.copy_to_host(id_bytes, &self.stream)?;
                 self.ws.d_top64_vals.copy_to_f32(&mut self.host_top64_vals[..total_rows * 64], &self.stream)?;
                 self.stream.sync()?;
-                self.unpermute_top64_ids(total_rows);
             }
 
             let mut outcomes = Vec::with_capacity(b);
@@ -3279,7 +3253,7 @@ impl GlimmerEngine {
 
         // 3. Read back lightweight Top-64 for fast sequences, and full pinned logits ONLY for sequences needing them!
         let need_full_seq: Vec<bool> = (0..b)
-            .map(|s| needs_full_host_logits_multi(&params_list[s], guards_list[s], logit_biases[s]))
+            .map(|s| needs_full_host_logits_multi(&params_list[s], logit_biases[s]))
             .collect();
         let any_top64 = need_full_seq.iter().any(|&f| !f);
         if any_top64 {
@@ -3289,7 +3263,6 @@ impl GlimmerEngine {
             self.ws.d_top64_ids.copy_to_host(id_bytes, &self.stream)?;
             self.ws.d_top64_vals.copy_to_f32(&mut self.host_top64_vals[..total_rows * 64], &self.stream)?;
             self.stream.sync()?;
-            self.unpermute_top64_ids(total_rows);
         }
 
         // 4. Verify each sequence losslessly, then run ONE Single-Pass Batched Tap Injection (`M=16` CUDA Graph)!
@@ -3367,20 +3340,28 @@ impl GlimmerEngine {
         Ok(outcomes)
     }
 
-    /// Replace `id`, just chosen from row `r` of `logits_m16`, if it would end the reply too early.
-    fn redo_early_end(
-        &mut self,
-        id: u32,
-        r: usize,
-        params: &SampleParams,
-        guard: Option<&SamplingGuards>,
-        rng_state: &mut u64,
-    ) -> Result<Option<u32>> {
-        let Some(gd) = guard.filter(|g| g.ends_too_early(id)) else { return Ok(None) };
+    /// The best legal token of row `r` of `logits_m16`, whose best token overall is `best`.
+    fn best_legal(&mut self, best: u32, r: usize, guard: Option<&SamplingGuards>) -> Result<u32> {
+        let Some(gd) = guard.filter(|g| !g.allows_token(best, &self.tokenizer)) else { return Ok(best) };
         self.fetch_logits_m16_rows(r, 1)?;
         let vocab = self.weights.hparams.vocab_size;
         let row = &self.host_logits_m16_slice()[r * vocab..(r + 1) * vocab];
-        Ok(Some(choose_guarded(row, params, gd, &self.tokenizer, rng_state)))
+        Ok(pick_best_guarded_token(row, gd, &self.tokenizer))
+    }
+
+    /// The target distribution of row `r`: from its Top-64 if that settles it, else from its complete scores.
+    /// Nothing random happens before the distribution is final.
+    fn row_dist(&mut self, r: usize, p: &SampleParams, guard: Option<&SamplingGuards>) -> Result<Vec<(u32, f32)>> {
+        let top = r * 64..(r + 1) * 64;
+        let (ids, vals) = (&self.host_top64_ids[top.clone()], &self.host_top64_vals[top]);
+        if let Some(d) = dist_from_top64(ids, vals, p, guard, &self.tokenizer) {
+            return Ok(d);
+        }
+        let gd = guard.context("internal error: Top-64 is too short for this request")?;
+        self.fetch_logits_m16_rows(r, 1)?;
+        let vocab = self.weights.hparams.vocab_size;
+        let row = &self.host_logits_m16_slice()[r * vocab..(r + 1) * vocab];
+        Ok(target_dist_guarded(row, p, gd, &self.tokenizer))
     }
 
     /// Exact 100% lossless DDTree verification (greedy exact match OR proven TVD=0 max-coupling sampling!).
@@ -3417,88 +3398,25 @@ impl GlimmerEngine {
             return Ok((path, emitted));
         }
 
-        // Fast GPU top-64 path: guaranteed no penalties, no logit_bias, 1 <= top_k <= 64, and no active guard at row 0.
-        // If an inactive guard (e.g. declared tools / JSON channel) activates mid-step, lazily fetch ONLY that 1 row!
-        let mut tmp_guard = guards.filter(|g| g.has_any()).cloned();
+        // No penalties, no bias and 1 <= top_k <= 64. A guard may become active within the step.
+        let mut guard = guards.filter(|g| g.has_any()).cloned();
         let mut path = Vec::with_capacity(tree.nodes.len());
         let mut emitted = Vec::with_capacity(tree.nodes.len());
-        let mut cur = 0usize;
-        loop {
+        let mut next = Some(0usize);
+        while let Some(cur) = next {
             path.push(cur);
             let r = row_off + cur;
-            let masking_now = tmp_guard.as_ref().is_some_and(|g| g.is_masking_active());
-            if masking_now {
-                self.fetch_logits_m16_rows(r, 1)?;
-                let g = tmp_guard.as_ref().unwrap();
-                let row = &self.host_logits_m16_slice()[r * vocab..(r + 1) * vocab];
-                if params.temperature <= 0.0 {
-                    let tid = pick_best_guarded_token(row, g, &self.tokenizer);
-                    emitted.push(tid);
-                    if let Some(ref mut gm) = tmp_guard {
-                        gm.commit_token(tid, &self.tokenizer);
-                    }
-                    if let Some(&child) = tree.nodes[cur].children.iter().find(|&&c| tree.nodes[c].token == tid) {
-                        cur = child;
-                    } else {
-                        break;
-                    }
-                } else {
-                    let p_dist = build_target_dist_guarded(
-                        row,
-                        params.temperature,
-                        params.top_k,
-                        params.min_p,
-                        params.top_p,
-                        g,
-                        &self.tokenizer,
-                    );
-                    let (tok, next_child) = verify_tree_step_stochastic(&p_dist, tree, cur, params.race(), rng_state);
-                    emitted.push(tok);
-                    if let Some(ref mut gm) = tmp_guard {
-                        gm.commit_token(tok, &self.tokenizer);
-                    }
-                    if let Some(child) = next_child {
-                        cur = child;
-                    } else {
-                        break;
-                    }
-                }
-            } else if params.temperature <= 0.0 {
-                let id = self.host_top64_ids[r * 64];
-                let tid = self.redo_early_end(id, r, params, tmp_guard.as_ref(), rng_state)?.unwrap_or(id);
-                emitted.push(tid);
-                if let Some(ref mut gm) = tmp_guard {
-                    gm.commit_token(tid, &self.tokenizer);
-                }
-                if let Some(&child) = tree.nodes[cur].children.iter().find(|&&c| tree.nodes[c].token == tid) {
-                    cur = child;
-                } else {
-                    break;
-                }
+            let tid;
+            (tid, next) = if params.temperature <= 0.0 {
+                let tid = self.best_legal(self.host_top64_ids[r * 64], r, guard.as_ref())?;
+                (tid, tree.nodes[cur].children.iter().copied().find(|&c| tree.nodes[c].token == tid))
             } else {
-                let p_dist = build_target_dist_from_topk(
-                    &self.host_top64_ids[r * 64..(r + 1) * 64],
-                    &self.host_top64_vals[r * 64..(r + 1) * 64],
-                    params.temperature,
-                    params.top_k,
-                    params.min_p,
-                    params.top_p,
-                );
-                let (mut tok, mut next_child) =
-                    verify_tree_step_stochastic(&p_dist, tree, cur, params.race(), rng_state);
-                if let Some(id) = self.redo_early_end(tok, r, params, tmp_guard.as_ref(), rng_state)? {
-                    tok = id;
-                    next_child = tree.nodes[cur].children.iter().copied().find(|&c| tree.nodes[c].token == id);
-                }
-                emitted.push(tok);
-                if let Some(ref mut gm) = tmp_guard {
-                    gm.commit_token(tok, &self.tokenizer);
-                }
-                if let Some(child) = next_child {
-                    cur = child;
-                } else {
-                    break;
-                }
+                let dist = self.row_dist(r, params, guard.as_ref())?;
+                verify_tree_step_stochastic(&dist, tree, cur, params.race(), rng_state)
+            };
+            emitted.push(tid);
+            if let Some(gd) = &mut guard {
+                gd.commit_token(tid, &self.tokenizer);
             }
         }
         Ok((path, emitted))
@@ -3538,31 +3456,13 @@ impl GlimmerEngine {
         let mut guard = guards.filter(|g| g.has_any()).cloned();
         for i in 0..m {
             let r = row_off + i;
-            let masked = guard.as_ref().filter(|g| g.is_masking_active());
-            let row = if masked.is_some() {
-                self.fetch_logits_m16_rows(r, 1)?;
-                Some(&self.host_logits_m16_slice()[r * vocab..(r + 1) * vocab])
-            } else { None };
-            let (mut tid, mut accepted) = if params.temperature <= 0.0 {
-                let tid = match row.zip(masked) {
-                    Some((row, gd)) => pick_best_guarded_token(row, gd, &self.tokenizer),
-                    None => self.host_top64_ids[r * 64],
-                };
+            let (tid, accepted) = if params.temperature <= 0.0 {
+                let tid = self.best_legal(self.host_top64_ids[r * 64], r, guard.as_ref())?;
                 (tid, proposals.get(i).is_some_and(|p| p.token == tid))
             } else {
-                let dist = match row.zip(masked) {
-                    Some((row, gd)) => build_target_dist_guarded(row, params.temperature, params.top_k,
-                        params.min_p, params.top_p, gd, &self.tokenizer),
-                    None => build_target_dist_from_topk(
-                        &self.host_top64_ids[r * 64..(r + 1) * 64],
-                        &self.host_top64_vals[r * 64..(r + 1) * 64],
-                        params.temperature, params.top_k, params.min_p, params.top_p),
-                };
+                let dist = self.row_dist(r, params, guard.as_ref())?;
                 verify_proposal(&dist, proposals.get(i), params.race(), i, rng_state)
             };
-            if let Some(id) = self.redo_early_end(tid, r, params, guard.as_ref(), rng_state)? {
-                (tid, accepted) = (id, proposals.get(i).is_some_and(|p| p.token == id));
-            }
             if !accepted { return Ok((i, tid)); }
             if let Some(gd) = &mut guard { gd.commit_token(tid, &self.tokenizer); }
         }
@@ -3709,14 +3609,14 @@ impl GlimmerEngine {
         if argmax_only {
             return rt_batch_softcap_argmax(
                 &self.stream, &self.ws.logits_m16, b_i32, vocab as i32,
-                hp.logit_scale, hp.logit_softcap, true,
+                hp.logit_scale, hp.logit_softcap, true, self.weights.order,
                 Some(&self.ws.d_argmax_m16), Some(&self.ws.ws_top64_tmp),
             );
         }
         // Fused scale + tanh softcap + Top-64 in ONE single coalesced GDDR6X read pass!
         rt_batch_softcap_top64(
             &self.stream, &self.ws.logits_m16, b_i32, vocab as i32,
-            hp.logit_scale, hp.logit_softcap,
+            hp.logit_scale, hp.logit_softcap, self.weights.order,
             &self.ws.d_top64_ids, &self.ws.d_top64_vals, &self.ws.ws_top64_tmp,
         )?;
         Ok(())
@@ -3794,9 +3694,7 @@ impl GlimmerEngine {
 
         let argmax_only = self.greedy_argmax && (0..b).all(|i| {
             let p = &params_list[i];
-            p.temperature <= 0.0
-                && !needs_full_host_logits_multi(p, guards_list[i], logit_biases[i])
-                && !guards_list[i].is_some_and(|g| g.json.is_some())
+            p.temperature <= 0.0 && !needs_full_host_logits_multi(p, logit_biases[i])
         });
         // 2. Launch captured Bucketed Batched Decode CUDA Graph OR eager fallback!
         if let Some(bucket) = graph_bucket {
@@ -3844,9 +3742,10 @@ impl GlimmerEngine {
             let mut ids = [0u8; 64];
             self.ws.d_argmax_m16.copy_to_host(&mut ids[..b * 4], &self.stream)?;
             self.stream.sync()?;
-            return Ok(ids[..b * 4].chunks_exact(4).map(|id| {
-                (self.weights.perm_to_vocab(u32::from_le_bytes(id.try_into().unwrap())), None)
-            }).collect());
+            return ids[..b * 4].chunks_exact(4).enumerate().map(|(i, id)| {
+                let best = u32::from_le_bytes(id.try_into().unwrap());
+                Ok((self.best_legal(best, i, guards_list[i])?, None))
+            }).collect();
         }
 
         // 3. Copy ONLY real rows `0..b` Top-64 IDs & values back to host (b * 512 B)!
@@ -3856,7 +3755,6 @@ impl GlimmerEngine {
         self.ws.d_top64_ids.copy_to_host(id_bytes, &self.stream)?;
         self.ws.d_top64_vals.copy_to_f32(&mut self.host_top64_vals[..b * 64], &self.stream)?;
         self.stream.sync()?;
-        self.unpermute_top64_ids(b);
 
         // 4. Sample each sequence row independently using unified exact semantics!
         let mut out = Vec::with_capacity(b);
@@ -3867,10 +3765,8 @@ impl GlimmerEngine {
             let lb = logit_biases[i];
             let has_pen = p.has_penalties() && !counts.is_empty();
             let has_bias = lb.is_some_and(|m| !m.is_empty());
-            let masking = gd.is_some_and(|g| g.is_masking_active());
             let need_full = p.want_logprobs
                 || has_bias
-                || masking
                 || has_pen
                 || (p.temperature > 0.0 && (p.top_k == 0 || p.top_k > 64));
 
@@ -3889,19 +3785,10 @@ impl GlimmerEngine {
             }
 
             let tok = if p.temperature <= 0.0 {
-                self.host_top64_ids[i * 64]
+                self.best_legal(self.host_top64_ids[i * 64], i, gd)?
             } else {
-                let probs = build_target_dist_from_topk(
-                    &self.host_top64_ids[i * 64..(i + 1) * 64],
-                    &self.host_top64_vals[i * 64..(i + 1) * 64],
-                    p.temperature,
-                    p.top_k,
-                    p.min_p,
-                    p.top_p,
-                );
-                p.draw(&probs, &mut rng_states[i])
+                p.draw(&self.row_dist(i, p, gd)?, &mut rng_states[i])
             };
-            let tok = self.redo_early_end(tok, i, p, gd, &mut rng_states[i])?.unwrap_or(tok);
             out.push((tok, None));
         }
         Ok(out)
@@ -4100,7 +3987,7 @@ impl GlimmerEngine {
 
                 // The greedy shortcut below doesn't watch for a guard that switches on mid-step.
                 let need_full_host =
-                    json_guard.is_some() || needs_full_host_logits_multi(params, json_guard.as_ref(), None);
+                    json_guard.is_some() || needs_full_host_logits_multi(params, None);
 
                 // 3. Exact lossless verification (shared with paged verify path)!
                 let mut accept = 0usize;
@@ -4110,8 +3997,7 @@ impl GlimmerEngine {
                     self.stream.sync()?;
                     let mut chosen = 0u32;
                     for i in 0..m {
-                        let raw_id = u32::from_le_bytes(argmax_bytes[i * 4..(i + 1) * 4].try_into().unwrap());
-                        let tid = self.weights.perm_to_vocab(raw_id);
+                        let tid = u32::from_le_bytes(argmax_bytes[i * 4..(i + 1) * 4].try_into().unwrap());
                         chosen = tid;
                         if i < proposals.len() && tid == proposals[i].token {
                             accept += 1;
@@ -4128,6 +4014,7 @@ impl GlimmerEngine {
                             &self.ws.logits_m16,
                             m as i32,
                             vocab as i32,
+                            self.weights.order,
                             &self.ws.d_top64_ids,
                             &self.ws.d_top64_vals,
                             &self.ws.ws_top64_tmp,
@@ -4141,7 +4028,6 @@ impl GlimmerEngine {
                         self.ws.d_top64_ids.copy_to_host(id_bytes, &self.stream)?;
                         self.ws.d_top64_vals.copy_to_f32(&mut self.host_top64_vals[..m * 64], &self.stream)?;
                         self.stream.sync()?;
-                        self.unpermute_top64_ids(m);
                     }
                     let (acc, bon) = self.verify_sequence_rows(
                         0,
@@ -4263,11 +4149,6 @@ impl JsonChannelGuard {
         }
     }
 
-    #[inline]
-    pub fn is_masking_active(&self) -> bool {
-        self.in_user
-    }
-
     pub fn allows_token(&self, tok_id: u32, tok: &GlimmerTokenizer) -> bool {
         if tok_id == EOT_ID || tok_id == EOS_ID {
             return self.fsm.is_complete();
@@ -4288,7 +4169,6 @@ impl JsonChannelGuard {
             }
             MESSAGE_ID => {
                 if !self.in_header { return; }
-                use glimmer_core::tokenizer::Channel;
                 self.in_header = false;
                 self.in_user = Channel::from_header(&String::from_utf8_lossy(&self.header_buf)) == Channel::Content;
                 self.header_buf.clear();
@@ -4306,12 +4186,44 @@ impl JsonChannelGuard {
     }
 }
 
-/// Tracks Muse Glimmer's output channel so ATEM tool-call argument schema FSM activates ONLY
-/// on declared `to=<tool_name><|message|>` channels, and optionally enforces `tool_choice: "required"`!
+/// The channel on which the model usually says what it is about to do before it calls a tool.
+const NOTE_CHANNEL: &str = "commentary";
+
+/// The message headers that are legal at some point, sorted.
+struct HeaderSet(Vec<String>);
+
+impl HeaderSet {
+    fn new<'a>(recipients: impl Iterator<Item = &'a str>, may_omit_recipient: bool) -> Self {
+        let mut all: Vec<String> =
+            recipients.flat_map(|r| [format!(" to={r}"), format!("assistant to={r}"), format!("to={r}")]).collect();
+        if may_omit_recipient {
+            all.extend([String::new(), "assistant".to_string()]);
+        }
+        all.sort_unstable();
+        all.dedup();
+        Self(all)
+    }
+
+    fn starting_with(&self, prefix: &[u8]) -> &[String] {
+        let from = &self.0[self.0.partition_point(|h| h.as_bytes() < prefix)..];
+        &from[..from.partition_point(|h| h.as_bytes().starts_with(prefix))]
+    }
+
+    fn contains(&self, header: &[u8]) -> bool {
+        self.starting_with(header).first().is_some_and(|h| h.as_bytes() == header)
+    }
+}
+
+/// Decides who the model may address, and applies a tool's schema to the messages sent to that tool.
+///
+/// Every request has one, also without tools: a message to a tool the request did not declare would
+/// reach the client as a call it never offered.
 #[derive(Clone)]
 pub struct ToolCallChannelGuard {
+    /// The tools this request may call.
     schemas: Arc<BTreeMap<String, Arc<ToolParamSchema>>>,
-    allowed_headers: Arc<Vec<String>>,
+    /// Legal headers normally, before a required call, and before a required call once there was a note.
+    headers: Arc<[HeaderSet; 3]>,
     in_header: bool,
     header_buf: Vec<u8>,
     active_fsm: Option<ToolCallFsm>,
@@ -4322,39 +4234,35 @@ pub struct ToolCallChannelGuard {
     failed: bool,
 }
 
-/// The channel on which the model usually says what it is about to do before it calls a tool.
-const NOTE_CHANNEL: &str = "commentary";
-
 impl ToolCallChannelGuard {
     /// `started_in_user` means the prompt already opened the answer (`to=user<|message|>`), so the
-    /// first tokens are text rather than a message header.
+    /// first tokens are text rather than a message header. With `forced_tool_prefix`, the prompt already
+    /// opened a call, and its tool is the only one that may be called.
     pub fn new(
         tools: &[serde_json::Value],
         forced_tool_prefix: Option<&str>,
         started_in_user: bool,
         require_tool_call: bool,
         allow_self_before_tool: bool,
-    ) -> Option<Self> {
-        let map = ToolParamSchema::compile_tool_map(tools);
-        if map.is_empty() {
-            return None;
-        }
-        let mut allowed_headers = Vec::new();
-        if require_tool_call {
+    ) -> Self {
+        let mut schemas = ToolParamSchema::compile_tool_map(tools);
+        let forced = forced_tool_prefix.and_then(|p| p.split_once("<|message|>"));
+        let forced = forced.map(|(header, body)| (header_recipient(header.as_bytes()), body));
+        schemas.retain(|name, _| {
+            Channel::is_tool_name(name) && forced.as_ref().is_none_or(|(only, _)| only == name)
+        });
+        let names = || schemas.keys().map(String::as_str);
+        let own = allow_self_before_tool.then_some("self");
+        let headers = [
+            HeaderSet::new(["self", "user", NOTE_CHANNEL].into_iter().chain(names()), true),
             // Without the note, a model that wants to write one is pushed straight into a tool name and
-            // may pick an unrelated tool. `headers` relies on the note coming first.
-            let recipients = std::iter::once(NOTE_CHANNEL)
-                .chain(allow_self_before_tool.then_some("self"))
-                .chain(map.keys().map(String::as_str));
-            for name in recipients {
-                allowed_headers.push(format!(" to={name}"));
-                allowed_headers.push(format!("assistant to={name}"));
-                allowed_headers.push(format!("to={name}"));
-            }
-        }
+            // may pick an unrelated tool. Only one note, so the call has to follow.
+            HeaderSet::new(std::iter::once(NOTE_CHANNEL).chain(own).chain(names()), false),
+            HeaderSet::new(own.into_iter().chain(names()), false),
+        ];
         let mut guard = Self {
-            schemas: Arc::new(map),
-            allowed_headers: Arc::new(allowed_headers),
+            headers: Arc::new(headers),
+            schemas: Arc::new(schemas),
             in_header: forced_tool_prefix.is_none() && !started_in_user,
             header_buf: Vec::new(),
             active_fsm: None,
@@ -4363,30 +4271,28 @@ impl ToolCallChannelGuard {
             noted: false,
             failed: false,
         };
-        if let Some((hdr, body)) = forced_tool_prefix.and_then(|p| p.split_once("<|message|>")) {
-            if let Some(sc) = guard.schemas.get(&header_recipient(hdr.as_bytes())) {
+        if let Some((name, body)) = forced {
+            if let Some(sc) = guard.schemas.get(&name) {
                 let mut fsm = ToolCallFsm::new(Arc::clone(sc));
                 guard.failed = !fsm.advance_bytes(body.as_bytes());
                 guard.active_fsm = Some(fsm);
                 guard.emitted_tool_call = true;
             }
         }
-        Some(guard)
+        guard
+    }
+
+    /// The tools this request may call.
+    pub fn tool_names(&self) -> impl Iterator<Item = &str> {
+        self.schemas.keys().map(String::as_str)
     }
 
     fn must_call(&self) -> bool {
         self.require_tool_call && !self.emitted_tool_call
     }
 
-    /// Message headers that are legal before a required call. Only one note, so the call has to follow.
-    fn headers(&self) -> &[String] {
-        let spellings_of_note = 3;
-        if self.noted { &self.allowed_headers[spellings_of_note..] } else { &self.allowed_headers }
-    }
-
-    #[inline]
-    pub fn is_masking_active(&self) -> bool {
-        self.active_fsm.is_some() || self.must_call()
+    fn headers(&self) -> &HeaderSet {
+        &self.headers[if self.must_call() { 1 + usize::from(self.noted) } else { 0 }]
     }
 
     pub fn allows_token(&self, tok_id: u32, tok: &GlimmerTokenizer) -> bool {
@@ -4396,25 +4302,34 @@ impl ToolCallChannelGuard {
             }
             return tok.token_bytes(tok_id).is_some_and(|raw| !raw.is_empty() && fsm.can_accept_bytes(raw));
         }
-        if !self.must_call() {
-            return true;
-        }
-        if tok_id == EOT_ID || tok_id == EOS_ID {
-            return false;
-        }
         if !self.in_header {
-            // Inside private reasoning or the note before the required call: everything except EOT/EOS.
-            return true;
+            // Private reasoning, a note or the answer: free text, but a required call must still follow.
+            return !(matches!(tok_id, EOT_ID | EOS_ID) && self.must_call());
         }
         match tok_id {
             START_ID => self.header_buf.is_empty(),
-            MESSAGE_ID => self.headers().iter().any(|h| h.as_bytes() == self.header_buf.as_slice()),
+            EOT_ID | EOS_ID => self.header_buf.is_empty() && !self.must_call(),
+            MESSAGE_ID => self.headers().contains(&self.header_buf),
             _ => tok.token_bytes(tok_id).filter(|raw| !raw.is_empty()).is_some_and(|raw| {
-                self.headers().iter().any(|h| {
-                    h.as_bytes().strip_prefix(self.header_buf.as_slice()).is_some_and(|rest| rest.starts_with(raw))
-                })
+                !self.headers().starting_with(&[self.header_buf.as_slice(), raw].concat()).is_empty()
             }),
         }
+    }
+
+    /// Every token with bytes that `allows_token` accepts inside a header. Looking them up is far cheaper
+    /// than asking about the whole vocabulary.
+    fn header_tokens(&self, tok: &GlimmerTokenizer) -> Vec<u32> {
+        let at = self.header_buf.len();
+        let mut out = Vec::new();
+        let mut last: &[u8] = &[];
+        for header in self.headers().starting_with(&self.header_buf) {
+            let header = header.as_bytes();
+            // The headers are sorted, so what this one shares with the last one has been looked up.
+            let shared = header.iter().zip(last).take_while(|(a, b)| a == b).count();
+            out.extend((shared.max(at) + 1..=header.len()).filter_map(|end| tok.token_with_bytes(&header[at..end])));
+            last = header;
+        }
+        out
     }
 
     pub fn commit_token(&mut self, tok_id: u32, tok: &GlimmerTokenizer) {
@@ -4426,6 +4341,9 @@ impl ToolCallChannelGuard {
                 self.header_buf.clear();
             }
             MESSAGE_ID => {
+                if self.in_header {
+                    self.failed |= !self.headers().contains(&self.header_buf);
+                }
                 self.in_header = false;
                 let recipient = header_recipient(&self.header_buf);
                 self.noted |= recipient == NOTE_CHANNEL;
@@ -4453,9 +4371,21 @@ pub struct SamplingGuards {
     pub tool: Option<ToolCallChannelGuard>,
 }
 
+/// How much the guards rule out at the current position.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Limits {
+    Nothing,
+    /// Only `EOT_ID` and `EOS_ID`: the reply still owes a JSON answer or a tool call.
+    Ending,
+    /// Whatever a matcher or the message header doesn't accept.
+    Matched,
+}
+
 /// Cheap per-token checks for the guards' current state, computed once per sampled token. They decide
 /// almost the whole vocabulary without running a matcher.
 struct TokenPrefilter {
+    /// The complete list of legal tokens, where that is short enough to write down.
+    only: Option<Vec<u32>>,
     /// Bytes a legal token may start with, if known.
     first_byte: Option<[u64; 4]>,
     /// Tokens with all of these `TOKEN_*` flags are legal (0 = no shortcut). Set inside free text.
@@ -4470,8 +4400,8 @@ impl TokenPrefilter {
             if self.free_flags != 0 && tok.token_flags(tid) & self.free_flags == self.free_flags {
                 return true;
             }
-            let Some(&b0) = bytes.first() else { return false };
-            if self.first_byte.is_some_and(|m| (m[usize::from(b0 >> 6)] >> (b0 & 63)) & 1 == 0) {
+            let starts_with = |m: [u64; 4]| bytes.first().is_some_and(|b| m[usize::from(b >> 6)] >> (b & 63) & 1 != 0);
+            if self.first_byte.is_some_and(|m| !starts_with(m)) {
                 return false;
             }
         }
@@ -4485,24 +4415,25 @@ impl SamplingGuards {
         self.json.is_some() || self.tool.is_some()
     }
 
+    /// True inside a JSON answer or a tool call, where a matcher follows every token.
     #[inline]
-    pub fn is_masking_active(&self) -> bool {
-        self.json.as_ref().is_some_and(|g| g.is_masking_active())
-            || self.tool.as_ref().is_some_and(|g| g.is_masking_active())
+    fn in_matched_text(&self) -> bool {
+        self.json.as_ref().is_some_and(|g| g.in_user) || self.tool.as_ref().is_some_and(|g| g.active_fsm.is_some())
     }
 
-    /// True if `id` would end the reply too early at a point where the guards don't filter tokens.
-    ///
-    /// Reasoning is not filtered, because that would need every token's score at every step. The one
-    /// thing that can go wrong there is ending the turn before the JSON answer has even begun, so the
-    /// samplers check for just that and choose again among the other tokens.
+    /// Samplers must leave out what the guards forbid *before* they apply top-k, min-p and top-p. A token
+    /// that was only rejected afterwards would already have pushed a legal one out of the top k.
     #[inline]
-    fn ends_too_early(&self, id: u32) -> bool {
-        matches!(id, EOT_ID | EOS_ID)
-            && self.json.is_some()
-            && !self.is_masking_active()
-            && !self.tool_terminal(id)
-            && !self.json.as_ref().is_some_and(|j| j.fsm.is_complete())
+    fn limits(&self) -> Limits {
+        if self.in_matched_text() || self.tool.as_ref().is_some_and(|t| t.in_header) {
+            return Limits::Matched;
+        }
+        let json_done = self.tool_terminal(EOT_ID) || self.json.as_ref().is_none_or(|j| j.fsm.is_complete());
+        if json_done && !self.tool.as_ref().is_some_and(|t| t.must_call()) {
+            Limits::Nothing
+        } else {
+            Limits::Ending
+        }
     }
 
     /// Set if the reply broke its constraints. That can only happen if no token was legal, in which
@@ -4511,32 +4442,38 @@ impl SamplingGuards {
         if self.json.as_ref().is_some_and(|g| g.failed) {
             Some("no token could continue the JSON output under the requested schema")
         } else if self.tool.as_ref().is_some_and(|g| g.failed) {
-            Some("no token could continue the tool call under the tool's schema")
+            Some("no token could continue the tool call under the tool's schema, or the tool was not declared")
         } else {
             None
         }
     }
 
-    fn prefilter(&self) -> TokenPrefilter {
-        let json = self.json.as_ref().filter(|g| g.is_masking_active());
-        let tool = self.tool.as_ref().filter(|g| g.is_masking_active());
-        match (json, tool.map(|t| &t.active_fsm)) {
-            (Some(j), None) => TokenPrefilter {
-                first_byte: Some(j.fsm.allowed_first_byte_mask()),
-                free_flags: if j.fsm.in_free_text() { TOKEN_PLAIN_JSON } else { 0 },
-            },
-            (None, Some(Some(fsm))) => TokenPrefilter {
-                first_byte: Some(fsm.allowed_first_byte_mask()),
-                free_flags: if fsm.in_free_text() {
+    fn prefilter(&self, tok: &GlimmerTokenizer) -> TokenPrefilter {
+        if let Some(tool) = self.tool.as_ref().filter(|t| t.in_header) {
+            let mut only = tool.header_tokens(tok);
+            only.extend([START_ID, MESSAGE_ID, EOM_ID, EOT_ID, EOS_ID]);
+            only.retain(|&id| self.allows_token(id, tok));
+            only.sort_unstable();
+            return TokenPrefilter { only: Some(only), first_byte: None, free_flags: 0 };
+        }
+        let json = self.json.as_ref().filter(|g| g.in_user);
+        let (first_byte, free_flags) = match (json, self.tool.as_ref().and_then(|t| t.active_fsm.as_ref())) {
+            (Some(j), None) => {
+                (Some(j.fsm.allowed_first_byte_mask()), if j.fsm.in_free_text() { TOKEN_PLAIN_JSON } else { 0 })
+            }
+            (None, Some(fsm)) => (
+                Some(fsm.allowed_first_byte_mask()),
+                if fsm.in_free_text() {
                     TOKEN_NO_TAG
                 } else if fsm.in_free_json_text() {
                     TOKEN_NO_TAG | TOKEN_PLAIN_JSON
                 } else {
                     0
                 },
-            },
-            _ => TokenPrefilter { first_byte: None, free_flags: 0 },
-        }
+            ),
+            _ => (None, 0),
+        };
+        TokenPrefilter { only: None, first_byte, free_flags }
     }
 
     // A tool-only turn has its own end condition. A visible JSON reply, once
@@ -4649,19 +4586,16 @@ fn argmax_smallest_idx(logits: &[f32]) -> u32 {
     best_id
 }
 
-/// True when multi-token verification MUST eagerly copy full unpermuted host logits upfront.
-/// Note (v2.14.0 Opt 5.2): Checks `is_masking_active()` instead of `has_any()`, so requests with
-/// declared tools/schemas stay on the zero-copy GPU argmax / Top-64 fast path while reasoning or
-/// replying normally, and lazily fetch ONLY the single row (808 KB pinned) if a guard activates mid-step!
+/// True if the rows of a speculative step have to be decided from their complete scores.
+/// Otherwise the GPU's argmax or Top-64 decides them, and only a row that those can't settle (such as one
+/// in a message header, or after a guard became active within the step) is fetched in full (808 KB).
 #[inline]
 fn needs_full_host_logits_multi(
     params: &SampleParams,
-    guards: Option<&SamplingGuards>,
     logit_bias: Option<&HashMap<u32, f32>>,
 ) -> bool {
     params.want_logprobs
         || params.has_penalties()
-        || guards.is_some_and(|g| g.is_masking_active())
         || logit_bias.is_some_and(|b| !b.is_empty())
         || (params.temperature > 0.0 && (params.top_k == 0 || params.top_k > 64))
 }
@@ -4681,53 +4615,56 @@ fn sample_host_logits_row(
     if let Some(lb) = logit_bias {
         apply_logit_bias_row(row, lb);
     }
-    if let Some(gd) = guards.filter(|g| g.is_masking_active()) {
+    if let Some(gd) = guards.filter(|g| g.limits() != Limits::Nothing) {
         if params.temperature <= 0.0 {
             pick_best_guarded_token(row, gd, tok)
         } else {
-            let probs = build_target_dist_guarded(
-                row,
-                params.temperature,
-                params.top_k,
-                params.min_p,
-                params.top_p,
-                gd,
-                tok,
-            );
-            params.draw(&probs, rng_state)
+            params.draw(&target_dist_guarded(row, params, gd, tok), rng_state)
         }
+    } else if params.temperature <= 0.0 {
+        argmax_smallest_idx(row)
+    } else if params.race().is_none() && params.top_k == 0 && params.min_p == 0.0 && params.top_p >= 1.0
+        && unrestricted_draw_enabled()
+    {
+        sample_unsorted(row, params.temperature, rng_state)
     } else {
-        let id = if params.temperature <= 0.0 {
-            argmax_smallest_idx(row)
-        } else if params.race().is_none() && params.top_k == 0 && params.min_p == 0.0 && params.top_p >= 1.0
-            && unrestricted_draw_enabled()
-        {
-            sample_unsorted(row, params.temperature, rng_state)
-        } else {
-            let dist = build_target_dist(row, params.temperature, params.top_k, params.min_p, params.top_p);
-            params.draw(&dist, rng_state)
-        };
-        match guards.filter(|g| g.ends_too_early(id)) {
-            Some(gd) => choose_guarded(row, params, gd, tok, rng_state),
-            None => id,
-        }
+        let dist = build_target_dist(row, params.temperature, params.top_k, params.min_p, params.top_p);
+        params.draw(&dist, rng_state)
     }
 }
 
-/// Choose among the tokens `gd` allows. After rejecting a forbidden token this draws from exactly the
-/// distribution that leaves out all forbidden tokens.
-fn choose_guarded(
+fn target_dist_guarded(
     row: &[f32],
-    params: &SampleParams,
+    p: &SampleParams,
     gd: &SamplingGuards,
     tok: &GlimmerTokenizer,
-    rng_state: &mut u64,
-) -> u32 {
-    if params.temperature <= 0.0 {
-        return pick_best_guarded_token(row, gd, tok);
+) -> Vec<(u32, f32)> {
+    build_target_dist_guarded(row, p.temperature, p.top_k, p.min_p, p.top_p, gd, tok)
+}
+
+/// The target distribution of one row from its 64 best tokens (`1 <= top_k <= 64`), or `None` if it takes
+/// the complete scores to know the best `top_k` *legal* tokens.
+///
+/// The list is sorted by score and then ID, like everywhere else. So if `top_k` of its tokens are legal,
+/// they are the best legal ones: a token that isn't listed ranks below all of them.
+fn dist_from_top64(
+    ids: &[u32],
+    vals: &[f32],
+    p: &SampleParams,
+    guards: Option<&SamplingGuards>,
+    tok: &GlimmerTokenizer,
+) -> Option<Vec<(u32, f32)>> {
+    let Some(gd) = guards.filter(|g| g.limits() != Limits::Nothing) else {
+        return Some(build_target_dist_from_topk(ids, vals, p.temperature, p.top_k, p.min_p, p.top_p));
+    };
+    let pre = gd.prefilter(tok);
+    if pre.only.as_ref().is_some_and(|only| only.len() < p.top_k) {
+        return None; // not that many legal tokens in the whole vocabulary
     }
-    let dist = build_target_dist_guarded(row, params.temperature, params.top_k, params.min_p, params.top_p, gd, tok);
-    params.draw(&dist, rng_state)
+    let legal = ids.iter().zip(vals).filter(|(id, _)| pre.allows(**id, gd, tok));
+    let (ids, vals): (Vec<u32>, Vec<f32>) = legal.take(p.top_k).unzip();
+    (ids.len() == p.top_k)
+        .then(|| build_target_dist_from_topk(&ids, &vals, p.temperature, p.top_k, p.min_p, p.top_p))
 }
 
 fn verify_tree_step_stochastic(
@@ -4843,12 +4780,12 @@ impl<'a> ExactVerifier<'a> {
         }
     }
 
-    fn masking(&self) -> Option<&SamplingGuards> {
-        self.guards.as_ref().filter(|g| g.is_masking_active())
+    fn limiting(&self) -> Option<&SamplingGuards> {
+        self.guards.as_ref().filter(|g| g.limits() != Limits::Nothing)
     }
 
     fn greedy(&self, row: &[f32]) -> u32 {
-        match self.masking() {
+        match self.limiting() {
             Some(gd) => pick_best_guarded_token(row, gd, self.tok),
             None => argmax_smallest_idx(row),
         }
@@ -4856,16 +4793,10 @@ impl<'a> ExactVerifier<'a> {
 
     fn distribution(&self, row: &[f32]) -> Vec<(u32, f32)> {
         let p = self.params;
-        match self.masking() {
-            Some(gd) => build_target_dist_guarded(row, p.temperature, p.top_k, p.min_p, p.top_p, gd, self.tok),
+        match self.limiting() {
+            Some(gd) => target_dist_guarded(row, p, gd, self.tok),
             None => build_target_dist(row, p.temperature, p.top_k, p.min_p, p.top_p),
         }
-    }
-
-    /// Replace `tid` if it would end the reply too early.
-    fn redo_early_end(&self, tid: u32, row: &[f32], rng_state: &mut u64) -> Option<u32> {
-        let gd = self.guards.as_ref().filter(|g| g.ends_too_early(tid))?;
-        Some(choose_guarded(row, self.params, gd, self.tok, rng_state))
     }
 
     /// Choose the token after tree node `cur`, and the child holding it, if it was drafted.
@@ -4877,15 +4808,12 @@ impl<'a> ExactVerifier<'a> {
         rng_state: &mut u64,
     ) -> (u32, Option<usize>) {
         self.adjust(row);
-        let (mut tid, mut next) = if self.params.temperature <= 0.0 {
+        let (tid, next) = if self.params.temperature <= 0.0 {
             let tid = self.greedy(row);
             (tid, tree.nodes[cur].children.iter().copied().find(|&c| tree.nodes[c].token == tid))
         } else {
             verify_tree_step_stochastic(&self.distribution(row), tree, cur, self.params.race(), rng_state)
         };
-        if let Some(id) = self.redo_early_end(tid, row, rng_state) {
-            (tid, next) = (id, tree.nodes[cur].children.iter().copied().find(|&c| tree.nodes[c].token == id));
-        }
         self.commit(tid);
         (tid, next)
     }
@@ -4898,15 +4826,12 @@ impl<'a> ExactVerifier<'a> {
         rng_state: &mut u64,
     ) -> (u32, bool) {
         self.adjust(row);
-        let (mut tid, mut accepted) = if self.params.temperature <= 0.0 {
+        let (tid, accepted) = if self.params.temperature <= 0.0 {
             let tid = self.greedy(row);
             (tid, proposal.is_some_and(|p| p.token == tid))
         } else {
             verify_proposal(&self.distribution(row), proposal, self.params.race(), self.offset, rng_state)
         };
-        if let Some(id) = self.redo_early_end(tid, row, rng_state) {
-            (tid, accepted) = (id, proposal.is_some_and(|p| p.token == id));
-        }
         self.commit(tid);
         (tid, accepted)
     }
@@ -4951,10 +4876,17 @@ fn apply_penalties_row(row: &mut [f32], counts: &HashMap<u32, u32>, p: &SamplePa
     }
 }
 
+fn scores_of<'a>(ids: &'a [u32], logits: &'a [f32]) -> impl Iterator<Item = (u32, f32)> + 'a {
+    ids.iter().filter_map(|&id| Some((id, *logits.get(id as usize)?)))
+}
+
 /// Best legal token. Falls back to ending the reply if there is none, which the guard then reports
 /// through [`SamplingGuards::failure`].
 fn pick_best_guarded_token(logits: &[f32], gd: &SamplingGuards, tok: &GlimmerTokenizer) -> u32 {
-    let pre = gd.prefilter();
+    let pre = gd.prefilter(tok);
+    if let Some(only) = &pre.only {
+        return scores_of(only, logits).min_by(cmp_logit_desc_id_asc).map_or(EOT_ID, |(id, _)| id);
+    }
     let mut best_id: Option<u32> = None;
     let mut best_v = f32::NEG_INFINITY;
     for (i, &v) in logits.iter().enumerate() {
@@ -4975,9 +4907,11 @@ fn build_target_dist_guarded(
     gd: &SamplingGuards,
     tok: &GlimmerTokenizer,
 ) -> Vec<(u32, f32)> {
-    let pre = gd.prefilter();
+    let pre = gd.prefilter(tok);
     let full_vocab = top_k == 0 || top_k >= logits.len();
-    let mut top: Vec<(u32, f32)> = if full_vocab {
+    let mut top: Vec<(u32, f32)> = if let Some(only) = &pre.only {
+        scores_of(only, logits).collect()
+    } else if full_vocab {
         let mut all = Vec::new();
         for (i, &v) in logits.iter().enumerate() {
             if pre.allows(i as u32, gd, tok) {
@@ -5235,7 +5169,7 @@ mod tests {
         let tools = [serde_json::json!({"function":{"name":"weather"}})];
         let mut both = SamplingGuards {
             json: Some(JsonChannelGuard::new(false, true)),
-            tool: ToolCallChannelGuard::new(&tools, None, false, false, false),
+            tool: Some(ToolCallChannelGuard::new(&tools, None, false, false, false)),
         };
         for id in [6, MESSAGE_ID, 7, EOT_ID] {
             assert!(both.allows_token(id, &tok), "tool token {id}");
@@ -5249,7 +5183,7 @@ mod tests {
         let tok = GlimmerTokenizer::from_test_vocab(&[b" to=self", b"hm", b" to=user", b"{}"]);
         let mut g = SamplingGuards { json: Some(JsonChannelGuard::new(false, true)), tool: None };
         for id in [0, MESSAGE_ID, 1] { g.commit_token(id, &tok); }
-        assert!(!g.is_masking_active(), "reasoning must stay unfiltered");
+        assert_eq!(g.limits(), Limits::Ending, "reasoning stays free");
         // The model would most like to stop here.
         let mut row = vec![-20.0f32; EOT_ID as usize + 1];
         (row[EOT_ID as usize], row[EOS_ID as usize], row[EOM_ID as usize], row[1]) = (9.0, 8.5, 8.0, 7.0);
@@ -5603,6 +5537,7 @@ mod tests {
         let pieces: Vec<&[u8]> = vec![
             b"{", b"}", b"{\"k\": \"", b"\"", b"\"}", b" ", b"text", b"a\\", b"\\n", "\u{e9}".as_bytes(), b"\xC3",
             b"\xA9", b"<", b"</atem:parameter>", b"\n", b":", b"\"k\"", b"1", b",", b"", b">",
+            b" to", b" to=", b"=", b"t", b"to", b"user", b"self", b"us", b"er", b"x", b"assistant", b" to=t",
         ];
         let tok = GlimmerTokenizer::from_test_vocab(&pieces);
         let tools = [serde_json::json!({"function": {"name": "t", "parameters": {"type": "object", "properties": {
@@ -5610,7 +5545,13 @@ mod tests {
         }}}})];
         let tool = |body: &str| SamplingGuards {
             json: None,
-            tool: ToolCallChannelGuard::new(&tools, Some(&format!(" to=t<|message|>{body}")), false, false, false),
+            tool: Some(ToolCallChannelGuard::new(
+                &tools, Some(&format!(" to=t<|message|>{body}")), false, false, false,
+            )),
+        };
+        let in_header = |must_call| SamplingGuards {
+            json: None,
+            tool: Some(ToolCallChannelGuard::new(&tools, None, false, must_call, true)),
         };
         let open = "<atem:function_calls>\n<atem:invoke name=\"t\">\n";
         let states = [
@@ -5618,6 +5559,8 @@ mod tests {
             tool(open),
             tool(&format!("{open}<atem:parameter name=\"s\">")),
             tool(&format!("{open}<atem:parameter name=\"o\">")),
+            in_header(false),
+            in_header(true),
         ];
         for start in states {
             assert!(start.failure().is_none());
@@ -5626,10 +5569,13 @@ mod tests {
             for _ in 0..4 {
                 let mut next = Vec::new();
                 for gd in frontier {
-                    let pre = gd.prefilter();
-                    for id in 0..pieces.len() as u32 {
+                    let pre = gd.prefilter(&tok);
+                    for id in (0..pieces.len() as u32).chain([START_ID, MESSAGE_ID, EOM_ID, EOT_ID, EOS_ID]) {
                         let want = gd.allows_token(id, &tok);
-                        assert_eq!(pre.allows(id, &gd, &tok), want, "token {:?}", pieces[id as usize]);
+                        match &pre.only {
+                            Some(ids) => assert_eq!(ids.contains(&id), want, "token {id}"),
+                            None => assert_eq!(pre.allows(id, &gd, &tok), want, "token {id}"),
+                        }
                         if want && next.len() < 300 {
                             let mut g = gd.clone();
                             g.commit_token(id, &tok);
@@ -5647,7 +5593,7 @@ mod tests {
     fn tool_guard_does_not_read_a_started_reply_as_a_header() {
         let tok = GlimmerTokenizer::from_test_vocab(&[b"to=t"]);
         let tools = [serde_json::json!({"function": {"name": "t"}})];
-        let mut g = ToolCallChannelGuard::new(&tools, None, true, false, true).unwrap();
+        let mut g = ToolCallChannelGuard::new(&tools, None, true, false, true);
         for _ in 0..100 {
             g.commit_token(0, &tok);
         }
@@ -5655,7 +5601,7 @@ mod tests {
         g.commit_token(START_ID, &tok);
         g.commit_token(0, &tok);
         g.commit_token(MESSAGE_ID, &tok);
-        assert!(g.is_masking_active());
+        assert!(g.active_fsm.is_some());
     }
 
     #[test]
@@ -5663,7 +5609,7 @@ mod tests {
         let tok = GlimmerTokenizer::from_test_vocab(&[b" to=", b"commentary", b"self", b"weather", b"user", b"Let me check."]);
         let (to, note, own, tool, user, words) = (0, 1, 2, 3, 4, 5);
         let tools = [serde_json::json!({"function": {"name": "weather"}})];
-        let mut g = ToolCallChannelGuard::new(&tools, None, false, true, false).unwrap();
+        let mut g = ToolCallChannelGuard::new(&tools, None, false, true, false);
         g.commit_token(to, &tok);
         assert!(g.allows_token(note, &tok) && g.allows_token(tool, &tok));
         assert!(!g.allows_token(user, &tok) && !g.allows_token(own, &tok));
@@ -5680,6 +5626,313 @@ mod tests {
         g.commit_token(tool, &tok);
         g.commit_token(MESSAGE_ID, &tok);
         assert!(g.active_fsm.is_some() && !g.failed);
+    }
+
+    /// The definition of constrained sampling, written without any of the engine's shortcuts: forbidden
+    /// tokens do not exist, and only then come top-k, min-p and top-p.
+    fn masked_reference(row: &[f32], p: &SampleParams, allowed: impl Fn(u32) -> bool) -> HashMap<u32, f64> {
+        let mut all: Vec<(u32, f64)> = (0u32..).zip(row).filter(|(id, _)| allowed(*id)).map(|(i, &v)| (i, v.into())).collect();
+        if (1..all.len()).contains(&p.top_k) {
+            // Only for speed: whatever scores below the k best can't be one of them.
+            let kth = { let mut v = all.clone(); v.select_nth_unstable_by(p.top_k - 1, |a, b| b.1.total_cmp(&a.1)).1.1 };
+            all.retain(|x| x.1 >= kth);
+        }
+        all.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        all.truncate(if p.top_k == 0 { usize::MAX } else { p.top_k });
+        let normalize = |d: &mut Vec<(u32, f64)>| {
+            let sum: f64 = d.iter().map(|x| x.1).sum();
+            d.iter_mut().for_each(|x| x.1 /= sum);
+        };
+        let best = all[0].1;
+        all.iter_mut().for_each(|x| x.1 = ((x.1 - best) / f64::from(p.temperature)).exp());
+        normalize(&mut all);
+        let least = all[0].1 * f64::from(p.min_p);
+        all.retain(|x| x.1 >= least);
+        normalize(&mut all);
+        let mut before = 0.0;
+        all.retain(|x| {
+            let keep = p.top_p >= 1.0 || before < f64::from(p.top_p);
+            before += x.1;
+            keep
+        });
+        normalize(&mut all);
+        all.into_iter().collect()
+    }
+
+    fn assert_same_dist(got: &[(u32, f32)], want: &HashMap<u32, f64>, what: &str) {
+        assert_eq!(got.len(), want.len(), "{what}: support");
+        for (id, p) in got {
+            let w = want.get(id).unwrap_or_else(|| panic!("{what}: token {id} is not legal here"));
+            assert!((f64::from(*p) - w).abs() < 1e-5, "{what}: token {id} has {p} instead of {w}");
+        }
+    }
+
+    /// Guards that are in private reasoning (or a finished note) and still owe a JSON answer or a tool call.
+    fn owing(json: bool, tok: &GlimmerTokenizer, to_self: u32) -> SamplingGuards {
+        let tools = [serde_json::json!({"function": {"name": "t"}})];
+        let mut g = SamplingGuards {
+            json: json.then(|| JsonChannelGuard::new(false, true)),
+            tool: Some(ToolCallChannelGuard::new(&tools, None, false, !json, true)),
+        };
+        for id in [to_self, MESSAGE_ID] { g.commit_token(id, tok); }
+        assert_eq!(g.limits(), Limits::Ending);
+        g
+    }
+
+    #[test]
+    fn tokens_that_may_not_end_the_reply_never_push_out_a_legal_one() {
+        let mut pieces: Vec<Vec<u8>> = (0..100u32).map(|i| format!("w{i}").into_bytes()).collect();
+        pieces.push(b" to=self".to_vec());
+        let tok = GlimmerTokenizer::from_test_vocab(&pieces.iter().map(Vec::as_slice).collect::<Vec<_>>());
+        // The case from the review: the legal top two are 0 and 1.
+        let mut row = vec![-20.0f32; EOT_ID as usize + 1];
+        (row[EOT_ID as usize], row[0], row[1]) = (0.01, 0.0, -0.01);
+        let empty = HashMap::new();
+        for json in [true, false] {
+            let gd = owing(json, &tok, 100);
+            let p = SampleParams { temperature: 1.0, top_k: 2, top_p: 1.0, ..Default::default() };
+            let got = ExactVerifier::new(&p, &empty, Some(&gd), None, &tok).distribution(&row);
+            assert!((got[1].1 - 0.497_500_03).abs() < 1e-5 && got[1].0 == 1, "{got:?}");
+        }
+
+        let gd = owing(true, &tok, 100);
+        let legal = |id: u32| !matches!(id, EOT_ID | EOS_ID);
+        let mut rng = init_rng_state(5);
+        let mut fallbacks = 0;
+        for round in 0..12 {
+            let mut row = vec![-30.0f32; EOT_ID.max(EOS_ID) as usize + 1];
+            for v in &mut row[..100] { *v = (xorshift64(&mut rng) * 24.0).floor() as f32 * 0.25; } // many ties
+            row[EOM_ID as usize] = 3.0;
+            if round % 4 != 0 { row[EOT_ID as usize] = xorshift64(&mut rng) as f32 * 7.0; }
+            if round % 3 != 0 { row[EOS_ID as usize] = xorshift64(&mut rng) as f32 * 7.0; }
+            let mut ranked: Vec<(u32, f32)> = (0u32..).zip(row.iter().copied()).collect();
+            ranked.sort_unstable_by(cmp_logit_desc_id_asc);
+            let (ids, vals): (Vec<u32>, Vec<f32>) = ranked[..64].iter().copied().unzip();
+            for top_k in [0, 1, 2, 62, 63, 64, 65] {
+                for (min_p, top_p) in [(0.0, 1.0), (0.1, 1.0), (0.0, 0.8), (0.05, 0.9)] {
+                    let p = SampleParams { temperature: 0.8, top_k, min_p, top_p, ..Default::default() };
+                    let want = masked_reference(&row, &p, legal);
+                    let what = format!("round {round}, k {top_k}, min_p {min_p}, top_p {top_p}");
+                    assert_same_dist(&ExactVerifier::new(&p, &empty, Some(&gd), None, &tok).distribution(&row), &want, &what);
+                    if (1..=64).contains(&top_k) {
+                        match dist_from_top64(&ids, &vals, &p, Some(&gd), &tok) {
+                            Some(d) => assert_same_dist(&d, &want, &what),
+                            None => {
+                                assert!(top_k > 62, "{what}: two forbidden tokens leave 62");
+                                fallbacks += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            let greedy = SampleParams::default();
+            let best = masked_reference(&row, &SampleParams { temperature: 1.0, top_k: 1, ..greedy }, legal);
+            assert!(best.contains_key(&sample_host_logits_row(&mut row, &greedy, &mut 1, &empty, Some(&gd), None, &tok)));
+        }
+        assert!(fallbacks > 0, "k = 63 and 64 must sometimes need the complete row");
+    }
+
+    /// The GPU's 64 best tokens may only decide a constrained row if the complete scores would give the
+    /// same distribution.
+    #[test]
+    fn a_shortlist_decides_constrained_rows_exactly_or_not_at_all() {
+        let mut pieces: Vec<Vec<u8>> = (0..=255u8).map(|b| vec![b]).collect();
+        for i in 0..200 {
+            pieces.extend([format!("name{i}"), format!("{}", i + 10), format!("\"key{i}\":"), format!(" to=t{i}")].map(String::into_bytes));
+        }
+        pieces.extend([" to=", "to", "\"}", "</atem:parameter>", "\u{e9}"].map(|s| s.as_bytes().to_vec()));
+        let tok = GlimmerTokenizer::from_test_vocab(&pieces.iter().map(Vec::as_slice).collect::<Vec<_>>());
+        let json = |schema: serde_json::Value, prefix: &str| {
+            let mut gd = json_guard(schema);
+            assert!(gd.json.as_mut().unwrap().fsm.advance_bytes(prefix.as_bytes()));
+            gd
+        };
+        let tools: Vec<_> = (0..70)
+            .map(|i| serde_json::json!({"function": {"name": format!("t{i}"), "parameters": {"type": "object", "properties": {
+                "s": {"type": "string"}, "n": {"type": "integer"}}}}}))
+            .collect();
+        let tool = |forced: Option<&str>, must| SamplingGuards {
+            json: None,
+            tool: Some(ToolCallChannelGuard::new(&tools, forced, false, must, true)),
+        };
+        let open = "<atem:function_calls>\n<atem:invoke name=\"t1\">\n";
+        let object = serde_json::json!({"type": "object"});
+        let states = [
+            json(object.clone(), ""), json(object.clone(), "{"), json(object.clone(), "{\"x\":"), json(object.clone(), "{\"x\":\""),
+            json(object.clone(), "{\"x\":1"), json(object.clone(), "{\"x\":true}"), json(object, "{\"x\":\"\u{c3}"),
+            json(serde_json::json!({"type": "integer", "minimum": 5}), ""),
+            tool(None, false), tool(None, true),
+            tool(Some(&format!(" to=t1<|message|>{open}")), false),
+            tool(Some(&format!(" to=t1<|message|>{open}<atem:parameter name=\"s\">")), false),
+            tool(Some(&format!(" to=t1<|message|>{open}<atem:parameter name=\"n\">4")), false),
+        ];
+        let mut rng = init_rng_state(301);
+        let (mut decided, mut complete) = (0, 0);
+        for (state, gd) in states.iter().enumerate() {
+            for round in 0..24 {
+                // Steps of 1/8, so that ties at the end of the shortlist are common.
+                let row: Vec<f32> = (0..pieces.len()).map(|_| (xorshift64(&mut rng) * 64.0).floor() as f32 * 0.125).collect();
+                let mut ranked: Vec<(u32, f32)> = (0u32..).zip(row.iter().copied()).collect();
+                ranked.sort_unstable_by(cmp_logit_desc_id_asc);
+                let (ids, vals): (Vec<u32>, Vec<f32>) = ranked[..64].iter().copied().unzip();
+                for top_k in [1, 4, 16, 20, 40, 64] {
+                    let p = SampleParams { temperature: 0.7, top_k, top_p: 0.92, min_p: 0.04, ..Default::default() };
+                    let what = format!("state {state}, round {round}, k {top_k}");
+                    if !(0..pieces.len() as u32).any(|id| gd.allows_token(id, &tok)) { continue; }
+                    let want = masked_reference(&row, &p, |id| gd.allows_token(id, &tok));
+                    assert_same_dist(&target_dist_guarded(&row, &p, gd, &tok), &want, &what);
+                    match dist_from_top64(&ids, &vals, &p, Some(gd), &tok) {
+                        Some(d) => { assert_same_dist(&d, &want, &what); decided += 1; }
+                        None => complete += 1,
+                    }
+                }
+            }
+        }
+        assert!(decided > 200 && complete > 200, "{decided} decided by the shortlist, {complete} not");
+    }
+
+    #[test]
+    fn penalties_and_bias_come_before_the_forbidden_tokens_are_left_out() {
+        let tok = GlimmerTokenizer::from_test_vocab(&[b"a", b"b", b"c", b" to=self"]);
+        let gd = owing(true, &tok, 3);
+        let mut row = vec![-20.0f32; EOT_ID as usize + 1];
+        (row[EOT_ID as usize], row[0], row[1], row[2]) = (5.0, 1.0, 0.9, 0.0);
+        let bias = HashMap::from([(2, 2.0), (EOT_ID, 3.0)]);
+        let counts = HashMap::from([(0, 2)]);
+        let p = SampleParams { temperature: 0.7, top_k: 2, top_p: 1.0, frequency_penalty: 0.4, ..Default::default() };
+        let mut adjusted = row.clone();
+        adjusted[0] -= 0.8;
+        adjusted[2] += 2.0;
+        let want = masked_reference(&adjusted, &p, |id| id != EOT_ID && id != EOS_ID);
+        assert!(want.contains_key(&2) && want.contains_key(&1));
+        let v = ExactVerifier::new(&p, &counts, Some(&gd), Some(&bias), &tok);
+        v.adjust(&mut row);
+        assert_same_dist(&v.distribution(&row), &want, "penalties and bias");
+    }
+
+    #[test]
+    fn a_speculative_step_draws_like_plain_decoding_when_an_answer_is_still_owed() {
+        // Zero Entropy makes every draw depend on the seed and position only, so all paths must agree exactly,
+        // also where the reply passes from reasoning into the JSON answer within one step.
+        let tok = GlimmerTokenizer::from_test_vocab(&[b"a", b"b", b" to=self", b" to=user", b"{", b"}", b"{}", b" "]);
+        let gd = owing(true, &tok, 2);
+        let vocab = [EOT_ID, EOS_ID, EOM_ID, START_ID, MESSAGE_ID].into_iter().max().unwrap() as usize + 1;
+        let mut free = vec![-20.0f32; vocab];
+        (free[EOT_ID as usize], free[0], free[1]) = (10.0, 0.0, 0.0);
+        let certain = |id: u32| {
+            let mut row = free.clone();
+            row[id as usize] = 60.0;
+            row
+        };
+        let mut answer = vec![1.0f32; vocab];
+        answer[EOT_ID as usize] = 10.0;
+        let rows = [free.clone(), free.clone(), certain(EOM_ID), certain(START_ID), certain(3), certain(MESSAGE_ID), answer];
+        let node = |token, depth: usize, children| DraftTreeNode {
+            token, parent: depth as i32 - 1, depth: depth as u32, anc_mask: 1, children, score: 1.0,
+        };
+        let empty = HashMap::new();
+        let mut openings = [0; 2];
+        for seed in 0..20 {
+            let p = SampleParams { seed, ze_position: Some(4), temperature: 1.0, top_k: 2, top_p: 1.0, ..Default::default() };
+            let (mut plain_guard, mut plain) = (gd.clone(), Vec::new());
+            for (i, row) in rows.iter().enumerate() {
+                let here = SampleParams { ze_position: Some(4 + i), ..p };
+                let id = sample_host_logits_row(&mut row.clone(), &here, &mut 1, &empty, Some(&plain_guard), None, &tok);
+                plain_guard.commit_token(id, &tok);
+                plain.push(id);
+            }
+            assert_eq!(plain[2..6], [EOM_ID, START_ID, 3, MESSAGE_ID]);
+            openings[usize::from(plain[6] == 6)] += 1;
+            assert!(matches!(plain[6], 4 | 6), "the answer must open an object: {plain:?}");
+
+            let chain: Vec<DraftProposal> =
+                plain.iter().map(|&token| DraftProposal { token, cand_ids: [token; 16], q_probs: [0.0; 16] }).collect();
+            let mut v = ExactVerifier::new(&p, &empty, Some(&gd), None, &tok);
+            let by_chain: Vec<u32> =
+                rows.iter().zip(&chain).map(|(r, d)| v.sequence_step(&mut r.clone(), Some(d), &mut 1).0).collect();
+            assert_eq!(by_chain, plain, "chain, seed {seed}");
+
+            let mut nodes = vec![node(0, 0, vec![1])];
+            nodes.extend((1..rows.len()).map(|d| node(plain[d - 1], d, if d + 1 < rows.len() { vec![d + 1] } else { vec![] })));
+            let tree = DraftTree { nodes, depths: [0; 16], masks: [1; 16] };
+            let mut v = ExactVerifier::new(&p, &empty, Some(&gd), None, &tok);
+            let (mut by_tree, mut next) = (Vec::new(), Some(0));
+            while let Some(cur) = next {
+                let (id, child) = v.tree_step(&mut rows[cur].clone(), &tree, cur, &mut 1);
+                by_tree.push(id);
+                next = child;
+            }
+            assert_eq!(by_tree, plain, "tree, seed {seed}");
+        }
+        assert!(openings.iter().all(|&n| n > 0), "{openings:?}");
+    }
+
+    /// What a client would get if the model wanted the tokens in `wish` whatever the guard says.
+    fn guarded_reply(gd: &SamplingGuards, wish: &[u32], tok: &GlimmerTokenizer) -> std::result::Result<Vec<u32>, usize> {
+        let mut gd = gd.clone();
+        for (i, &id) in wish.iter().enumerate() {
+            if !gd.allows_token(id, tok) { return Err(i); }
+            gd.commit_token(id, tok);
+            assert!(gd.failure().is_none());
+        }
+        Ok(wish.to_vec())
+    }
+
+    #[test]
+    fn only_declared_tools_can_be_addressed() {
+        let tok = GlimmerTokenizer::from_test_vocab(&[
+            b" to=", b"forecast", b"unknown", b"user", b"self", b"commentary", b"fore", b"cast", b"assistant",
+            b"{}", b"hi", b"<atem:invoke name=\"forecast\">", b"<atem:invoke name=\"unknown\">", b"</atem:invoke>",
+        ]);
+        let (to, forecast, unknown, user, own, note, fore, cast, assistant, empty, hi) = (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10);
+        let (open, open_other, close) = (11, 12, 13);
+        let declared = [serde_json::json!({"function": {"name": "forecast", "parameters": {"type": "object"}}}),
+                        serde_json::json!({"function": {"name": "user"}})];
+        let guard = |tools: &[serde_json::Value], forced: Option<&str>, in_user, required| SamplingGuards {
+            json: None,
+            tool: Some(ToolCallChannelGuard::new(tools, forced, in_user, required, true)),
+        };
+        let auto = guard(&declared, None, false, false);
+        let call = [to, forecast, MESSAGE_ID, open, close];
+        let ok = |gd: &SamplingGuards, wish: &[u32]| assert!(guarded_reply(gd, wish, &tok).is_ok(), "{wish:?}");
+        let stops_at = |gd: &SamplingGuards, wish: &[u32], at| assert_eq!(guarded_reply(gd, wish, &tok), Err(at), "{wish:?}");
+
+        ok(&auto, &call);
+        ok(&auto, &[to, fore, cast, MESSAGE_ID, open, close, EOT_ID]);
+        for channel in [user, own, note] { ok(&auto, &[to, channel, MESSAGE_ID, hi, EOM_ID]); }
+        ok(&auto, &[MESSAGE_ID, hi, EOT_ID]); // no recipient at all is an answer
+        ok(&auto, &[EOT_ID]);
+        stops_at(&auto, &[to, unknown], 1);
+        stops_at(&auto, &[to, fore, MESSAGE_ID], 2);
+        stops_at(&auto, &[to, forecast, MESSAGE_ID, empty], 3);
+        stops_at(&auto, &[to, forecast, MESSAGE_ID, open_other], 3);
+        stops_at(&auto, &[to, forecast, MESSAGE_ID, EOT_ID], 3);
+        stops_at(&auto, &[to, forecast, EOT_ID], 2);
+        // A second message is checked like the first.
+        let second = |rest: &[u32]| [&call[..], &[EOM_ID, START_ID, assistant, to], rest].concat();
+        ok(&auto, &second(&[user, MESSAGE_ID, hi, EOT_ID]));
+        stops_at(&auto, &second(&[unknown]), 9);
+
+        for none in [guard(&[], None, false, false), guard(&declared[1..], None, false, false)] {
+            ok(&none, &[to, user, MESSAGE_ID, hi, EOT_ID]);
+            stops_at(&none, &[to, forecast], 1);
+        }
+        stops_at(&guard(&[], None, true, false), &[hi, EOM_ID, START_ID, to, forecast], 4);
+
+        let must = guard(&declared, None, false, true);
+        stops_at(&must, &[to, user], 1);
+        stops_at(&must, &[to, own, MESSAGE_ID, hi, EOT_ID], 4);
+        ok(&must, &[&call[..], &[EOM_ID, START_ID, to, user, MESSAGE_ID, hi, EOT_ID]].concat());
+        stops_at(&must, &second(&[unknown]), 9);
+
+        // A named tool leaves no other, neither in this call nor in a later one.
+        let two = [declared[0].clone(), serde_json::json!({"function": {"name": "unknown"}})];
+        let named = guard(&two, Some(" to=forecast<|message|><atem:function_calls>\n<atem:invoke name=\"forecast\">\n"), false, false);
+        assert_eq!(named.tool.as_ref().unwrap().tool_names().collect::<Vec<_>>(), ["forecast"]);
+        stops_at(&named, &[EOT_ID], 0);
+        stops_at(&named, &[close, EOM_ID, START_ID, to, unknown], 4);
+        ok(&named, &[close, EOM_ID, START_ID, to, user, MESSAGE_ID, hi, EOT_ID]);
+        ok(&guard(&two, None, false, false), &[to, unknown, MESSAGE_ID, open_other, close]);
     }
 
     /// Exact target distribution of one row, computed the slow and obvious way.

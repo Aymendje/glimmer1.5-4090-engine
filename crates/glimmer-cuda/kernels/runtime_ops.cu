@@ -381,15 +381,19 @@ __global__ void rt_logit_softcap_kernel(
 __global__ void rt_argmax_f32_kernel(
     const float* __restrict__ logits,
     int vocab_size,
+    GlimmerVocabOrder order,
     uint32_t* __restrict__ out_id
 ) {
     float best_v = -1e30f;
     int best_i = 0;
     for (int i = threadIdx.x; i < vocab_size; i += blockDim.x) {
         float v = logits[i];
-        if (v > best_v) {
-            best_v = v;
-            best_i = i;
+        if (v >= best_v) {
+            int id = static_cast<int>(order.id(i));
+            if (v > best_v || id < best_i) {
+                best_v = v;
+                best_i = id;
+            }
         }
     }
     __shared__ float s_v[8];
@@ -461,6 +465,12 @@ int glimmer_cuda_malloc(void** ptr, size_t bytes) {
 
 int glimmer_cuda_free(void* ptr) {
     if (ptr) CUDA_CHECK(cudaFree(ptr));
+    return 0;
+}
+
+int glimmer_cuda_mem_free(size_t* bytes) {
+    size_t total = 0;
+    CUDA_CHECK(cudaMemGetInfo(bytes, &total));
     return 0;
 }
 
@@ -681,13 +691,14 @@ int glimmer_rt_swiglu(
 }
 
 int glimmer_rt_logit_softcap_argmax(
-    void* stream, float* logits, int vocab_size, float scale, float softcap, uint32_t* d_argmax_out
+    void* stream, float* logits, int vocab_size, float scale, float softcap,
+    GlimmerVocabOrder order, uint32_t* d_argmax_out
 ) {
     cudaStream_t s = static_cast<cudaStream_t>(stream);
     int n4 = (vocab_size + 3) / 4;
     rt_logit_softcap_kernel<<<(n4 + 255) / 256, 256, 0, s>>>(logits, vocab_size, scale, softcap);
     if (d_argmax_out != nullptr) {
-        rt_argmax_f32_kernel<<<1, 256, 0, s>>>(logits, vocab_size, d_argmax_out);
+        rt_argmax_f32_kernel<<<1, 256, 0, s>>>(logits, vocab_size, order, d_argmax_out);
     }
     return 0;
 }

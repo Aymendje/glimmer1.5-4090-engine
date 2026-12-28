@@ -398,3 +398,105 @@ fn compare_independent_tuple_scopes_and_integer_boundaries() {
         }
     }
 }
+
+/// `enum` and `const` next to numeric limits, around the values where an `f64` can no longer tell two whole
+/// numbers apart. The reference works on `i128`.
+#[test]
+fn listed_integers_obey_their_limits_exactly() {
+    let near: Vec<i128> = [0, 1 << 53, i128::from(i64::MAX), i128::from(u64::MAX) - 3, -(1 << 53), i128::from(i64::MIN) + 3]
+        .into_iter()
+        .flat_map(|c| (c - 3)..=(c + 3))
+        .collect();
+    let number = |x: i128| i64::try_from(x).map(Value::from).unwrap_or_else(|_| json!(u64::try_from(x).unwrap()));
+    let mut rng = Rng(0x5EED_CAFE);
+    let (mut kept, mut dropped, mut empty) = (0, 0, 0);
+    for _ in 0..20_000 {
+        let members: Vec<i128> = (0..1 + rng.below(4)).map(|_| *rng.pick(&near)).collect();
+        let mut schema = Map::new();
+        if rng.chance(70) {
+            schema.insert("type".into(), json!(*rng.pick(&["integer", "number"])));
+        }
+        let mut limits: Vec<(&str, i128)> = Vec::new();
+        for key in ["minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum"] {
+            if rng.chance(35) {
+                limits.push((key, *rng.pick(&near)));
+            }
+        }
+        if rng.chance(25) {
+            limits.push(("multipleOf", *rng.pick(&[1, 2, 3, 7, 1 << 53, (1 << 53) + 1])));
+        }
+        for &(key, limit) in &limits {
+            schema.insert(key.into(), number(limit));
+        }
+        if members.len() == 1 && rng.chance(50) {
+            schema.insert("const".into(), number(members[0]));
+        } else {
+            schema.insert("enum".into(), members.iter().map(|&x| number(x)).collect());
+        }
+        let legal = |x: i128| {
+            limits.iter().all(|&(key, l)| match key {
+                "minimum" => x >= l,
+                "maximum" => x <= l,
+                "exclusiveMinimum" => x > l,
+                "exclusiveMaximum" => x < l,
+                _ => x % l == 0,
+            })
+        };
+        let schema = Value::Object(schema);
+        match CompiledSchema::compile(&schema) {
+            Ok(compiled) => {
+                for &x in &members {
+                    let mut fsm = JsonFsm::from_schema(compiled.clone());
+                    let accepted = fsm.advance_bytes(x.to_string().as_bytes()) && fsm.is_complete();
+                    assert_eq!(accepted, legal(x), "{x} in {schema}");
+                    *(if accepted { &mut kept } else { &mut dropped }) += 1;
+                }
+            }
+            Err(e) => {
+                assert!(!members.iter().any(|&x| legal(x)), "{e}: {schema}");
+                empty += 1;
+            }
+        }
+    }
+    assert!(kept > 5_000 && dropped > 2_000 && empty > 2_000, "{kept} kept, {dropped} dropped, {empty} empty");
+}
+
+#[test]
+fn listed_numbers_next_to_fractions_and_unsupported_limits() {
+    let accepts = |schema: Value, text: &str| {
+        let mut fsm = JsonFsm::from_schema(CompiledSchema::compile(&schema).unwrap_or_else(|e| panic!("{e}: {schema}")));
+        fsm.advance_bytes(text.as_bytes()) && fsm.is_complete()
+    };
+    let reported = json!({"type": "integer", "maximum": 9007199254740992u64, "enum": [1, 9007199254740993u64]});
+    assert!(accepts(reported.clone(), "1") && !accepts(reported, "9007199254740993"));
+    let halves = json!({"minimum": 0.5, "exclusiveMaximum": 2.5, "enum": [0.5, 1, 2.5, -3, 0.25]});
+    for (text, ok) in [("0.5", true), ("1", true), ("2.5", false), ("-3", false), ("0.25", false)] {
+        assert_eq!(accepts(halves.clone(), text), ok, "{text}");
+    }
+    let draft4 = json!({"minimum": 3, "exclusiveMinimum": true, "enum": [3, 4]});
+    assert!(!accepts(draft4.clone(), "3") && accepts(draft4, "4"));
+    let even = json!({"multipleOf": 2, "enum": [3, 4, 6.0]});
+    assert!(!accepts(even.clone(), "3") && accepts(even.clone(), "4") && accepts(even, "6.0"));
+    for undecidable in [
+        json!({"multipleOf": 0.5, "enum": [1.5, 2]}),
+        json!({"multipleOf": 2, "enum": [1e300, 4]}),
+        json!({"maximum": 9007199254740992.0, "enum": [1, 9007199254740993u64]}),
+        json!({"maximum": "9", "enum": [1]}),
+    ] {
+        assert!(CompiledSchema::compile(&undecidable).is_err(), "{undecidable}");
+    }
+    // `oneOf` needs proof that its options don't overlap. Rounding must not provide a false one.
+    let one_of = |a: Value, b: Value| CompiledSchema::compile(&json!({ "oneOf": [a, b] })).is_ok();
+    let int = |lo: i64, hi: i64| json!({"type": "integer", "minimum": lo, "maximum": hi});
+    let big = 1i64 << 53;
+    assert!(one_of(int(0, big), int(big + 1, big + 5)), "neighbours that an f64 can't tell apart");
+    assert!(!one_of(int(0, big + 1), int(big + 1, big + 5)));
+    assert!(!one_of(int(0, big + 1), json!({"type": "number", "exclusiveMinimum": big})));
+    assert!(one_of(int(0, 5), json!({"type": "number", "exclusiveMinimum": 5})));
+    assert!(!one_of(json!({"const": big + 1}), int(big + 1, big + 1)));
+    assert!(one_of(json!({"const": big + 1}), json!({"const": big})));
+    assert!(!one_of(json!({"const": big + 1}), json!({"type": "number", "exclusiveMinimum": big})));
+    // The tighter of two limits wins, however it is written.
+    let both = json!({"allOf": [{"maximum": big + 1}, {"maximum": 9007199254740992.0}], "enum": [1, big + 1]});
+    assert!(CompiledSchema::compile(&both).is_err() || !accepts(both, "9007199254740993"));
+}
