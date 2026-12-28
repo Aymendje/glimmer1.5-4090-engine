@@ -1971,7 +1971,7 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                     let Some(cmd) = recv_cmd else { break };
                     handle_cmd(cmd, &mut engine, &mut pending, &mut next_job_id, &mut shutdown_ack);
                     // Brief 5 ms coalesce ONLY for normal-priority large prompts (>1024 tok)
-                    // so parallel bursts land together without delaying HA!
+                    // so parallel bursts land together without delaying the fast lane!
                     if engine.kv.max_batch > 1
                         && pending.front().is_some_and(|j| j.req.priority == 0 && j.prompt_tokens.len() >= 1024)
                     {

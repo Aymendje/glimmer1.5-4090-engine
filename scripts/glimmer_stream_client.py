@@ -7,10 +7,10 @@ you ask live questions from stdin or receive proactive JSON events!
 
 Examples:
   # Stream macOS main screen in always-active passive memory mode (0% GPU when static)
-  python3 scripts/glimmer_stream_client.py --url ws://127.0.0.1:8080 --session mac-screen --source screen --mode memory --max-vision-tokens 1024
+  python3 scripts/glimmer_stream_client.py --url ws://127.0.0.1:8080 --session screen --source screen --mode memory --max-vision-tokens 1024
 
-  # Stream an RTSP doorbell camera in proactive event watch mode
-  python3 scripts/glimmer_stream_client.py --url ws://127.0.0.1:8080 --session front-door --source rtsp://user:pass@cam/stream --mode watch --fps 1.0
+  # Stream an RTSP camera in proactive event watch mode
+  python3 scripts/glimmer_stream_client.py --url ws://127.0.0.1:8080 --session camera --source rtsp://user:pass@cam/stream --mode watch --fps 1.0
 """
 import argparse
 import base64
@@ -226,7 +226,7 @@ def iter_ffmpeg_jpegs(source: str, fps: float):
 def main():
     ap = argparse.ArgumentParser(description="Push Vision Stream client for glimmer-engine")
     ap.add_argument("--url", default="ws://127.0.0.1:8080", help="Base ws:// URL of glimmer-server")
-    ap.add_argument("--session", default="live-stream", help="Session ID (e.g. front-door, mac-screen)")
+    ap.add_argument("--session", default="live-stream", help="Session ID (e.g. camera, screen)")
     ap.add_argument("--source", default="screen", help="'screen' (macOS screencapture) or any ffmpeg/RTSP URL")
     ap.add_argument("--display", type=int, default=1, help="macOS display index for --source screen")
     ap.add_argument("--mode", choices=["watch", "memory", "on_demand"], default="watch")

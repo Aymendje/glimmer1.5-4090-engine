@@ -5,6 +5,10 @@
 .env.*
 models/
 slots/
+*.gguf
+*.exl3
+*.abl2
+*.kvpaged
 *.log
 __pycache__/
 *.pyc

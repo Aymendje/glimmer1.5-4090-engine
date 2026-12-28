@@ -1617,7 +1617,7 @@ impl GlimmerEngine {
             return Ok((target_lcp, park_ms, restore_ms));
         }
 
-        // 3. No parked match; if switching away from a large active session (e.g. research -> HA),
+        // 3. No parked match; if switching away from a large active session (e.g. long chat -> short request),
         //    park the active session in DDR4 so it isn't wiped!
         if self.kv.active_slot_id != slot_id && self.kv.active_tokens.len() >= 256 {
             let prev_id = self.kv.active_slot_id.clone();

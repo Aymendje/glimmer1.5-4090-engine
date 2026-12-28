@@ -20,7 +20,7 @@ pub struct AblGateProbe {
 
 /// `.abl2` (ABLQ/ABL2/ABL3) low-rank refusal switch + per-layer projection sidecar.
 ///
-/// When `gates` is non-empty (e.g. `Muse-Glimmer-1.5-uncensor-switch.abl2`), normal prompts with
+/// When `gates` is non-empty (a sidecar with gate probes), normal prompts with
 /// `mean(w_l · x_l + bias_l) <= 0` run bit-identically on plain weights with full CUDA Graphs;
 /// only prompts whose gate score > 0 engage the fused `y -= s * Q (Q^T y)` projection!
 pub struct AblSwitch {

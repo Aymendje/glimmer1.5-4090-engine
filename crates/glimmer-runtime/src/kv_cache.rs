@@ -182,7 +182,7 @@ pub struct HybridKvCache {
     pub active_slot_id: String,
     pub active_tokens: Vec<u32>,
 
-    /// Multi-slot DDR4 parked sessions (keyed by slot_id) so Home Assistant never wipes 1M research!
+    /// Multi-slot DDR4 parked sessions (keyed by slot_id) so a short request never wipes a long session!
     pub parked: HashMap<String, ParkedSlot>,
     pub max_parked_bytes: usize,
     /// Optional idle expiration TTL for parked DDR4 slots (None = never expire).

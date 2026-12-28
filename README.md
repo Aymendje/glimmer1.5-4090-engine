@@ -4,11 +4,13 @@ A dedicated, from-scratch **Rust + `sm_89` CUDA** inference engine built specifi
 
 No multi-GPU, multi-architecture, or generic backend abstraction layers — every CUDA kernel, hybrid KV layout, speculative drafter op, and PCIe DMA path is tuned specifically for AD102 (`sm_89`) and Muse Glimmer 1.5's exact architecture (`52L = 39 SWA + 13 Global NoPE`, `d=6656`, `ff=19968`, `GQA 32:2`, `D=128`, native **1,048,576-token** context, plus 5-layer DFlash 2 drafter and 50-layer ViT vision/video encoder).
 
+> **Unofficial project.** Not affiliated with or endorsed by Meta or NVIDIA. Model weights are not included and have their own license.
+
 For a complete technical blueprint of every kernel, memory layout, speculative decoding algorithm, KV cache invariant, and security control, see **[ARCHITECTURE.md](ARCHITECTURE.md)**. For the full chronological benchmark ledger, rejected experiments, research paper survey, and audit resolution matrix, see **[OPTIMIZATION_AND_LITERATURE.md](OPTIMIZATION_AND_LITERATURE.md)**.
 
 ---
 
-## Key Capabilities (`v2.16.0`)
+## Key Capabilities
 
 - **Native 1M Context in 24 GiB VRAM**:
   - 39 Sliding-Window Attention layers in **exact FP16** (`swa_q8=0`, 2,560-token ring per slot) + 13 Global NoPE layers in 128B-aligned **Planar `uint4` (`Q4_0`)** paged blocks (`22,946 / 24,564 MiB` idle VRAM with `max_ctx=1,048,576` and `max_batch=16`).
@@ -66,6 +68,8 @@ glimmer1.5-4090-engine/
 ├── README.md                           # Quickstart, capabilities, and configuration
 ├── ARCHITECTURE.md                     # Kernels, VRAM/DDR4 layout, KV invariants, and security model
 ├── OPTIMIZATION_AND_LITERATURE.md      # Chronological A/B ledger, rejected ideas, literature survey & audit tracker
+├── CONTRIBUTING.md                     # How to test and propose a change
+├── SECURITY.md                         # How to report a vulnerability
 ├── scripts/
 │   ├── glimmer_stream_client.py        # Zero-dependency screen/RTSP push streaming CLI
 │   ├── test_stream_client.py           # Its tests
@@ -84,6 +88,13 @@ glimmer1.5-4090-engine/
 ---
 
 ## Quickstart
+
+### Requirements
+
+- An **NVIDIA RTX 4090** (24 GiB). The kernels are compiled for `sm_89` only, and no other card has been tested.
+- **64–128 GiB of host RAM.** With less, lower `GLIMMER_PAUSED_DDR4_MAX_MB` (48 GiB by default) and `GLIMMER_VISION_CACHE_MB`.
+- **Linux** with Docker, the [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html) and a driver that supports CUDA 13.5.
+- The model files, laid out as below.
 
 ### Model Directory Layout
 
@@ -108,6 +119,8 @@ The names are matched without regard to upper or lower case. If two files could 
 
 ### Build & Run with Docker Compose
 
+Each release is also published as a ready-made image, under **Packages** on this repository's page. To build it yourself:
+
 ```bash
 docker compose build
 GLIMMER_MODEL_DIR=/path/to/muse-glimmer-1.5 docker compose up -d
@@ -116,14 +129,26 @@ curl -s http://127.0.0.1:8080/health | jq .
 
 The server runs as UID 1000. The container starts as root only to make `/slots` writable for that user. Your model files must be readable by it; if they aren't, set `GLIMMER_UID` and `GLIMMER_GID` to their owner.
 
+Compose publishes port 8080 on every network interface, and there is no API key by default. Set `GLIMMER_API_KEY` if other machines can reach yours.
+
+### Send a Request
+
+The API is OpenAI-compatible, so existing clients work with `http://127.0.0.1:8080/v1` as the base URL.
+
+```bash
+curl -s http://127.0.0.1:8080/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model": "muse-glimmer-1.5", "messages": [{"role": "user", "content": "Hello!"}]}' | jq .
+```
+
 ### Run via Docker CLI
 
 ```bash
-docker build -t glimmer1.5-4090-engine:2.16.0 .
+docker build -t glimmer1.5-4090-engine .
 
 docker run --rm --gpus all --ulimit memlock=-1 -p 8080:8080 \
   -v /path/to/muse-glimmer-1.5:/models:ro \
-  glimmer1.5-4090-engine:2.16.0 \
+  glimmer1.5-4090-engine \
   --model-dir /models --max-ctx 1048576 --ubatch 1024
 ```
 
@@ -155,7 +180,7 @@ python3 scripts/glimmer_stream_client.py \
 # Stream an RTSP camera in proactive event watch mode
 python3 scripts/glimmer_stream_client.py \
   --url ws://127.0.0.1:8080 \
-  --session front-door --source rtsp://user:pass@cam/stream --mode watch --fps 1.0
+  --session camera --source rtsp://user:pass@cam/stream --mode watch --fps 1.0
 ```
 
 ---
@@ -186,6 +211,15 @@ python3 scripts/glimmer_stream_client.py \
 | `GLIMMER_STT_URL` / `GLIMMER_STT_API_KEY` | *(unset)* | Optional OpenAI-compatible Whisper/STT endpoint for audio tracks |
 | `GLIMMER_UID` / `GLIMMER_GID` | `1000` / `1000` | User the container runs the server as (`GLIMMER_UID=0` keeps root) |
 
+### Fast Lane
+
+Short interactive requests, such as a voice assistant's, can go ahead of long ones. When the server is full, a running job of lower priority is paused and resumed later.
+
+| In the request | Effect |
+|---|---|
+| Model `<name>-fast`, or `"fast_lane": true` | High priority. Defaults to `low` reasoning effort and at most 8,192 new tokens, instead of `high` and 32,768 |
+| Header `X-Priority: high` or `low` | Sets only the priority, and overrides the row above |
+
 ### Structured Output
 
 `response_format` with a JSON Schema is enforced while the reply is generated: `type`, `enum`, `const`, `properties`, `required`, `additionalProperties`, `items`, `prefixItems`, `anyOf`, `oneOf`, `allOf`, `$ref`, number ranges, whole-number `multipleOf`, and length, item and property counts.
@@ -194,7 +228,7 @@ python3 scripts/glimmer_stream_client.py \
 - Keys that the schema doesn't declare are allowed, as the JSON Schema standard says. Set `strict: true` or `additionalProperties: false` to forbid them.
 - A reply cut off by `max_tokens` can still be incomplete JSON. Check that `finish_reason` isn't `length`.
 
-### Security & Operational Defaults (`v2.16.0`)
+### Security & Operational Defaults
 - **SSRF Protection**: Remote `http(s)://` media URLs are resolved, checked against private/loopback/link-local/metadata/CGNAT/ULA ranges (including IPv6 forms that carry an IPv4 address: mapped, NAT64, 6to4 and Teredo), DNS-pinned via `--resolve`, and re-validated across up to 5 redirects unless `GLIMMER_ALLOW_PRIVATE_MEDIA_URLS=1`. Proxy variables and `~/.curlrc` are ignored.
 - **Upload Bounds**: Office files are read in memory, capped at `16 MiB`/entry, `32 MiB`/archive and `10,000` entries. Images are capped at 67 megapixels before decoding. `ffmpeg`, `pdftoppm` and the other tools have time limits, and FFmpeg only opens known media formats, never playlists. Request bodies cap at `128 MiB` and vision stream frames at `16 MiB`.
 - **Auth & Default Headers**: Setting `GLIMMER_API_KEY` enforces constant-time Bearer auth on `/v1/*`, `/metrics` and the details in `/health`. Without the key, `/health` still reports whether the server is up. All HTTP responses include `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `Permissions-Policy`, and `Cache-Control: no-store`.
@@ -214,6 +248,10 @@ python3 scripts/glimmer_stream_client.py \
 - **Container user**: the server runs as UID 1000 instead of root.
 
 ---
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md). To report a vulnerability, see [SECURITY.md](SECURITY.md).
 
 ## License
 

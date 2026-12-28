@@ -2,8 +2,7 @@
 //!
 //! Uses a character-level tag stripper rather than an XML parser: no DTDs, no external entities and no
 //! network access. Archives are read in memory, with limits on the number and size of their parts.
-//! TODO(security): Malware scanning and active-content CDR (macro stripping) for untrusted third-party
-//! attachments are delegated to upstream ingress proxies.
+//! Only text is extracted: macros are never run, and files are not scanned for malware.
 
 use anyhow::{bail, ensure, Context, Result};
 use std::io::{Cursor, Read};

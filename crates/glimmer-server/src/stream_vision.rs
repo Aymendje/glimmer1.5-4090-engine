@@ -1427,7 +1427,7 @@ async fn process_pushed_frame(
             cfg_snapshot.temperature,
             &cfg_snapshot.reasoning_effort,
             encode_ms,
-            0, // Normal priority so interactive HA / chat never starves
+            0, // Normal priority so the fast lane and chat never starve
             cancel,
             None,
         )

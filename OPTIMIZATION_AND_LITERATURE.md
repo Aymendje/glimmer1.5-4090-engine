@@ -39,7 +39,7 @@ Cold-DRAM micro-profiling (96 MiB L2 flush) identified four major bottlenecks in
 - **Q-Tiled TC Split-K DFlash Attention + Multi-Stream Drafter Graphs**: Full-2048-SWA draft `4.07 → 3.21 ms` (flat from 0 to 101K ctx).
 - **Split-K `Br=8, S=32` Paged Global Verify + `ldmatrix.x4.trans` + `SWIZ=16` L2 Swizzle + 4-Thread Async CPU Embeddings**: Verified exact 101K NIAH (`1,945 tok/s` prefill, `28.61 ms/step` decode).
 
-### Cycle 3 (`v2.8.0`) — 50L ViT Fusion & Full OpenAI/LiteLLM Parity
+### Cycle 3 (`v2.8.0`) — 50L ViT Fusion & Full OpenAI API Parity
 - Vectorized `float4` ViT norms/epilogues, `ldmatrix` ViT attention, precast QKV reuse (eliminating 100 redundant F32→F16 casts), and zero-stall double-buffered PCIe DMA.
 - Added `/metrics` (Prometheus), atomic `req_id`, `tool_choice: "required"`, `stream_options.include_usage`, exact `f64` logsumexp `logprobs`/`top_logprobs`, and consecutive leading system-message merging.
 
@@ -160,10 +160,10 @@ Every finding from the `v2.13.0` codebase audit is tracked below with its curren
 | **Opt 5.4**: Move video `ffmpeg` & prompt tokenization off GPU thread | **FIXED (`v2.14.0`)** | `vision.rs` (`extract_video_frames_cpu`), `scheduler.rs` (`preprocess_job_media` offloads video + `>= 4 KB` plain-text BPE) | Live non-blocking ingest verified |
 | **Research 6.1**: Boundary SWA snapshots (Marconi / FrontierReplay) | **FIXED (`v2.14.0`)** | Dual-boundary `sys_snap_pos` + prompt-end snapshots (host-RAM full SWA streaming kept as future option) | Live Turn 2/3 `97.4%`, NewChat `99.1%` |
 | **Research 6.2**: Suffix-Retrieval Grafting (Graft / HVD / SuffixDecoding) | **FIXED (`v2.15.0`)** | `dflash.rs` (SWA-aware `find_suffix_continuation` + `graft_suffix_into_tree`), `engine.rs`, `scheduler.rs` | Unit test + live 8.3K edit **`+30.9%–+35.6%`**, 0% short-JSON regression |
-| **Smaller Behaviour Fixes** (`is_ha_model`, `tool_call_id` name, OpenAI 400 errors, SSE `role`, `n > 1` 400, prewarm `media_spans`, orphan rings, NVMe delete-on-error) | **FIXED (`v2.14.0`)** | `main.rs`, `tokenizer.rs`, `scheduler.rs`, `paged_kv.rs` | Unit tests + live API suites PASS |
+| **Smaller Behaviour Fixes** (fast-lane model match, `tool_call_id` name, OpenAI 400 errors, SSE `role`, `n > 1` 400, prewarm `media_spans`, orphan rings, NVMe delete-on-error) | **FIXED (`v2.14.0`)** | `main.rs`, `tokenizer.rs`, `scheduler.rs`, `paged_kv.rs` | Unit tests + live API suites PASS |
 | **Security & Deployment** (SSRF blocking + DNS pinning + redirect checks, Office zip-slip & 16/32 MiB caps, optional `GLIMMER_API_KEY`, default security headers, `--ubatch 1024` alignment, `stop_grace_period: 30s` + `20 s` bounded drain) | **FIXED (`v2.15.0`)** | `scheduler.rs`, `vision.rs`, `main.rs`, `Dockerfile`, `docker-compose.yml` | Unit tests + live SSRF HTTP `400` + header checks PASS |
 | **Former backlog** (KV OOM pause-instead-of-fail, tail-first page eviction, incremental prewarm, faster BPE, `Cargo.lock`/toolchain pin, non-root container UID) | **FIXED (`v2.16.0`)** | See section 6 | Unit tests |
-| **Remaining backlog** (Opt 5.6–5.7, Research 6.3–6.4) | **TRACKED** | [ARCHITECTURE.md §11](ARCHITECTURE.md#11-concrete-next-avenues-if-resuming-later) and §4.2 above | Needs GPU measurements |
+| **Remaining backlog** (Opt 5.6–5.7, Research 6.3–6.4) | **TRACKED** | [ARCHITECTURE.md §11](ARCHITECTURE.md#11-next-steps) and §4.2 above | Needs GPU measurements |
 
 ---
 

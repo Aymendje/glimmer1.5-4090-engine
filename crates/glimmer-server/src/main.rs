@@ -60,7 +60,7 @@ impl Drop for CancelOnDrop {
 #[derive(Parser, Debug)]
 #[command(
     name = "glimmer-server",
-    about = "Lean LiteLLM-dedicated sm_89 OpenAI HTTP/SSE server for Muse Glimmer 1.5 with Batched DFlash 2, Continuous Batching, Paged Radix Prefix Sharing & Hybrid Multimodal Ingestion"
+    about = "OpenAI-compatible sm_89 HTTP/SSE server for Muse Glimmer 1.5 with Batched DFlash 2, Continuous Batching, Paged Radix Prefix Sharing & Hybrid Multimodal Ingestion"
 )]
 struct Args {
     #[arg(long)]
@@ -139,7 +139,7 @@ struct Args {
     #[arg(long, default_value_t = 7200)]
     slot_idle_ttl_secs: u64,
 
-    /// Disable `.abl2` uncensor switch sidecar even if present in model_dir
+    /// Ignore an `.abl2` sidecar even if one is present in model_dir
     #[arg(long)]
     no_abl: bool,
 
@@ -167,7 +167,7 @@ struct Args {
     #[arg(long, default_value = "whisper-1")]
     stt_model: String,
 
-    /// Default language hint for Speech-to-Text (`en` or `fr`)
+    /// Default language hint for Speech-to-Text (an ISO 639-1 code, e.g. `en`)
     #[arg(long, default_value = "en")]
     stt_language: String,
 
@@ -216,8 +216,8 @@ pub(crate) struct AppState {
     pub(crate) max_ctx: usize,
     pub(crate) model_name: String,
     /// Optional Bearer API key for `/v1/chat/completions` and `/v1/models` (`GLIMMER_API_KEY`).
-    /// TODO(security): When unset, assumes trusted localhost / private Tailscale gateway isolation
-    /// behind LiteLLM, which also handles rate limiting and external TLS termination.
+    /// When unset, the server must only be reachable from a trusted network. TLS and rate limiting are
+    /// left to a reverse proxy either way.
     pub(crate) api_key: Option<String>,
     /// Set when shutdown begins: running replies may finish, new work is refused.
     pub(crate) shutting_down: AtomicBool,
@@ -247,8 +247,9 @@ struct ChatCompletionRequest {
     reasoning_effort: Option<String>,
     #[serde(default)]
     chat_template_kwargs: Option<serde_json::Value>,
+    /// Extension: `true` puts the request in the fast lane, like the `-fast` model name.
     #[serde(default)]
-    strata_prefix: Option<serde_json::Value>,
+    fast_lane: Option<bool>,
     #[serde(default)]
     temperature: Option<f32>,
     #[serde(default)]
@@ -387,11 +388,15 @@ async fn security_headers_middleware(req: Request, next: Next) -> Response {
     resp
 }
 
-/// Exact Home Assistant / fast-lane model matcher: matches `"ha"`, `"*-ha"`, or `"*/ha"`
-/// without false-triggering on ordinary names like `"chat"`, `"haiku"`, or `"alpha"`.
-fn is_ha_model(model: &str) -> bool {
+/// The slot shared by fast-lane requests: short interactive ones, such as a voice assistant's, that may
+/// pause longer work. They default to low reasoning effort and shorter replies.
+const FAST_SLOT: &str = "fast";
+
+/// Whether a model name asks for the fast lane: `"fast"`, `"*-fast"` or `"*/fast"`, but not ordinary
+/// names like `"breakfast"`.
+fn is_fast_model(model: &str) -> bool {
     let m = model.trim().to_ascii_lowercase();
-    m == "ha" || m.ends_with("-ha") || m.ends_with("/ha")
+    m == "fast" || m.ends_with("-fast") || m.ends_with("/fast")
 }
 
 /// Anyone may ask whether the server is up (Docker's health check does). If an API key is set, the
@@ -567,7 +572,7 @@ async fn list_models(State(state): State<Arc<AppState>>, headers: HeaderMap) -> 
                 "meta": { "n_ctx": state.max_ctx }
             },
             {
-                "id": format!("{}-ha", state.model_name),
+                "id": format!("{}-{FAST_SLOT}", state.model_name),
                 "object": "model",
                 "owned_by": "glimmer1.5-4090-engine",
                 "meta": { "n_ctx": state.max_ctx }
@@ -588,7 +593,7 @@ fn fnv1a_update(mut h: u64, bytes: &[u8]) -> u64 {
 fn choose_slot(
     headers: &HeaderMap,
     model: &str,
-    has_strata_prefix: bool,
+    fast_lane: bool,
     messages: &[ChatMessage],
 ) -> String {
     if let Some(v) = headers.get("x-slot-id").and_then(|h| h.to_str().ok()) {
@@ -596,8 +601,8 @@ fn choose_slot(
             return v.trim().to_string();
         }
     }
-    if has_strata_prefix || is_ha_model(model) {
-        return "ha".to_string();
+    if fast_lane || is_fast_model(model) {
+        return FAST_SLOT.to_string();
     }
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     let mut saw_any = false;
@@ -623,7 +628,7 @@ fn choose_slot(
     if saw_any {
         format!("sess-{:08x}", ((h ^ (h >> 32)) as u32))
     } else {
-        "research".to_string()
+        "default".to_string()
     }
 }
 
@@ -639,7 +644,7 @@ fn resolve_reasoning_effort(req: &ChatCompletionRequest, slot_id: &str) -> Strin
     if let Some(e) = req.reasoning_effort.as_deref() {
         return normalize_effort(e);
     }
-    if slot_id == "ha" {
+    if slot_id == FAST_SLOT {
         "low".to_string()
     } else {
         "high".to_string()
@@ -721,7 +726,7 @@ fn compile_response_format(
     }
 }
 
-fn resolve_priority(headers: &HeaderMap, slot_id: &str, model: &str, has_strata: bool) -> u8 {
+fn resolve_priority(headers: &HeaderMap, slot_id: &str, model: &str, fast_lane: bool) -> u8 {
     if let Some(v) = headers.get("x-priority").and_then(|h| h.to_str().ok()) {
         match v.trim().to_lowercase().as_str() {
             "high" | "urgent" | "1" | "2" => return 1,
@@ -729,7 +734,7 @@ fn resolve_priority(headers: &HeaderMap, slot_id: &str, model: &str, has_strata:
             _ => {}
         }
     }
-    if slot_id == "ha" || has_strata || is_ha_model(model) {
+    if slot_id == FAST_SLOT || fast_lane || is_fast_model(model) {
         1
     } else {
         0
@@ -786,8 +791,9 @@ async fn chat_completions(
             );
         }
     }
-    let slot_id = choose_slot(&headers, &req.model, req.strata_prefix.is_some(), &req.messages);
-    let priority = resolve_priority(&headers, &slot_id, &req.model, req.strata_prefix.is_some());
+    let fast_lane = req.fast_lane == Some(true);
+    let slot_id = choose_slot(&headers, &req.model, fast_lane, &req.messages);
+    let priority = resolve_priority(&headers, &slot_id, &req.model, fast_lane);
     let effort = resolve_reasoning_effort(&req, &slot_id);
     let stop_sequences = req.stop.map(StopParam::into_vec).unwrap_or_default();
     let (mut rf_instruction, is_json_mode, json_require_object, json_schema) =
@@ -848,7 +854,7 @@ async fn chat_completions(
         .is_some_and(|so| so.include_usage);
 
     let raw_max = req.max_completion_tokens.or(req.max_tokens).unwrap_or(0);
-    let default_max = if slot_id == "ha" { 8192 } else { 32768 };
+    let default_max = if slot_id == FAST_SLOT { 8192 } else { 32768 };
     let max_tokens = if raw_max <= 0 {
         default_max
     } else {
@@ -1387,15 +1393,40 @@ mod tests {
     }
 
     #[test]
-    fn is_ha_model_only_matches_exact_ha_or_suffix() {
-        assert!(is_ha_model("ha"));
-        assert!(is_ha_model("local/ha"));
-        assert!(is_ha_model("muse-glimmer-ha"));
-        assert!(is_ha_model("local/glimmer-ha"));
-        assert!(!is_ha_model("chat"));
-        assert!(!is_ha_model("haiku"));
-        assert!(!is_ha_model("alpha-model"));
-        assert!(!is_ha_model("muse-glimmer-1.5"));
+    fn is_fast_model_only_matches_exact_name_or_suffix() {
+        assert!(is_fast_model("fast"));
+        assert!(is_fast_model("local/fast"));
+        assert!(is_fast_model("muse-glimmer-1.5-fast"));
+        assert!(is_fast_model("local/Glimmer-FAST"));
+        assert!(!is_fast_model("chat"));
+        assert!(!is_fast_model("breakfast"));
+        assert!(!is_fast_model("fast-model"));
+        assert!(!is_fast_model("muse-glimmer-1.5"));
+    }
+
+    #[test]
+    fn the_fast_lane_can_be_asked_for_by_model_field_or_header() {
+        let parse = |body: &str| serde_json::from_str::<ChatCompletionRequest>(body).unwrap();
+        let lane = |headers: &HeaderMap, body: &str| {
+            let req = parse(body);
+            let fast = req.fast_lane == Some(true);
+            let slot = choose_slot(headers, &req.model, fast, &req.messages);
+            let priority = resolve_priority(headers, &slot, &req.model, fast);
+            (priority, resolve_reasoning_effort(&req, &slot))
+        };
+        let none = HeaderMap::new();
+        let msgs = r#""messages":[{"role":"user","content":"hi"}]"#;
+        assert_eq!(lane(&none, &format!(r#"{{"model":"m",{msgs}}}"#)), (0, "high".into()));
+        assert_eq!(lane(&none, &format!(r#"{{"model":"m-fast",{msgs}}}"#)), (1, "low".into()));
+        assert_eq!(lane(&none, &format!(r#"{{"model":"m","fast_lane":true,{msgs}}}"#)), (1, "low".into()));
+        assert_eq!(lane(&none, &format!(r#"{{"model":"m","fast_lane":false,{msgs}}}"#)), (0, "high".into()));
+
+        let mut high = HeaderMap::new();
+        high.insert("x-priority", HeaderValue::from_static("high"));
+        assert_eq!(lane(&high, &format!(r#"{{"model":"m",{msgs}}}"#)), (1, "high".into()));
+        let mut low = HeaderMap::new();
+        low.insert("x-priority", HeaderValue::from_static("low"));
+        assert_eq!(lane(&low, &format!(r#"{{"model":"m-fast",{msgs}}}"#)), (0, "low".into()));
     }
 
     #[test]

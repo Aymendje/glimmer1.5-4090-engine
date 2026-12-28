@@ -229,7 +229,7 @@ fn main() -> Result<()> {
     if args.parity_suite {
         println!("\n=== [1/4] Greedy 52-Layer Parity Check ===");
         let m1 = vec![user_message("What is 17 * 23? Answer with just the number.")];
-        let ChatRun { reply: r1, stats: s1, .. } = run_chat(&mut engine, "research", &m1, "low", 128)?;
+        let ChatRun { reply: r1, stats: s1, .. } = run_chat(&mut engine, "long", &m1, "low", 128)?;
         println!(
             "  Prompt 1 (17*23): content={:?} | reasoning={:?}\n    prompt={} tok, gen={} tok, prefill={:.1} ms ({:.0} tok/s), decode={:.1} ms ({:.1} tok/s){}",
             r1.content.trim(),
@@ -249,7 +249,7 @@ fn main() -> Result<()> {
         );
 
         let m2 = vec![user_message("What is the capital of France? One word.")];
-        let ChatRun { reply: r2, stats: s2, .. } = run_chat(&mut engine, "ha", &m2, "low", 128)?;
+        let ChatRun { reply: r2, stats: s2, .. } = run_chat(&mut engine, "short", &m2, "low", 128)?;
         println!(
             "  Prompt 2 (France): content={:?} | reasoning={:?}\n    prompt={} tok, gen={} tok, prefill={:.1} ms ({:.0} tok/s), decode={:.1} ms ({:.1} tok/s){}",
             r2.content.trim(),
@@ -320,7 +320,7 @@ fn main() -> Result<()> {
         let long_msg = vec![user_message(&format!(
                 "Remember the secret project codename: OBSIDIAN-742.\n\n{filler}\n\nNow write a 2-sentence summary confirming the exact secret project codename."
             ))];
-        let ChatRun { reply: r3, stats: s3, .. } = run_chat(&mut engine, "research", &long_msg, "low", 192)?;
+        let ChatRun { reply: r3, stats: s3, .. } = run_chat(&mut engine, "long", &long_msg, "low", 192)?;
         println!(
             "  Long NIAH reply: content={:?}\n    prompt={} tok (cached={}), gen={} tok, prefill={:.1} ms ({:.0} tok/s), decode={:.1} ms ({:.1} tok/s){}",
             r3.content.trim(),
@@ -339,15 +339,15 @@ fn main() -> Result<()> {
             r3.content
         );
 
-        println!("\n=== [3/4] Multi-Slot DDR4 KV Parking (Research -> Home Assistant -> Research Restore!) ===");
-        let ChatRun { reply: r_ha, stats: s_ha, .. } = run_chat(&mut engine, "ha", &m2, "low", 96)?;
+        println!("\n=== [3/4] Multi-Slot DDR4 KV Parking (Long Chat -> Short Chat -> Long Chat Restore!) ===");
+        let ChatRun { reply: r_short, stats: s_short, .. } = run_chat(&mut engine, "short", &m2, "low", 96)?;
         println!(
-            "  HA turn (parked research to DDR4 in {:.2} ms): content={:?} | decode={:.1} tok/s",
-            s_ha.park_ms,
-            r_ha.content.trim(),
-            s_ha.decode_tok_s()
+            "  Short chat (parked the long one to DDR4 in {:.2} ms): content={:?} | decode={:.1} tok/s",
+            s_short.park_ms,
+            r_short.content.trim(),
+            s_short.decode_tok_s()
         );
-        ensure!(s_ha.park_ms > 0.0, "expected research slot to be parked to DDR4");
+        ensure!(s_short.park_ms > 0.0, "expected the long chat to be parked to DDR4");
 
         let mut followup = long_msg.clone();
         followup.push(ChatMessage {
@@ -359,9 +359,9 @@ fn main() -> Result<()> {
             tool_calls: None,
         });
         followup.push(user_message("Repeat just the secret codename again."));
-        let ChatRun { reply: r4, stats: s4, .. } = run_chat(&mut engine, "research", &followup, "low", 192)?;
+        let ChatRun { reply: r4, stats: s4, .. } = run_chat(&mut engine, "long", &followup, "low", 192)?;
         println!(
-            "  Research follow-up (restored from DDR4 in {:.2} ms, cached {}/{} tokens!): content={:?} | reasoning={:?}",
+            "  Long-chat follow-up (restored from DDR4 in {:.2} ms, cached {}/{} tokens!): content={:?} | reasoning={:?}",
             s4.restore_ms,
             s4.cached_tokens,
             s4.prompt_tokens,
