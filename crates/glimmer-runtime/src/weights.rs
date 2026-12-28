@@ -319,12 +319,15 @@ impl ModelWeights {
         let exl3 = Exl3Blob::open(&files.exl3_dir)?;
 
         let def = Glimmer15Config::DEFAULT;
-        let get_u32 = |k: &str, fallback: usize| -> usize {
-            match gguf.kv.get(k) {
+        let dimension = |k: &str, fallback: usize| -> Result<usize> {
+            Ok(match gguf.kv.get(k) {
+                None => fallback,
                 Some(GgufValue::U32(v)) => *v as usize,
-                Some(GgufValue::I32(v)) => *v as usize,
-                _ => fallback,
-            }
+                Some(GgufValue::I32(v)) => usize::try_from(*v)?,
+                Some(GgufValue::U64(v)) => usize::try_from(*v)?,
+                Some(GgufValue::I64(v)) => usize::try_from(*v)?,
+                Some(_) => anyhow::bail!("invalid model geometry field {k}"),
+            })
         };
         let get_f32 = |k: &str, fallback: f32| -> f32 {
             match gguf.kv.get(k) {
@@ -334,13 +337,20 @@ impl ModelWeights {
             }
         };
 
-        let n_layers = get_u32("muse-glimmer.block_count", def.n_layers);
-        let d_model = get_u32("muse-glimmer.embedding_length", def.d_model);
-        let d_ff = get_u32("muse-glimmer.feed_forward_length", def.d_ff);
-        let n_q_heads = get_u32("muse-glimmer.attention.head_count", def.n_heads_q);
-        let n_kv_heads = get_u32("muse-glimmer.attention.head_count_kv", def.n_heads_kv);
-        let head_dim = get_u32("muse-glimmer.attention.key_length", def.head_dim);
-        let swa_window = get_u32("muse-glimmer.attention.sliding_window", def.swa_window);
+        let n_layers = dimension("muse-glimmer.block_count", def.n_layers)?;
+        let d_model = dimension("muse-glimmer.embedding_length", def.d_model)?;
+        let d_ff = dimension("muse-glimmer.feed_forward_length", def.d_ff)?;
+        let n_q_heads = dimension("muse-glimmer.attention.head_count", def.n_heads_q)?;
+        let n_kv_heads = dimension("muse-glimmer.attention.head_count_kv", def.n_heads_kv)?;
+        let head_dim = dimension("muse-glimmer.attention.key_length", def.head_dim)?;
+        let value_dim = dimension("muse-glimmer.attention.value_length", def.head_dim)?;
+        ensure!(value_dim == def.head_dim, "incompatible value head dimension {value_dim}");
+        let swa_window = dimension("muse-glimmer.attention.sliding_window", def.swa_window)?;
+        ensure!(
+            (n_layers, d_model, d_ff, n_q_heads, n_kv_heads, head_dim, swa_window)
+                == (def.n_layers, def.d_model, def.d_ff, def.n_heads_q, def.n_heads_kv, def.head_dim, def.swa_window),
+            "incompatible sm_89 model geometry: layers={n_layers}, width={d_model}, ffn={d_ff}, heads={n_q_heads}:{n_kv_heads}, dim={head_dim}, window={swa_window}"
+        );
         let rope_base = get_f32("muse-glimmer.rope.freq_base", 500_000.0);
         let rms_eps = get_f32("muse-glimmer.attention.layer_norm_rms_epsilon", 1e-5);
         let logit_scale = get_f32("muse-glimmer.logit_scale", 0.19611613);
@@ -348,9 +358,12 @@ impl ModelWeights {
 
         let swa_pattern = match gguf.kv.get("muse-glimmer.attention.sliding_window_pattern") {
             Some(GgufValue::BoolArray(arr)) if arr.len() == n_layers => arr.clone(),
-            _ => (0..n_layers).map(|il| il % 4 != 3).collect(),
+            Some(_) => anyhow::bail!("invalid sliding_window_pattern, expected {n_layers} booleans"),
+            None => (0..n_layers).map(|il| !Glimmer15Config::is_global_layer(il)).collect(),
         };
 
+        ensure!(swa_pattern.iter().enumerate().all(|(i, &swa)| swa != Glimmer15Config::is_global_layer(i)),
+            "unsupported sliding-window layer pattern");
         let (e_dt, e_off, e_rb, e_rows, e_cols) = gguf.tensor_data_span("token_embd.weight")
             .context("missing token_embd.weight in GGUF")?;
         ensure!(e_cols == d_model, "token_embd.weight cols {e_cols} != d_model {d_model}");

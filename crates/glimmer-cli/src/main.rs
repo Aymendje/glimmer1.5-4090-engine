@@ -1,3 +1,5 @@
+mod paged;
+
 use anyhow::{ensure, Result};
 use clap::Parser;
 use glimmer_core::tokenizer::{ChatMessage, GlimmerStreamParser, ParsedGlimmerReply, StreamDelta};
@@ -23,6 +25,38 @@ struct Args {
     /// Run built-in parity, CUDA Graph, prefill & DDR4 multi-slot KV parking verification suite
     #[arg(long)]
     parity_suite: bool,
+
+    /// Compare paged serving paths with eager plain token IDs (requires a GPU and DFlash).
+    #[arg(long, conflicts_with_all = ["paged_benchmark", "parity_suite", "no_dflash", "swa_q8"])]
+    paged_parity: bool,
+
+    /// Benchmark paged decode with warmup and JSONL measurements.
+    #[arg(long, conflicts_with = "parity_suite")]
+    paged_benchmark: bool,
+
+    /// 0 runs the parity matrix or a solo benchmark. Explicit options are 1, 2, 4, 16.
+    #[arg(long, default_value_t = 0)]
+    paged_batch: usize,
+
+    /// Override prompt length in tokens. Uses repeated source text for padding.
+    #[arg(long, default_value_t = 0)]
+    paged_prompt_tokens: usize,
+
+    /// Force a restored prefix of this many tokens (a multiple of 64).
+    #[arg(long, requires = "paged_prompt_tokens")]
+    paged_prefix_tokens: Option<usize>,
+
+    #[arg(long, default_value_t = 3)]
+    repeats: usize,
+
+    #[arg(long, default_value_t = 42)]
+    seed: u64,
+
+    #[arg(long, default_value_t = 20)]
+    top_k: usize,
+
+    #[arg(long, default_value_t = 0.9)]
+    top_p: f32,
 
     /// Report a DFlash 2 / plain decoding difference in the parity suite instead of failing on it
     #[arg(long)]
@@ -168,7 +202,16 @@ fn fmt_dflash(s: &glimmer_runtime::GenerationStats) -> String {
 
 fn main() -> Result<()> {
     let args = Args::parse();
+    let paged = args.paged_parity || args.paged_benchmark;
     let opts = EngineOptions {
+        max_batch: if paged { 16 } else { 1 },
+        use_abl: !paged,
+        dflash_tree: !std::env::var("GLIMMER_DFLASH_TREE")
+            .is_ok_and(|v| v == "0" || v.eq_ignore_ascii_case("false")),
+        dflash_tree_branch: std::env::var("GLIMMER_DFLASH_TREE_BRANCH").ok()
+            .and_then(|v| v.parse().ok()).unwrap_or(4usize).clamp(1, 16),
+        draft_vocab: std::env::var("GLIMMER_DRAFT_VOCAB").ok()
+            .and_then(|v| v.parse().ok()).unwrap_or(0),
         max_ctx: args.max_ctx,
         ubatch: args.ubatch,
         int8_ffn_prefill: args.int8_ffn_prefill && !args.exact_prefill,
@@ -181,6 +224,7 @@ fn main() -> Result<()> {
     };
 
     let mut engine = GlimmerEngine::load(&args.model_dir, opts)?;
+    if paged { return paged::run(&mut engine, &args); }
 
     if args.parity_suite {
         println!("\n=== [1/4] Greedy 52-Layer Parity Check ===");
@@ -411,6 +455,10 @@ fn main() -> Result<()> {
         let (tokens, vision_map) = GlimmerEngine::expand_multimodal_tokens(&raw_tokens, &media_chunks)?;
         let params = SampleParams {
             temperature: args.temperature,
+            seed: args.seed,
+            top_k: args.top_k,
+            top_p: args.top_p,
+            ze_position: glimmer_runtime::zero_entropy::enabled().then_some(0),
             max_tokens: args.max_tokens,
             ..Default::default()
         };

@@ -110,6 +110,8 @@ extern "C" {
     pub fn glimmer_cuda_stream_sync(stream: *mut c_void) -> c_int;
     pub fn glimmer_cuda_stream_destroy(stream: *mut c_void) -> c_int;
     pub fn glimmer_cuda_event_create(out_event: *mut *mut c_void) -> c_int;
+    pub fn glimmer_cuda_timing_event_create(out_event: *mut *mut c_void) -> c_int;
+    pub fn glimmer_cuda_elapsed_ms(start: *mut c_void, end: *mut c_void, ms: *mut c_float) -> c_int;
     pub fn glimmer_cuda_event_record(event: *mut c_void, stream: *mut c_void) -> c_int;
     pub fn glimmer_cuda_stream_wait_event(stream: *mut c_void, event: *mut c_void) -> c_int;
     pub fn glimmer_cuda_event_sync(event: *mut c_void) -> c_int;

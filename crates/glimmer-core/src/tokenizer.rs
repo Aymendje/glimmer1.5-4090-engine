@@ -1094,7 +1094,7 @@ const NAME_CLOSE: &str = "\">";
 
 /// Who a message is addressed to, from its `to=...` header.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Channel {
+pub enum Channel {
     Reasoning,
     /// `user`, `commentary`, or no recipient at all.
     Content,
@@ -1102,7 +1102,7 @@ enum Channel {
 }
 
 impl Channel {
-    fn from_header(header: &str) -> Self {
+    pub fn from_header(header: &str) -> Self {
         let h = header.trim().trim_start_matches("assistant").trim();
         match h.strip_prefix("to=").unwrap_or(h).trim() {
             "self" => Self::Reasoning,

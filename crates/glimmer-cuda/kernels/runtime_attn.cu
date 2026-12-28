@@ -2379,6 +2379,8 @@ __global__ void rt_global_verify_q4_paged_qtiled_splitk_kernel(
     int total_kv = base_pos + max_qt_blk + 1;
     int n_tiles = (total_kv + T_TILE - 1) / T_TILE;
     int tiles_per_split = (n_tiles + splits - 1) / splits;
+    // Continuation prefill: align splits to physical 64-token pages.
+    if (seq_len > 16) tiles_per_split = ((tiles_per_split + 3) / 4) * 4;
     int tile_start = split_id * tiles_per_split;
     int tile_end = min(n_tiles, tile_start + tiles_per_split);
     int t_start = tile_start * T_TILE;
@@ -3947,9 +3949,12 @@ int glimmer_rt_global_verify_q4_paged_tree(
     __half* ks = static_cast<__half*>(K_sc);
     uint4* vq = static_cast<uint4*>(V_qs);
     __half* vs = static_cast<__half*>(V_sc);
+    // Existing workspace stores 512 (row, split) pairs per head. The original
+    // verification path stays at 32 splits. Wider causal prefill has no tree mask.
+    if (seq_len < 1 || seq_len > 128 || (seq_len > 16 && d_tree_masks != nullptr)) return -1;
+    const int VERIFY_SPLITS = seq_len <= 16 ? 32 : (seq_len <= 32 ? 16 : (seq_len <= 64 ? 8 : 4));
     rt_global_append_q4_paged_kernel<<<seq_len, 16, 0, s>>>(
         K, V, kq, ks, vq, vs, d_block_table, start_pos, d_pos, max_ctx);
-    constexpr int VERIFY_SPLITS = 32;
     rt_global_verify_q4_paged_qtiled_splitk_kernel<<<dim3(VERIFY_SPLITS, (seq_len + 7) / 8, RT_HKV), 256, 0, s>>>(
         Q, kq, ks, vq, vs, d_block_table, part_O, part_m, part_l,
         start_pos, d_pos, d_tree_masks, seq_len, max_ctx, VERIFY_SPLITS);

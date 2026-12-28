@@ -71,6 +71,18 @@ fn valid(root: &Value, schema: &Value, v: &Value) -> bool {
     }
     match v {
         Value::Number(n) => {
+            if let Some(x) = v.as_i64() {
+                let bound = |key: &str| s.get(key).and_then(Value::as_i64);
+                if ["minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf"]
+                    .iter().all(|key| !s.contains_key(*key) || bound(key).is_some())
+                {
+                    return bound("minimum").is_none_or(|m| x >= m)
+                        && bound("maximum").is_none_or(|m| x <= m)
+                        && bound("exclusiveMinimum").is_none_or(|m| x > m)
+                        && bound("exclusiveMaximum").is_none_or(|m| x < m)
+                        && bound("multipleOf").is_none_or(|m| x % m == 0);
+                }
+            }
             let x = n.as_f64().unwrap();
             num("minimum").is_none_or(|m| x >= m)
                 && num("maximum").is_none_or(|m| x <= m)
@@ -366,4 +378,23 @@ fn random_walks(mut rng: Rng) -> [usize; 1] {
         finished += 1;
     }
     [finished]
+}
+
+#[test]
+fn compare_independent_tuple_scopes_and_integer_boundaries() {
+    for (schema, cases) in [
+        (json!({"type":"array","allOf":[{"prefixItems":[{"type":"string"}]},
+            {"items":{"type":"integer"}}]}), vec![json!([]), json!(["x"]), json!([5])]),
+        (json!({"type":"integer","minimum":9007199254740993i64}),
+            vec![json!(9007199254740992i64), json!(9007199254740993i64)]),
+        (json!({"type":"integer","maximum":-9007199254740993i64}),
+            vec![json!(-9007199254740992i64), json!(-9007199254740993i64)]),
+    ] {
+        let compiled = CompiledSchema::compile(&schema).unwrap();
+        for v in cases {
+            let mut guard = JsonFsm::from_schema(compiled.clone());
+            assert_eq!(guard.advance_bytes(v.to_string().as_bytes()) && guard.is_complete(),
+                valid(&schema, &schema, &v), "{schema} with {v}");
+        }
+    }
 }

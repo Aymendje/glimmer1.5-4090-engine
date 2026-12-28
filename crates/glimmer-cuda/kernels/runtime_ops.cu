@@ -529,6 +529,18 @@ int glimmer_cuda_event_create(void** out_event) {
     return 0;
 }
 
+int glimmer_cuda_timing_event_create(void** out_event) {
+    cudaEvent_t ev = nullptr;
+    CUDA_CHECK(cudaEventCreate(&ev));
+    *out_event = ev;
+    return 0;
+}
+
+int glimmer_cuda_elapsed_ms(void* start, void* end, float* ms) {
+    CUDA_CHECK(cudaEventElapsedTime(ms, static_cast<cudaEvent_t>(start), static_cast<cudaEvent_t>(end)));
+    return 0;
+}
+
 int glimmer_cuda_event_record(void* event, void* stream) {
     CUDA_CHECK(cudaEventRecord(static_cast<cudaEvent_t>(event), static_cast<cudaStream_t>(stream)));
     return 0;

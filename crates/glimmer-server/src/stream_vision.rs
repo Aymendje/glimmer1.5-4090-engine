@@ -340,7 +340,11 @@ struct SessionInner {
     last_encode_at: Option<Instant>,
     last_watch_at: Option<Instant>,
     clear_gen: u64,
+    query_flags: Vec<Weak<AtomicBool>>,
     next_frame_seq: u64,
+    // Set before decode/encode and cleared on publication under the operation lock.
+    // A failed submission must not silently fall back to an older image.
+    frame_failed: bool,
     history: VecDeque<EncodedFrameEntry>,
     last_encoded_thumb: Option<Vec<u8>>,
     last_encoded_rgb: Option<(Vec<u8>, u32, u32)>,
@@ -428,6 +432,10 @@ impl StreamSession {
     pub fn clear_history(&self) {
         let mut st = self.inner.lock().unwrap();
         st.clear_gen = st.clear_gen.wrapping_add(1);
+        for flag in st.query_flags.drain(..).filter_map(|f| f.upgrade()) {
+            flag.store(true, Ordering::Release);
+        }
+        st.frame_failed = false;
         st.history.clear();
         st.last_encoded_thumb = None;
         st.last_encoded_rgb = None;
@@ -443,6 +451,15 @@ impl StreamSession {
         let mut jobs = self.jobs.lock().unwrap();
         jobs.retain(|j| j.strong_count() > 0);
         jobs.push(Arc::downgrade(&flag));
+        flag
+    }
+
+    // Register at receipt, before spawning a query. Clear must also cover queued requests.
+    fn query_flag(&self) -> Arc<AtomicBool> {
+        let mut state = self.inner.lock().unwrap();
+        let flag = self.new_cancel_flag();
+        state.query_flags.retain(|f| f.strong_count() > 0);
+        state.query_flags.push(Arc::downgrade(&flag));
         flag
     }
 
@@ -481,7 +498,8 @@ impl StreamSession {
     }
 
     fn push_frame(&self, conn: &Connection, data: FrameData, ts_s: Option<f64>, force: bool) {
-        let clear_gen = self.inner.lock().unwrap().clear_gen;
+        let st = self.inner.lock().unwrap();
+        let clear_gen = st.clear_gen;
         *self.pending_raw.lock().unwrap() =
             Some(PendingFrame { connection: conn.id, data, ts_s, force, clear_gen });
         conn.frame_ready.notify_one();
@@ -664,6 +682,8 @@ impl StreamRegistry {
                 last_encode_at: None,
                 last_watch_at: None,
                 clear_gen: 0,
+                query_flags: Vec::new(),
+                frame_failed: false,
                 next_frame_seq: 1,
                 history: VecDeque::with_capacity(16),
                 last_encoded_thumb: None,
@@ -898,40 +918,9 @@ fn compute_change_scores(prev: &[u8], curr: &[u8]) -> (f32, f32, f32) {
 fn parse_stream_response_format(
     rf: Option<&serde_json::Value>,
 ) -> Result<(bool, bool, Option<Arc<CompiledSchema>>, Option<String>)> {
-    let Some(rf) = rf else {
-        return Ok((false, false, None, None));
-    };
-    let rf_type = rf.get("type").and_then(|v| v.as_str()).unwrap_or("text");
-    match rf_type {
-        "json_object" => Ok((
-            true,
-            true,
-            None,
-            Some("Respond with ONLY a single valid JSON object and nothing else.".to_string()),
-        )),
-        "json_schema" => {
-            let schema_obj = rf
-                .get("json_schema")
-                .and_then(|js| js.get("schema"))
-                .or_else(|| rf.get("schema"))
-                .context("json_schema response_format missing schema")?;
-            let node = CompiledSchema::compile(schema_obj)?;
-            let req_obj = schema_obj
-                .get("type")
-                .and_then(|t| t.as_str())
-                .is_some_and(|t| t == "object");
-            let compact = serde_json::to_string(schema_obj).unwrap_or_default();
-            Ok((
-                true,
-                req_obj,
-                Some(node),
-                Some(format!(
-                    "Respond with ONLY valid JSON strictly conforming to this JSON Schema:\n{compact}"
-                )),
-            ))
-        }
-        _ => Ok((false, false, None, None)),
-    }
+    let (instruction, json, object, schema) = crate::compile_response_format(rf)
+        .map_err(anyhow::Error::msg)?;
+    Ok((json, object, schema, instruction))
 }
 
 /// Build an immutable-prefix multimodal conversation from the session's rolling DDR4 frames so
@@ -1106,6 +1095,7 @@ async fn encode_and_store_frame(
         if st.clear_gen != raw.clear_gen {
             return Ok(None);
         }
+        st.frame_failed = false;
         st.frames_encoded += 1;
         st.last_encode_at = Some(Instant::now());
         st.last_activity = Instant::now();
@@ -1170,6 +1160,7 @@ async fn run_stream_inference(
         .map_or(42, |d| d.as_nanos() as u64)
         .wrapping_add(SEED_SEQ.fetch_add(1, Ordering::Relaxed).wrapping_mul(0x9E37_79B9_7F4A_7C15));
     let params = SampleParams {
+        ze_position: glimmer_runtime::zero_entropy::enabled().then_some(0),
         temperature: temperature.clamp(0.0, 2.0),
         top_k: if temperature > 0.0 { 64 } else { 1 },
         top_p: 0.95,
@@ -1302,6 +1293,7 @@ async fn process_pushed_frame(
                 return Ok(Vec::new());
             }
         }
+        st.frame_failed = true;
         st.frames_received += 1;
         st.last_activity = Instant::now();
         let seq = st.next_frame_seq;
@@ -1315,13 +1307,6 @@ async fn process_pushed_frame(
     })
     .await
     .context("frame decode task panicked")??;
-
-    // Acquire per-session op lock cleanly
-    let _permit = session
-        .op_lock
-        .acquire()
-        .await
-        .map_err(|_| anyhow::anyhow!("session closed"))?;
 
     let (mode, threshold, min_int, heartbeat, emit_skipped, prev_thumb, last_enc_at, last_watch_at, has_hist) = {
         let st = session.inner.lock().unwrap();
@@ -1348,6 +1333,7 @@ async fn process_pushed_frame(
             && st.latest_unencoded.as_ref().is_none_or(|cur| raw.seq >= cur.seq)
         {
             st.latest_unencoded = Some(raw);
+            st.frame_failed = false;
         }
         return Ok(Vec::new());
     }
@@ -1377,6 +1363,7 @@ async fn process_pushed_frame(
             if st.clear_gen != raw.clear_gen {
                 return Ok(Vec::new());
             }
+            st.frame_failed = false;
             st.frames_skipped += 1;
             if st.latest_unencoded.as_ref().is_none_or(|cur| raw.seq >= cur.seq) {
                 st.latest_unencoded = Some(raw);
@@ -1509,6 +1496,7 @@ async fn execute_stream_query(
             if st.clear_gen != p_gen {
                 None
             } else {
+                st.frame_failed = true;
                 let seq = st.next_frame_seq;
                 st.next_frame_seq = st.next_frame_seq.wrapping_add(1);
                 Some((
@@ -1532,7 +1520,11 @@ async fn execute_stream_query(
             }
         }
     } else {
-        let unenc = session.inner.lock().unwrap().latest_unencoded.take();
+        let unenc = {
+            let mut st = session.inner.lock().unwrap();
+            ensure!(!st.frame_failed, "latest frame failed, submit a new frame before querying");
+            st.latest_unencoded.take()
+        };
         if let Some(raw) = unenc {
             // Only encode unencoded frame if history is empty OR it differs slightly OR caller asked higher resolution
             let need_enc = {
@@ -1549,6 +1541,11 @@ async fn execute_stream_query(
                 }
             };
             if need_enc {
+                {
+                    let mut st = session.inner.lock().unwrap();
+                    ensure!(st.clear_gen == raw.clear_gen, "query cancelled");
+                    st.frame_failed = true;
+                }
                 if let Some((_, ms)) =
                     encode_and_store_frame(session, scheduler, registry, raw, q.max_vision_tokens)
                         .await?
@@ -1597,13 +1594,14 @@ async fn execute_stream_query(
         &effort,
         encode_ms,
         1, // Slightly elevated priority for interactive on-demand queries!
-        cancel,
+        Arc::clone(&cancel),
         delta_tx,
     )
     .await?;
 
     {
         let mut st = session.inner.lock().unwrap();
+        ensure!(!cancel.load(Ordering::Acquire), "query cancelled");
         st.queries_served += 1;
         st.last_activity = Instant::now();
     }
@@ -1664,7 +1662,11 @@ async fn frame_worker(
 ) {
     loop {
         conn.frame_ready.notified().await;
-        while let Some(frame) = session.take_frame(&conn) {
+        loop {
+            // Reserve the operation before removing the pending frame. A query either
+            // consumes it itself, or waits until its decode and publication finish.
+            let Ok(permit) = session.op_lock.acquire().await else { return };
+            let Some(frame) = session.take_frame(&conn) else { break };
             let result = process_pushed_frame(
                 &session,
                 &state.scheduler,
@@ -1676,11 +1678,12 @@ async fn frame_worker(
                 Arc::clone(&conn.cancel),
             )
             .await;
+            drop(permit);
             let messages = result.unwrap_or_else(|e| vec![error_message(&session, None, &e)]);
             for m in messages {
-                if out.send(m).await.is_err() {
-                    return;
-                }
+                let Ok(slot) = out.reserve().await else { return };
+                let st = session.inner.lock().unwrap();
+                if st.clear_gen == frame.clear_gen { slot.send(m); }
             }
         }
     }
@@ -1690,10 +1693,11 @@ async fn frame_worker(
 async fn run_ws_query(
     state: Arc<crate::AppState>,
     session: Arc<StreamSession>,
-    conn: Arc<Connection>,
+    cancel: Arc<AtomicBool>,
     out: mpsc::Sender<serde_json::Value>,
     q: StreamQueryRequest,
 ) {
+    let _cancel_on_disconnect = CancelOnDrop::new(Arc::clone(&cancel));
     let id = q.id.clone();
     let (delta_tx, mut deltas) = mpsc::unbounded_channel::<StreamDelta>();
     let delta_tx = q.stream.then_some(delta_tx);
@@ -1706,7 +1710,10 @@ async fn run_ws_query(
             };
             let mut msg = serde_json::json!({ "type": "query_delta", "id": id, "session_id": session.id });
             msg[field] = text.into();
-            let _ = out.send(msg).await;
+            let Ok(slot) = out.reserve().await else { break };
+            let _state = session.inner.lock().unwrap();
+            if cancel.load(Ordering::Acquire) { break; }
+            slot.send(msg);
         }
     };
     let query = execute_stream_query(
@@ -1715,7 +1722,7 @@ async fn run_ws_query(
         &state.streams,
         q,
         delta_tx,
-        Arc::clone(&conn.cancel),
+        Arc::clone(&cancel),
     );
     // Both run to the end, so every piece of text is sent before the result.
     let (result, ()) = tokio::join!(query, forward);
@@ -1733,7 +1740,9 @@ async fn run_ws_query(
         }),
         Err(e) => error_message(&session, id.as_deref(), &e),
     };
-    let _ = out.send(msg).await;
+    let Ok(slot) = out.reserve().await else { return };
+    let _state = session.inner.lock().unwrap();
+    if !cancel.load(Ordering::Acquire) { slot.send(msg); }
 }
 
 fn error_message(session: &StreamSession, id: Option<&str>, e: &anyhow::Error) -> serde_json::Value {
@@ -1817,7 +1826,7 @@ async fn handle_ws_socket(
                     queries.spawn(run_ws_query(
                         Arc::clone(&state),
                         Arc::clone(&session),
-                        Arc::clone(&conn),
+                        session.query_flag(),
                         out_tx.clone(),
                         q,
                     ));
@@ -1916,6 +1925,8 @@ pub async fn http_push_vision_frame(
         (FrameData::Binary(body.to_vec()), None, force_hdr)
     };
 
+    let generation = session.inner.lock().unwrap().clear_gen;
+    let _permit = session.op_lock.acquire().await.expect("session semaphore stays open");
     match process_pushed_frame(
         &session,
         &state.scheduler,
@@ -1923,7 +1934,7 @@ pub async fn http_push_vision_frame(
         data,
         ts_ov,
         force,
-        None,
+        Some(generation),
         cancel,
     )
     .await
@@ -1949,7 +1960,7 @@ pub async fn http_query_vision_stream(
     let Some(session) = state.streams.get(&session_id) else {
         return error_response(StatusCode::NOT_FOUND, format!("vision stream session '{session_id}' not found"));
     };
-    let cancel = session.new_cancel_flag();
+    let cancel = session.query_flag();
     let _cancel_on_disconnect = CancelOnDrop::new(Arc::clone(&cancel));
     match execute_stream_query(&session, &state.scheduler, &state.streams, req, None, cancel).await {
         Ok(res) => Json(serde_json::json!({
@@ -2172,4 +2183,13 @@ mod tests {
         }
         assert!(decode_frame_blocking(FrameData::Base64("###".into()), None, 0.0, false, 1, 0).is_err());
     }
+}
+
+#[test]
+fn strict_vision_schema_forbids_unlisted_properties() {
+    let format = serde_json::json!({"type":"json_schema","json_schema":{"strict":true,
+        "schema":{"type":"object","properties":{"a":{"type":"integer"}}}}});
+    let schema = parse_stream_response_format(Some(&format)).unwrap().2.unwrap();
+    let mut guard = glimmer_core::json_fsm::JsonFsm::from_schema(schema);
+    assert!(!guard.advance_bytes(br#"{"unlisted":2}"#));
 }

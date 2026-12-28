@@ -7,6 +7,7 @@ pub mod office;
 pub mod paged_kv;
 pub mod vision;
 pub mod weights;
+pub mod zero_entropy;
 
 pub use abl::AblSwitch;
 pub use dflash::{DFlash2Drafter, DraftTree, DraftTreeNode, MAX_DFLASH_SLOTS};

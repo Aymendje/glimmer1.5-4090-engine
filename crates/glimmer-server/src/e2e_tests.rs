@@ -65,6 +65,8 @@ async fn start(api_key: Option<&str>) -> Server {
     tokio::spawn(async move {
         while let Some(cmd) = cmd_rx.recv().await {
             match cmd {
+                SchedulerCmd::PdfLookup { reply, .. } => drop(reply.send(None)),
+                SchedulerCmd::PdfPage { .. } | SchedulerCmd::PdfStore { .. } => panic!("unexpected PDF"),
                 SchedulerCmd::Submit(job) => drop(job_tx.send(job)),
                 SchedulerCmd::EncodeStreamFrame { reply, time_s, .. } => {
                     let _ = reply.send(Ok(EncodedMediaChunk {
@@ -90,6 +92,7 @@ async fn start(api_key: Option<&str>) -> Server {
         },
         streams: Arc::new(StreamRegistry::new(4, key.clone(), Vec::new())),
         ingest_cfg: IngestConfig {
+            pdf_flights: Default::default(),
             pdf_max_pages: 1,
             pdf_dpi: 72,
             video_max_frames: 2,
@@ -296,10 +299,10 @@ impl Ws {
     async fn read_until(&mut self, kind: &str) -> serde_json::Value {
         loop {
             let m = self.read().await;
-            assert_ne!(m["type"], "error", "{m}");
             if m["type"] == kind {
                 return m;
             }
+            assert_ne!(m["type"], "error", "{m}");
         }
     }
 }
@@ -409,4 +412,68 @@ async fn deleting_a_session_closes_its_connections() {
     assert!(request(srv.addr, "DELETE", "/v1/stream/vision/cam", "", "").await.contains("\"deleted\":true"));
     let mut rest = Vec::new();
     within("close", ws.0.read_to_end(&mut rest)).await.unwrap();
+}
+
+#[tokio::test]
+async fn structured_output_rejects_unsafe_stops_and_missing_schema() {
+    let srv = start(None).await;
+    for opts in [r#""response_format":{"type":"json_object"},"stop":["}"]"#,
+                 r#""response_format":{"type":"json_schema","json_schema":{"strict":true}}"#] {
+        let body = format!("{CHAT},{opts}}}");
+        let response = request(srv.addr, "POST", "/v1/chat/completions", "", &body).await;
+        assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+    }
+}
+
+#[test]
+fn a_query_waits_for_frame_decode_and_clear_cancels_the_result() {
+    tokio::runtime::Builder::new_current_thread().enable_all().max_blocking_threads(1)
+        .build().unwrap().block_on(async {
+        let mut srv = start(None).await;
+        let mut ws = Ws::open(srv.addr, "cam").await;
+        ws.text(serde_json::json!({"type":"config","mode":"on_demand"})).await;
+        ws.read_until("config_ack").await;
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let hold = tokio::task::spawn_blocking(move || rx.recv_timeout(Duration::from_secs(5)));
+        ws.frame(2, &png(8)).await;
+        until("frame handed to worker", || srv.state.streams.metrics.frames_received_total.load(Ordering::Relaxed) == 1).await;
+        ws.text(serde_json::json!({"type":"query","id":"before","prompt":"What is visible?"})).await;
+        ws.text(serde_json::json!({"type":"ping"})).await;
+        assert_eq!(ws.read().await["type"], "pong");
+        tx.send(()).unwrap();
+        hold.await.unwrap().unwrap();
+        let job = within("query", srv.jobs.recv()).await.unwrap();
+        ws.text(serde_json::json!({"type":"clear"})).await;
+        ws.read_until("cleared").await;
+        assert!(job.cancel.load(Ordering::Acquire));
+        finish(&job, "old frame");
+        drop(job);
+        ws.text(serde_json::json!({"type":"ping"})).await;
+        assert_eq!(ws.read().await["type"], "pong");
+    });
+}
+
+#[tokio::test]
+async fn a_failed_frame_does_not_reuse_older_history() {
+    let mut srv = start(None).await;
+    let mut ws = Ws::open(srv.addr, "cam").await;
+    ws.text(serde_json::json!({"type":"config","mode":"on_demand"})).await;
+    ws.read_until("config_ack").await;
+    ws.frame(2, &png(8)).await;
+    ws.text(serde_json::json!({"type":"query","prompt":"first"})).await;
+    let job = within("first query", srv.jobs.recv()).await.unwrap();
+    finish(&job, "first");
+    drop(job);
+    ws.read_until("query_result").await;
+    ws.frame(2, b"invalid image").await;
+    ws.read_until("error").await;
+    ws.text(serde_json::json!({"type":"query","prompt":"what changed?"})).await;
+    let err = ws.read_until("error").await;
+    assert!(err.to_string().contains("latest frame failed"), "{err}");
+    ws.frame(2, &png(9)).await;
+    ws.text(serde_json::json!({"type":"query","prompt":"try again"})).await;
+    let job = within("replacement query", srv.jobs.recv()).await.unwrap();
+    finish(&job, "replacement");
+    drop(job);
+    ws.read_until("query_result").await;
 }

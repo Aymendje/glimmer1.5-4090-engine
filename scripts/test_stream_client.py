@@ -21,10 +21,7 @@ def serve(tls=None):
     listener = socket.create_server(("127.0.0.1", 0))
     received = []
 
-    def handle(sock):
-        if tls:
-            sock = tls.wrap_socket(sock, server_side=True)
-        f = sock.makefile("rb")
+    def handle(sock, f):
         while f.readline() not in (b"\r\n", b""):
             pass
         sock.sendall(b"HTTP/1.1 101 Switching Protocols\r\n\r\n")
@@ -49,7 +46,10 @@ def serve(tls=None):
         while True:
             sock, _ = listener.accept()
             try:
-                handle(sock)
+                if tls:
+                    sock = tls.wrap_socket(sock, server_side=True)
+                with sock.makefile("rb") as f:
+                    handle(sock, f)
             except (OSError, ValueError):
                 pass  # the client refused the certificate or went away
             finally:

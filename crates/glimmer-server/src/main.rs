@@ -470,7 +470,10 @@ async fn prometheus_metrics(State(state): State<Arc<AppState>>, headers: HeaderM
          # HELP glimmer_dflash_drafted_total Cumulative DFlash 2 draft tokens offered.\n\
          # TYPE glimmer_dflash_drafted_total counter\n\
          glimmer_dflash_drafted_total {}\n\
-         # HELP glimmer_dflash_accepted_total Cumulative DFlash 2 draft tokens accepted.\n\
+         # HELP glimmer_dflash_verified_total Matched drafts including rows after an early stop.\n\
+         # TYPE glimmer_dflash_verified_total counter\n\
+         glimmer_dflash_verified_total {}\n\
+         # HELP glimmer_dflash_accepted_total Accepted draft tokens consumed by generation.\n\
          # TYPE glimmer_dflash_accepted_total counter\n\
          glimmer_dflash_accepted_total {}\n\
          # HELP glimmer_active_batch_size Current number of active in-flight GPU requests.\n\
@@ -526,6 +529,7 @@ async fn prometheus_metrics(State(state): State<Arc<AppState>>, headers: HeaderM
         m.decode_seconds_total,
         m.dflash_steps_total,
         m.dflash_drafted_total,
+        m.dflash_verified_total,
         m.dflash_accepted_total,
         h.active_batch_size,
         h.queued_requests,
@@ -656,6 +660,17 @@ fn normalize_effort(raw: &str) -> String {
 async fn build_response_format_instruction(
     rf: Option<&serde_json::Value>,
 ) -> Result<(Option<String>, bool, bool, Option<Arc<CompiledSchema>>), String> {
+    if rf.and_then(|v| v.get("type")).and_then(|v| v.as_str()) != Some("json_schema") {
+        return compile_response_format(rf);
+    }
+    let owned = rf.cloned();
+    tokio::task::spawn_blocking(move || compile_response_format(owned.as_ref()))
+        .await.map_err(|e| format!("schema compiler worker failed: {e}"))?
+}
+
+fn compile_response_format(
+    rf: Option<&serde_json::Value>,
+) -> Result<(Option<String>, bool, bool, Option<Arc<CompiledSchema>>), String> {
     let Some(rf) = rf else {
         return Ok((None, false, false, None));
     };
@@ -689,17 +704,8 @@ async fn build_response_format_instruction(
                 closed_by_default: js.get("strict").and_then(|v| v.as_bool()) == Some(true),
                 lenient: false,
             };
-            let compiled = if let Some(sv) = schema_val {
-                let owned = sv.clone();
-                let node = tokio::task::spawn_blocking(move || {
-                    CompiledSchema::compile_with(&owned, opts).map_err(|e| e.to_string())
-                })
-                .await
-                .map_err(|e| format!("schema compiler worker failed: {e}"))??;
-                Some(node)
-            } else {
-                None
-            };
+            let sv = schema_val.ok_or("json_schema response_format missing schema")?;
+            let compiled = Some(CompiledSchema::compile_with(sv, opts).map_err(|e| e.to_string())?);
             Ok((
                 Some(format!(
                     "OUTPUT FORMAT REQUIREMENT: Respond ONLY with a single valid JSON value strictly conforming \
@@ -795,6 +801,12 @@ async fn chat_completions(
                 );
             }
         };
+    if is_json_mode && stop_sequences.iter().any(|stop| !stop.is_empty()) {
+        return openai_error_response(
+            StatusCode::BAD_REQUEST, "invalid_request_error",
+            "stop sequences can truncate a structured JSON response".to_string(),
+        );
+    }
 
     let tc_str = req.tool_choice.as_ref().and_then(|v| v.as_str());
     let tools = if tc_str == Some("none") {
@@ -848,6 +860,7 @@ async fn chat_completions(
     let model_name = req.model.clone();
 
     let params = SampleParams {
+        ze_position: glimmer_runtime::zero_entropy::enabled().then_some(0),
         temperature: req.temperature.unwrap_or(0.6),
         top_p: req.top_p.unwrap_or(0.9),
         min_p: req.min_p.unwrap_or(0.0).clamp(0.0, 1.0),
@@ -903,7 +916,7 @@ async fn chat_completions(
     // extraction, Office unzip, STT, and large prompt tokenization onto bounded blocking workers!
     {
         let mut ingest_guard = CancelOnDrop::new(Arc::clone(&cancel));
-        let pre_res = preprocess_job_media(&mut job, &state.ingest_cfg, &state.ingest_sem).await;
+        let pre_res = preprocess_job_media(&mut job, &state.ingest_cfg, &state.ingest_sem, &state.scheduler.cmd_tx).await;
         ingest_guard.defuse();
         if let Err(e) = pre_res {
             if let Ok(mut m) = state.scheduler.metrics.write() {
@@ -1265,6 +1278,7 @@ async fn main() -> Result<()> {
         .unwrap_or((56, 112, args.video_max_frames));
     let stt_enabled = !stt_url.is_empty();
     let ingest_cfg = IngestConfig {
+        pdf_flights: Default::default(),
         pdf_max_pages: args.pdf_max_pages,
         pdf_dpi: args.pdf_dpi,
         video_max_frames: args.video_max_frames.min(video_max_frames_cap),

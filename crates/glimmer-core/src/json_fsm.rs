@@ -1260,6 +1260,26 @@ mod tests {
         assert!(CompiledSchema::compile(&bad).is_err());
     }
 
+    #[test]
+    fn tuple_intersections_and_exact_integer_limits() {
+        let schema = json!({"type":"array","allOf":[
+            {"prefixItems":[{"type":"string"}]}, {"items":{"type":"integer"}}
+        ]});
+        assert!(accepts(schema.clone(), "[]"));
+        assert!(!accepts(schema, r#"["x"]"#));
+        let schema = json!({"type":"array","allOf":[
+            {"prefixItems":[{"type":"integer"}],"items":false}, {"items":{"minimum":3}}
+        ]});
+        assert!(accepts(schema.clone(), "[3]"));
+        assert!(!accepts(schema.clone(), "[2]"));
+        assert!(!accepts(schema, "[3,4]"));
+        let lo = json!({"type":"integer","allOf":[{"minimum":9007199254740992u64},{"minimum":9007199254740993u64}]});
+        assert!(accepts(lo.clone(), "9007199254740993"));
+        assert!(!accepts(lo, "9007199254740992"));
+        assert!(!accepts(json!({"type":"integer","maximum":-9007199254740993i64}), "-9007199254740992"));
+        assert!(CompiledSchema::compile(&json!({"type":"integer","multipleOf":9007199254740993u64})).is_err());
+    }
+
     fn accepts(schema: Value, text: &str) -> bool {
         let mut fsm = JsonFsm::from_schema(CompiledSchema::compile(&schema).unwrap());
         fsm.advance_bytes(text.as_bytes()) && fsm.is_complete()

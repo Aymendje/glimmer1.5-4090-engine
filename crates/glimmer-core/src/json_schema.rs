@@ -635,24 +635,38 @@ impl<'a> Compiler<'a> {
         if min.is_none() && max.is_none() && step.is_none() {
             return Ok(NumberSpec { integer, ..Default::default() });
         }
-        let to_int = |f: f64| f.clamp(-(INT_LIMIT as f64), INT_LIMIT as f64) as i128;
-        let lo = min.map_or(-INT_LIMIT, |b| {
-            let c = b.value.ceil();
-            to_int(c) + i128::from(b.exclusive && c == b.value)
-        });
-        let hi = max.map_or(INT_LIMIT, |b| {
-            let f = b.value.floor();
-            to_int(f) - i128::from(b.exclusive && f == b.value)
-        });
+        // Preserve integer literals through intersection and rounding. Converting to f64 first
+        // loses consecutive representable integers starting at 2^53.
+        let bound = |key: &str, lower: bool, exclusive: bool| -> Result<i128> {
+            let open = if lower { -INT_LIMIT } else { INT_LIMIT };
+            let Some(f) = num(key)? else { return Ok(open) };
+            let rounded = if let Some(x) = exact_integer(&m[key]) {
+                x
+            } else {
+                ensure!(f.abs() < (1u64 << 53) as f64, "inexact JSON Schema integer bound `{key}`");
+                if lower { f.ceil() as i128 } else { f.floor() as i128 }
+            };
+            Ok(if exclusive && f.fract() == 0.0 {
+                if lower { rounded + 1 } else { rounded - 1 }
+            } else { rounded })
+        };
+        let lo = bound("minimum", true, flag("exclusiveMinimum"))?.max(bound("exclusiveMinimum", true, true)?);
+        let hi = bound("maximum", false, flag("exclusiveMaximum"))?.min(bound("exclusiveMaximum", false, true)?);
         let step = match step {
             None => 1,
-            Some(s) if s.fract() == 0.0 && s < INT_LIMIT as f64 => s as i128,
+            Some(x) if x.fract() == 0.0 => {
+                if let Some(i) = exact_integer(&m["multipleOf"]) { i } else {
+                    ensure!(x < (1u64 << 53) as f64, "inexact JSON Schema multipleOf");
+                    x as i128
+                }
+            }
             Some(_) => {
                 self.reject_keywords(m, &["multipleOf"])?;
                 1
             }
         };
-        // Beyond 2^53 most JSON parsers round integers, which would break the step.
+        // Keep generated multiples in the portable exact range for floating-point JSON clients.
+        if step > (1 << 53) { bail!("unsupported JSON Schema multipleOf above 2^53"); }
         let exact = if step > 1 { 1 << 53 } else { INT_LIMIT };
         let (lo, hi) = (lo.max(-exact), hi.min(exact));
         if first_multiple(lo, step) > hi {
@@ -844,7 +858,36 @@ impl<'a> Compiler<'a> {
         };
         let mut out = ma.clone();
         merge_object_keywords(ma, mb, &mut out);
+        // Each tuple's tail begins after its OWN prefix (2020-12 `items`).
+        let tuple = |m: &Map<String, Value>| m.contains_key("prefixItems")
+            || m.get("items").is_some_and(Value::is_array);
+        let merge_arrays = tuple(ma) || tuple(mb);
+        if merge_arrays {
+            fn parts(m: &Map<String, Value>) -> Result<(&[Value], Option<&Value>)> {
+                match (m.get("prefixItems"), m.get("items")) {
+                    (None, Some(Value::Array(xs))) => Ok((xs, m.get("additionalItems"))),
+                    (Some(Value::Array(xs)), tail) if !tail.is_some_and(Value::is_array) => Ok((xs, tail)),
+                    (None, tail) => Ok((&[], tail)),
+                    _ => bail!("invalid JSON Schema tuple"),
+                }
+            }
+            let (a, at) = parts(ma)?;
+            let (b, bt) = parts(mb)?;
+            let any = Value::Bool(true);
+            let (at, bt) = (at.unwrap_or(&any), bt.unwrap_or(&any));
+            let mut prefix = Vec::new();
+            for i in 0..a.len().max(b.len()) {
+                self.spend()?;
+                prefix.push(all_of(a.get(i).unwrap_or(at), b.get(i).unwrap_or(bt)));
+            }
+            out.remove("additionalItems");
+            out.insert("prefixItems".into(), Value::Array(prefix));
+            out.insert("items".into(), all_of(at, bt));
+        }
         for (k, vb) in mb {
+            if merge_arrays && matches!(k.as_str(), "prefixItems" | "items" | "additionalItems") {
+                continue;
+            }
             if matches!(k.as_str(), "properties" | "additionalProperties") {
                 continue; // done above
             }
@@ -1294,14 +1337,23 @@ fn check_range(lo_name: &str, lo: u32, hi_name: &str, hi: Option<u32>) -> Result
 }
 
 fn all_of(a: &Value, b: &Value) -> Value {
-    if a == b {
+    if a == b || b == &Value::Bool(true) {
         a.clone()
+    } else if a == &Value::Bool(true) {
+        b.clone()
     } else {
         serde_json::json!({ "allOf": [a, b] })
     }
 }
 
+fn exact_integer(v: &Value) -> Option<i128> {
+    v.as_i64().map(i128::from).or_else(|| v.as_u64().map(i128::from))
+}
+
 fn pick_number(a: &Value, b: &Value, want_max: bool) -> Value {
+    if let (Some(x), Some(y)) = (exact_integer(a), exact_integer(b)) {
+        return if (y > x) == want_max { b.clone() } else { a.clone() };
+    }
     let (x, y) = (a.as_f64().unwrap_or(0.0), b.as_f64().unwrap_or(0.0));
     if (y > x) == want_max { b.clone() } else { a.clone() }
 }

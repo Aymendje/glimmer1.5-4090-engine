@@ -5,8 +5,65 @@ use glimmer_cuda::runtime::{
 };
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+
+// Legacy installations keep individual files in the root. New generations are
+// immutable, and only an atomic manifest rename makes them visible on restart.
+fn current_generation(dir: &Path) -> Result<Option<PathBuf>> {
+    let name = match std::fs::read_to_string(dir.join("radix.current")) {
+        Ok(name) => name,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    ensure!(name.strip_prefix("radix-").is_some_and(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())),
+        "invalid snapshot generation name");
+    let path = dir.join(name);
+    ensure!(path.symlink_metadata()?.is_dir(), "snapshot generation is not a directory");
+    Ok(Some(path))
+}
+
+fn publish_generation(dir: &Path, write: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
+    use std::fs::{self, File};
+    let previous = current_generation(dir)?;
+    let id = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos();
+    let name = format!("radix-{id:032x}");
+    let stage = dir.join(&name);
+    fs::create_dir(&stage)?;
+    let manifest = stage.join("new-manifest");
+    let result = (|| -> Result<()> {
+        write(&stage)?;
+        let mut file = File::create_new(&manifest)?;
+        file.write_all(name.as_bytes())?;
+        file.sync_all()?;
+        File::open(&stage)?.sync_all()?;
+        File::open(dir)?.sync_all()?;
+        fs::rename(&manifest, dir.join("radix.current"))?;
+        Ok(())
+    })();
+    if let Err(e) = result {
+        let _ = fs::remove_dir_all(&stage);
+        return Err(e);
+    }
+    // Never roll back a visible generation, even on a late sync error.
+    File::open(dir)?.sync_all()?;
+    if let Some(old) = previous {
+        // Only remove files created by this writer. Leave legacy/unrelated files alone.
+        if let Ok(entries) = fs::read_dir(&old) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                if name.to_str().and_then(|n| n.strip_prefix("radix_"))
+                    .and_then(|n| n.strip_suffix(".kvpaged"))
+                    .is_some_and(|n| n.len() >= 2 && n.bytes().all(|b| b.is_ascii_digit()))
+                {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
+        }
+        let _ = fs::remove_dir(old);
+    }
+    Ok(())
+}
 
 pub enum SwaStorage {
     F16 {
@@ -704,15 +761,13 @@ impl HybridKvCache {
         let snaps = pool.export_intact_snapshots(max_entries);
         let magic = self.paged_snapshot_magic();
         let t0 = Instant::now();
-        let mut saved = 0usize;
-        let mut written_files = std::collections::HashSet::new();
-        for (idx, (tokens, pages, swa_buf, earliest_valid_pos, abl_on)) in snaps.into_iter().enumerate() {
-            let Ok(global_buf) = self.park_global_pages(&pages, stream) else { continue };
-            let final_name = format!("radix_{idx:02}.kvpaged");
-            let final_path = dir.join(&final_name);
-            let tmp_path = dir.join(format!("radix_{idx:02}.kvpaged.tmp"));
-            let write_res: Result<()> = (|| {
-                let mut f = std::fs::File::create(&tmp_path)?;
+        if snaps.is_empty() { return Ok(0); }
+        let saved = snaps.len();
+        publish_generation(dir, |stage| {
+            for (idx, (tokens, pages, swa_buf, earliest_valid_pos, abl_on)) in snaps.into_iter().enumerate() {
+                let global_buf = self.park_global_pages(&pages, stream)
+                    .with_context(|| format!("copying snapshot {idx}"))?;
+                let mut f = std::fs::File::create_new(stage.join(format!("radix_{idx:02}.kvpaged")))?;
                 let g_bytes = global_buf.len_bytes() as u64;
                 let s_bytes = swa_buf.len_bytes() as u64;
                 let header = SnapshotHeader {
@@ -737,31 +792,9 @@ impl HybridKvCache {
                     f.write_all(ss)?;
                 }
                 f.sync_all()?;
-                std::fs::rename(&tmp_path, &final_path)?;
-                Ok(())
-            })();
-            match write_res {
-                Ok(()) => {
-                    written_files.insert(final_name);
-                    saved += 1;
-                }
-                Err(e) => {
-                    let _ = std::fs::remove_file(&tmp_path);
-                    eprintln!("[glimmer-kv] Warning: failed to persist paged snapshot #{idx}: {e}");
-                }
             }
-        }
-        // Retire stale generation files only after new snapshots are published cleanly.
-        if let Ok(entries) = std::fs::read_dir(dir) {
-            for e in entries.flatten() {
-                let name = e.file_name().to_string_lossy().into_owned();
-                if (name.ends_with(".kvpaged") && !written_files.contains(&name))
-                    || name.ends_with(".kvpaged.tmp")
-                {
-                    let _ = std::fs::remove_file(e.path());
-                }
-            }
-        }
+            Ok(())
+        })?;
         if saved > 0 {
             eprintln!(
                 "[glimmer-kv] Saved {saved} warm Radix+SWA snapshot(s) to {} in {:.1} ms",
@@ -786,7 +819,8 @@ impl HybridKvCache {
         let fingerprint = self.config_fingerprint.context("snapshots are not enabled for this engine")?;
         let t0 = Instant::now();
         let mut loaded = 0usize;
-        for entry in std::fs::read_dir(dir)?.flatten() {
+        let active = current_generation(dir)?.unwrap_or_else(|| dir.to_owned());
+        for entry in std::fs::read_dir(active)?.flatten() {
             let path = entry.path();
             if path.extension().and_then(|s| s.to_str()) != Some("kvpaged") {
                 continue;
@@ -887,4 +921,30 @@ mod tests {
             }
         }
     }
+}
+
+#[test]
+fn failed_snapshot_keeps_last_complete_generation() {
+    let dir = std::env::temp_dir().join(format!("glimmer-publish-{}-{}",
+        std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+    std::fs::create_dir(&dir).unwrap();
+    let legacy = dir.join("unrelated.kvpaged");
+    std::fs::write(&legacy, "legacy").unwrap();
+    assert!(current_generation(&dir).unwrap().is_none());
+    let save = |dir: &Path| -> Result<()> {
+        std::fs::write(dir.join("radix_00.kvpaged"), "saved")?;
+        Ok(())
+    };
+    publish_generation(&dir, save).unwrap();
+    let old = current_generation(&dir).unwrap().unwrap();
+    assert!(publish_generation(&dir, |stage| {
+        save(stage)?;
+        Err(std::io::Error::from_raw_os_error(28).into())
+    }).is_err());
+    assert_eq!(current_generation(&dir).unwrap().unwrap(), old);
+    assert_eq!(std::fs::read(old.join("radix_00.kvpaged")).unwrap(), b"saved");
+    publish_generation(&dir, save).unwrap();
+    assert!(!old.exists());
+    assert!(legacy.exists());
+    std::fs::remove_dir_all(dir).unwrap();
 }

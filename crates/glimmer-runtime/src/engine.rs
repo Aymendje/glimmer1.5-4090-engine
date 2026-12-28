@@ -1,4 +1,5 @@
 use crate::abl::AblSwitch;
+use crate::zero_entropy::Race;
 use crate::dflash::{
     find_suffix_continuation, graft_suffix_into_tree, suffix_draft_enabled, DFlash2Drafter,
     DraftTree,
@@ -24,7 +25,7 @@ use glimmer_cuda::runtime::{
     rt_batch_top64, rt_exl3_linear, rt_exl3_linear_epilogue, rt_exl3_linear_fused,
     rt_exl3_linear_ks_off, rt_f16_linear, rt_global_attn_q4, rt_global_compact_q4_paged_all_layers,
     rt_global_decode_q4_paged_batched, rt_global_decode_q4_paged_batched_qtiled,
-    rt_global_prefill_q4_paged, rt_global_verify_q4_paged_tree, rt_logit_softcap_argmax,
+    rt_global_prefill_q4_paged, rt_global_verify_q4_paged, rt_global_verify_q4_paged_tree, rt_logit_softcap_argmax,
     rt_postnorm_abl_res_add, rt_postnorm_res_add, rt_q6k_gemm_m16, rt_q6k_linear,
     rt_qk_norm_rope, rt_qk_norm_rope_batched, rt_qk_norm_rope_tree, rt_rmsnorm, rt_sigmoid_mul,
     rt_swa_attn_q8_slot, rt_swa_attn_slot, rt_swa_attn_tree,
@@ -150,6 +151,8 @@ pub struct SampleParams {
     pub top_k: usize,
     pub max_tokens: usize,
     pub seed: u64,
+    /// Absolute index of the next output, or None for the standard sampler.
+    pub ze_position: Option<usize>,
     pub presence_penalty: f32,
     pub frequency_penalty: f32,
     pub repetition_penalty: f32,
@@ -164,6 +167,18 @@ pub struct SampleParams {
 }
 
 impl SampleParams {
+    fn race(&self) -> Option<Race> {
+        if self.temperature <= 0.0 { return None; }
+        Some(Race { seed: self.seed, position: self.ze_position? })
+    }
+
+    fn draw(&self, dist: &[(u32, f32)], rng: &mut u64) -> u32 {
+        match self.race() {
+            Some(race) => race.draw(0, dist),
+            None => sample_from_dist(dist, rng),
+        }
+    }
+
     #[inline]
     pub fn has_penalties(&self) -> bool {
         self.presence_penalty.abs() > 1e-6
@@ -181,6 +196,7 @@ impl Default for SampleParams {
             top_k: 20,
             max_tokens: 256,
             seed: 42,
+            ze_position: None,
             presence_penalty: 0.0,
             frequency_penalty: 0.0,
             repetition_penalty: 1.0,
@@ -205,6 +221,7 @@ pub struct GenerationStats {
     pub dflash_steps: usize,
     pub dflash_drafted: usize,
     pub dflash_accepted: usize,
+    pub dflash_verified: usize,
     pub dflash_draft_ms: f64,
     pub dflash_verify_ms: f64,
     pub dflash_depth_accepts: [u64; 16],
@@ -231,7 +248,7 @@ impl GenerationStats {
     /// Average committed tokens per verify step (accepted drafts + 1 bonus token).
     pub fn dflash_tokens_per_step(&self) -> f64 {
         if self.dflash_steps > 0 {
-            (self.dflash_accepted + self.dflash_steps) as f64 / self.dflash_steps as f64
+            (self.dflash_verified + self.dflash_steps) as f64 / self.dflash_steps as f64
         } else {
             0.0
         }
@@ -285,6 +302,7 @@ struct Workspace {
     ws_top64_tmp: GpuBuf, // 16 x 16 x 64 x 8B (128 KB)
     d_batch_slots: GpuBuf,     // 16 x i32 for continuous batching active SWA slots
     d_batch_pos: GpuBuf,       // 16 x i32 for continuous batching per-seq positions
+    graph_stride: usize,
     d_batch_bt: GpuBuf,        // 16 x (max_ctx / 64) x i32 (1 MiB) for paged Global KV block tables
     // v2.10.0 DDTree tiny metadata buffers (320 bytes total!)
     d_tree_depths: GpuBuf,     // 16 x i32
@@ -350,6 +368,7 @@ impl Workspace {
             ws_top64_tmp: GpuBuf::alloc(16 * 16 * 64 * 8)?,
             d_batch_slots: GpuBuf::alloc(16 * 4)?,
             d_batch_pos: GpuBuf::alloc(16 * 4)?,
+            graph_stride: if feature("GLIMMER_LONG_GRAPHS") { max_pages } else { BATCH_GRAPH_BT_STRIDE },
             d_batch_bt: GpuBuf::alloc(16 * max_pages * 4)?,
             d_tree_depths: GpuBuf::alloc(16 * 4)?,
             d_tree_masks: GpuBuf::alloc(16 * 4)?,
@@ -434,12 +453,16 @@ pub struct GlimmerEngine {
     verify_graph_16: Option<CudaGraphExec>,
     verify_graph_16_abl: Option<CudaGraphExec>,
     /// #1: Bucketed Batched Decode CUDA Graphs keyed by `(bucket_b ∈ {2,4,8,12,16}, abl_on, use_tc_v2, record_taps, use_qtiled_global, use_tree)`.
-    batched_graphs: HashMap<(usize, bool, bool, bool, bool, bool), CudaGraphExec>,
+    batched_graphs: HashMap<(usize, bool, bool, bool, bool, bool, bool), CudaGraphExec>,
     /// #2: Unified Paged DFlash 2 M=16 Verify CUDA Graphs keyed by `(swa_slot, abl_on, use_tree)`.
     verify_paged_graphs: HashMap<(usize, bool, bool), CudaGraphExec>,
     /// #5 (v2.2.0): Resident GPU block-table mirror for zero-copy batched decode (0 bytes H2D on 98.4% of steps!).
     resident_bt_cache: Vec<Vec<i32>>,
     resident_bt_valid: bool,
+    solo_resident: bool,
+    greedy_argmax: bool,
+    split_prefill: bool,
+    verify_timer: Option<(CudaEvent, CudaEvent)>,
     /// v2.13.0 (Perf #4a): Static device pointer tables for fused 2-launch 52-layer KV compaction (1 KiB VRAM!).
     d_swa_k_ptrs: Option<GpuBuf>,
     d_swa_v_ptrs: Option<GpuBuf>,
@@ -447,6 +470,10 @@ pub struct GlimmerEngine {
     d_glob_ksc_ptrs: GpuBuf,
     d_glob_vqs_ptrs: GpuBuf,
     d_glob_vsc_ptrs: GpuBuf,
+}
+
+fn feature(name: &str) -> bool {
+    std::env::var(name).is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
 }
 
 const BATCH_GRAPH_BT_STRIDE: usize = 2048; // 2048 * 64 = 131,072 tokens/seq inside batched graphs
@@ -626,6 +653,12 @@ impl GlimmerEngine {
             verify_paged_graphs: HashMap::new(),
             resident_bt_cache: vec![Vec::new(); 16],
             resident_bt_valid: false,
+            solo_resident: feature("GLIMMER_SOLO_RESIDENT"),
+            greedy_argmax: feature("GLIMMER_GREEDY_ARGMAX"),
+            split_prefill: feature("GLIMMER_SPLIT_PREFILL"),
+            verify_timer: if feature("GLIMMER_PROFILE_VERIFY") {
+                Some((CudaEvent::timing()?, CudaEvent::timing()?))
+            } else { None },
             d_swa_k_ptrs,
             d_swa_v_ptrs,
             d_glob_kqs_ptrs,
@@ -633,6 +666,15 @@ impl GlimmerEngine {
             d_glob_vqs_ptrs,
             d_glob_vsc_ptrs,
         })
+    }
+
+    /// Compare the same loaded weights against a baseline in the parity harness.
+    /// The table stride stays fixed. Reference runs also disable graph replay.
+    pub fn set_decode_experiments(&mut self, enabled: bool) {
+        self.solo_resident = enabled && feature("GLIMMER_SOLO_RESIDENT");
+        self.greedy_argmax = enabled && feature("GLIMMER_GREEDY_ARGMAX");
+        self.split_prefill = enabled && feature("GLIMMER_SPLIT_PREFILL");
+        self.resident_bt_valid = false;
     }
 
     /// Allow saving and restoring cache snapshots, which are tied to the exact weights, tokenizer and
@@ -1860,73 +1902,76 @@ impl GlimmerEngine {
         Ok(chunks)
     }
 
-    /// Encode already-extracted/rasterized hybrid PDF pages (`PdfPageRaw`, produced off the GPU
-    /// scheduler thread by `spawn_pdf_hybrid_pipeline`) through the 50L ViT + doc/page LRU cache,
-    /// checking `cancel` between pages so disconnected clients release the GPU immediately!
-    pub fn encode_pdf_raw_pages(
-        &mut self,
-        pdf_hash: u128,
-        max_pages: usize,
-        dpi: u32,
-        raw_pages: Vec<PdfPageRaw>,
-        ctl: &MediaControl,
-    ) -> Result<Vec<PdfPageContent>> {
+    fn pdf_key(&self, pdf_hash: u128, max_pages: usize, dpi: u32) -> PdfDocCacheKey {
         let max_toks = self
             .vision
             .as_ref()
             .map(|v| v.image_max_tokens as u32)
             .unwrap_or(4096);
-        let doc_key = PdfDocCacheKey {
+        PdfDocCacheKey {
             pdf_hash,
             max_pages: max_pages as u32,
             dpi,
             max_toks,
-        };
-        if let Some(hit) = self.pdf_doc_cache_get(doc_key) {
-            eprintln!(
-                "[glimmer-vision] Cache HIT full PDF ({} pages, 0.0 ms pdftoppm+ViT)",
-                hit.len()
-            );
-            return Ok(hit);
         }
-        let mut pages = Vec::with_capacity(raw_pages.len());
-        for item in raw_pages {
-            ctl.checkpoint()?;
-            match item {
-                PdfPageRaw::DigitalText { page, text } => {
-                    pages.push(PdfPageContent::DigitalText { page, text });
-                }
-                PdfPageRaw::RasterRgb { page, rgb, w, h, hash } => {
-                    ensure!(self.vision.is_some(), "mmproj vision encoder not loaded for scanned PDF page {page}");
-                    let key = VisionCacheKey {
-                        content_hash: compute_media_identity(
-                            false, 0, hash_bytes_128(&rgb), w, h, 0, 0, max_toks as usize, 0,
-                        ),
-                        is_video: false,
-                        param0: max_toks,
-                        param1: (w & 0xFFFF) | ((dpi & 0xFFFF) << 16),
-                    };
-                    let chunk = if let Some(mut hit) = self.vision_cache_get(key) {
-                        let c = hit.remove(0);
-                        eprintln!(
-                            "[glimmer-vision] Cache HIT PDF page {page} ({} tokens, 0.0 ms encode)",
-                            c.n_tokens
-                        );
-                        c
-                    } else {
-                        let vis = self.vision.as_ref().unwrap();
-                        let c = vis.encode_rgb_image(
-                            &rgb, w, h, hash, &self.stream, &self.cublas, &self.ws.ws_wtmp,
-                        )?;
-                        self.vision_cache_put(key, vec![c.clone()]);
-                        c
-                    };
-                    pages.push(PdfPageContent::EncodedImage { page, chunk });
-                }
+    }
+
+    pub fn cached_pdf(&mut self, hash: u128, max: usize, dpi: u32) -> Option<Vec<PdfPageContent>> {
+        self.pdf_doc_cache_get(self.pdf_key(hash, max, dpi))
+    }
+
+    pub fn cache_complete_pdf(&mut self, hash: u128, max: usize, dpi: u32, pages: Vec<PdfPageContent>) {
+        self.pdf_doc_cache_put(self.pdf_key(hash, max, dpi), pages);
+    }
+
+    // The blocking ingest worker submits one raster at a time. No raw document lives on the GPU queue.
+    pub fn encode_pdf_page(&mut self, item: PdfPageRaw, dpi: u32) -> Result<PdfPageContent> {
+        let max_toks = self.pdf_key(0, 0, dpi).max_toks;
+        match item {
+            PdfPageRaw::DigitalText { page, text } => {
+                Ok(PdfPageContent::DigitalText { page, text })
+            }
+            PdfPageRaw::RasterRgb { page, rgb, w, h, hash } => {
+                ensure!(self.vision.is_some(), "mmproj vision encoder not loaded for scanned PDF page {page}");
+                let key = VisionCacheKey {
+                    content_hash: compute_media_identity(
+                        false, 0, hash_bytes_128(&rgb), w, h, 0, 0, max_toks as usize, 0,
+                    ),
+                    is_video: false,
+                    param0: max_toks,
+                    param1: (w & 0xFFFF) | ((dpi & 0xFFFF) << 16),
+                };
+                let chunk = if let Some(mut hit) = self.vision_cache_get(key) {
+                    let c = hit.remove(0);
+                    eprintln!(
+                        "[glimmer-vision] Cache HIT PDF page {page} ({} tokens, 0.0 ms encode)",
+                        c.n_tokens
+                    );
+                    c
+                } else {
+                    let vis = self.vision.as_ref().unwrap();
+                    let c = vis.encode_rgb_image(
+                        &rgb, w, h, hash, &self.stream, &self.cublas, &self.ws.ws_wtmp,
+                    )?;
+                    self.vision_cache_put(key, vec![c.clone()]);
+                    c
+                };
+                Ok(PdfPageContent::EncodedImage { page, chunk })
             }
         }
+    }
+
+    pub fn encode_pdf_raw_pages(
+        &mut self, hash: u128, max: usize, dpi: u32, raw: Vec<PdfPageRaw>, ctl: &MediaControl,
+    ) -> Result<Vec<PdfPageContent>> {
+        if let Some(hit) = self.cached_pdf(hash, max, dpi) { return Ok(hit); }
+        let mut pages = Vec::with_capacity(raw.len());
+        for item in raw {
+            ctl.checkpoint()?;
+            pages.push(self.encode_pdf_page(item, dpi)?);
+        }
         ensure!(!pages.is_empty(), "PDF yielded 0 pages");
-        self.pdf_doc_cache_put(doc_key, pages.clone());
+        self.cache_complete_pdf(hash, max, dpi, pages.clone());
         Ok(pages)
     }
 
@@ -2205,7 +2250,7 @@ impl GlimmerEngine {
                 params.min_p,
                 params.top_p,
             );
-            return Ok(sample_from_dist(&probs, rng_state));
+            return Ok(params.draw(&probs, rng_state));
         }
 
         self.ws.logits.copy_to_f32(&mut self.host_logits_buf, &self.stream)?;
@@ -2231,6 +2276,51 @@ impl GlimmerEngine {
     // Unified Paged Mode: Continuous Batching (1..=16) + Paged DFlash 2 (B = 1..=4)
     // -------------------------------------------------------------------------
 
+    // Profiling deliberately waits for compaction and tap injection. Normal serving stays asynchronous.
+    fn start_verify(&self) -> Result<Instant> {
+        if let Some((begin, _)) = &self.verify_timer { begin.record(&self.stream)?; }
+        Ok(Instant::now())
+    }
+
+    fn verify_ms(&self, start: Instant) -> Result<f64> {
+        if let Some((begin, end)) = &self.verify_timer {
+            end.record(&self.stream)?;
+            return begin.elapsed_ms(end);
+        }
+        Ok(start.elapsed().as_secs_f64() * 1000.0)
+    }
+
+    // Graph stride is fixed at engine creation. Eager packed uploads invalidate every row.
+    fn upload_resident_table(&mut self, row: usize, bt: &[i32]) -> Result<()> {
+        ensure!(bt.len() <= self.ws.graph_stride && row < 16, "invalid resident block table");
+        if !self.resident_bt_valid {
+            for c in &mut self.resident_bt_cache { c.clear(); }
+            self.resident_bt_valid = true;
+        }
+        let old = &mut self.resident_bt_cache[row];
+        if old.as_slice() == bt { return Ok(()); }
+        let start = if bt.starts_with(old) { old.len() } else { 0 };
+        let changed = &bt[start..];
+        let bytes = unsafe { std::slice::from_raw_parts(changed.as_ptr().cast::<u8>(), std::mem::size_of_val(changed)) };
+        let offset = (row * self.ws.graph_stride + start) * 4;
+        if let Err(e) = self.ws.d_batch_bt.copy_from_host_at(offset, bytes, &self.stream) {
+            self.resident_bt_valid = false;
+            return Err(e);
+        }
+        old.truncate(start);
+        old.extend_from_slice(changed);
+        Ok(())
+    }
+
+    fn upload_solo_table(&mut self, bt: &[i32]) -> Result<()> {
+        if self.solo_resident && bt.len() <= self.ws.graph_stride {
+            return self.upload_resident_table(0, bt);
+        }
+        self.resident_bt_valid = false;
+        let bytes = unsafe { std::slice::from_raw_parts(bt.as_ptr().cast::<u8>(), std::mem::size_of_val(bt)) };
+        self.ws.d_batch_bt.copy_from_host(bytes, &self.stream)
+    }
+
     /// Prefill one chunk (`1..=ubatch` tokens) of a single sequence into its assigned `swa_slot`
     /// and Paged Global KV `block_table` starting at `start_pos`!
     /// When `record_taps = true`, taps the 5 DFlash 2 layers and injects them into `df_slot` (0..4)!
@@ -2254,9 +2344,7 @@ impl GlimmerEngine {
         ensure_reserved(block_table, start_pos, m, self.kv.max_ctx)?;
 
         self.upload_embeddings(chunk_tokens, vision_map, m)?;
-        self.resident_bt_valid = false;
-        let bt_bytes = unsafe { std::slice::from_raw_parts(block_table.as_ptr() as *const u8, block_table.len() * 4) };
-        self.ws.d_batch_bt.copy_from_host(bt_bytes, &self.stream)?;
+        self.upload_solo_table(block_table)?;
 
         let hp = &self.weights.hparams;
         let d_model = hp.d_model;
@@ -2294,6 +2382,14 @@ impl GlimmerEngine {
                 )?;
                 match &self.kv.layers[il] {
                     LayerKv::Swa(s) => self.dispatch_swa_single(s, swa_slot, start_pos as i32, None, m_i32),
+                    LayerKv::Global(g) if self.split_prefill && start_pos >= 8192 && (17..=128).contains(&m) => {
+                        rt_global_verify_q4_paged(
+                            &self.stream, &self.ws.q, &self.ws.k, &self.ws.v,
+                            &g.k_qs, &g.k_sc, &g.v_qs, &g.v_sc, &self.ws.d_batch_bt,
+                            &self.ws.part_o, &self.ws.part_m, &self.ws.part_l, &self.ws.attn_out,
+                            start_pos as i32, None, m_i32, self.kv.max_ctx as i32,
+                        )
+                    }
                     LayerKv::Global(g) => rt_global_prefill_q4_paged(
                         &self.stream, &self.ws.q, &self.ws.k, &self.ws.v,
                         &g.k_qs, &g.k_sc, &g.v_qs, &g.v_sc,
@@ -2493,6 +2589,7 @@ impl GlimmerEngine {
                 self.opts.dflash_min_p,
                 self.opts.use_cuda_graphs,
                 params.temperature,
+                params.race(),
             )?;
             // Research 6.2 (Graft / Hybrid Verified Decoding): text copied from the prompt or the reply so
             // far replaces the drafter's weakest proposals. Everything is verified by the target model.
@@ -2504,16 +2601,14 @@ impl GlimmerEngine {
             }
             let draft_ms = t_dr.elapsed().as_secs_f64() * 1000.0;
 
-            let t_vf = Instant::now();
+            let t_vf = self.start_verify()?;
             let m = tree.nodes.len();
             ensure_reserved(block_table, pos, m, self.kv.max_ctx)?;
             let batch: Vec<u32> = tree.nodes.iter().map(|n| n.token).collect();
             self.upload_embeddings(&batch, None, m)?;
-            self.resident_bt_valid = false;
-            let bt_bytes = unsafe { std::slice::from_raw_parts(block_table.as_ptr() as *const u8, block_table.len() * 4) };
+            self.upload_solo_table(block_table)?;
             let dep_bytes = unsafe { std::slice::from_raw_parts(tree.depths.as_ptr() as *const u8, 16 * 4) };
             let msk_bytes = unsafe { std::slice::from_raw_parts(tree.masks.as_ptr() as *const u8, 16 * 4) };
-            self.ws.d_batch_bt.copy_from_host(bt_bytes, &self.stream)?;
             self.ws.d_tree_depths.copy_from_host(dep_bytes, &self.stream)?;
             self.ws.d_tree_masks.copy_from_host(msk_bytes, &self.stream)?;
 
@@ -2640,7 +2735,7 @@ impl GlimmerEngine {
             if let Some(ref mut df) = self.dflash {
                 df.inject_taps_slot(df_slot, &self.stream, &self.cublas, pos, n_commit, &self.ws.ws_wtmp, use_cg)?;
             }
-            let verify_ms = t_vf.elapsed().as_secs_f64() * 1000.0;
+            let verify_ms = self.verify_ms(t_vf)?;
 
             let mut emitted_logprobs = Vec::with_capacity(n_commit);
             for (step, &tok) in emitted_tokens.iter().enumerate() {
@@ -2695,7 +2790,7 @@ impl GlimmerEngine {
         };
         let draft_ms = t_dr.elapsed().as_secs_f64() * 1000.0;
 
-        let t_vf = Instant::now();
+        let t_vf = self.start_verify()?;
         let mut batch = Vec::with_capacity(16);
         batch.push(next_tok);
         for p in &proposals {
@@ -2705,9 +2800,7 @@ impl GlimmerEngine {
         ensure_reserved(block_table, pos, m, self.kv.max_ctx)?;
 
         self.upload_embeddings(&batch, None, m)?;
-        self.resident_bt_valid = false;
-        let bt_bytes = unsafe { std::slice::from_raw_parts(block_table.as_ptr() as *const u8, block_table.len() * 4) };
-        self.ws.d_batch_bt.copy_from_host(bt_bytes, &self.stream)?;
+        self.upload_solo_table(block_table)?;
 
         if self.opts.use_cuda_graphs && m == 16 {
             let pos_i32 = pos as i32;
@@ -2795,7 +2888,7 @@ impl GlimmerEngine {
         if let Some(ref mut df) = self.dflash {
             df.inject_taps_slot(df_slot, &self.stream, &self.cublas, pos, n_commit, &self.ws.ws_wtmp, use_cg)?;
         }
-        let verify_ms = t_vf.elapsed().as_secs_f64() * 1000.0;
+        let verify_ms = self.verify_ms(t_vf)?;
 
         let mut emitted_tokens = Vec::with_capacity(n_commit);
         let mut emitted_logprobs = Vec::with_capacity(n_commit);
@@ -2895,11 +2988,12 @@ impl GlimmerEngine {
                     self.opts.dflash_min_p,
                     self.opts.use_cuda_graphs,
                     &temps,
+                    &params_list.iter().map(|p| p.race()).collect::<Vec<_>>(),
                 )?
             };
             let draft_ms_per = (t_dr.elapsed().as_secs_f64() * 1000.0) / (b as f64);
 
-            let t_vf = Instant::now();
+            let t_vf = self.start_verify()?;
             let mut row_offsets = Vec::with_capacity(b);
             let mut seq_lens = Vec::with_capacity(b);
             let mut pad_slots = [-1i32; 16];
@@ -2935,9 +3029,9 @@ impl GlimmerEngine {
             }
 
             let (tile_starts, tile_counts, _) = pack_batch_qtiles(&seq_lens);
-            let use_graph = self.opts.use_cuda_graphs && max_bt_len <= BATCH_GRAPH_BT_STRIDE;
+            let use_graph = self.opts.use_cuda_graphs && max_bt_len <= self.ws.graph_stride;
             let launch_b = if use_graph { 16 } else { total_rows };
-            let bt_stride = if use_graph { BATCH_GRAPH_BT_STRIDE } else { max_bt_len };
+            let bt_stride = if use_graph { self.ws.graph_stride } else { max_bt_len };
             self.upload_embeddings(&row_tokens, None, launch_b)?;
             let slot_bytes = unsafe { std::slice::from_raw_parts(pad_slots.as_ptr() as *const u8, launch_b * 4) };
             let pos_bytes = unsafe { std::slice::from_raw_parts(pad_pos.as_ptr() as *const u8, launch_b * 4) };
@@ -2955,31 +3049,14 @@ impl GlimmerEngine {
             self.ws.d_tile_row_count.copy_from_host(tcnt_bytes, &self.stream)?;
 
             if use_graph {
-                if !self.resident_bt_valid {
-                    for c in &mut self.resident_bt_cache { c.clear(); }
-                    self.resident_bt_valid = true;
-                }
                 for (r, bt) in row_bts.iter().enumerate() {
-                    let cached = &mut self.resident_bt_cache[r];
-                    if cached.as_slice() == *bt { continue; }
-                    let row_byte_off = r * BATCH_GRAPH_BT_STRIDE * 4;
-                    if bt.len() == cached.len() + 1 && bt[..cached.len()] == cached[..] {
-                        let last_pid = *bt.last().unwrap();
-                        let off = row_byte_off + cached.len() * 4;
-                        self.ws.d_batch_bt.copy_from_host_at(off, &last_pid.to_le_bytes(), &self.stream)?;
-                        cached.push(last_pid);
-                    } else {
-                        let bytes = unsafe { std::slice::from_raw_parts(bt.as_ptr() as *const u8, bt.len() * 4) };
-                        self.ws.d_batch_bt.copy_from_host_at(row_byte_off, bytes, &self.stream)?;
-                        cached.clear();
-                        cached.extend_from_slice(bt);
-                    }
+                    self.upload_resident_table(r, bt)?;
                 }
-                let key = (16, abl_on, false, true, true, true);
+                let key = (16, abl_on, false, true, true, true, false);
                 if !self.batched_graphs.contains_key(&key) {
                     self.stream.sync()?;
                     let exec = CudaGraphExec::capture(&self.stream, || {
-                        self.record_batched_decode_forward(16, BATCH_GRAPH_BT_STRIDE, abl_on, false, true, true, true)
+                        self.record_batched_decode_forward(16, self.ws.graph_stride, abl_on, false, true, true, true, false)
                     })?;
                     self.batched_graphs.insert(key, exec);
                 }
@@ -2992,7 +3069,7 @@ impl GlimmerEngine {
                 }
                 let bt_bytes = unsafe { std::slice::from_raw_parts(flat_bt.as_ptr() as *const u8, flat_bt.len() * 4) };
                 self.ws.d_batch_bt.copy_from_host(bt_bytes, &self.stream)?;
-                self.record_batched_decode_forward(total_rows, max_bt_len, abl_on, false, true, true, true)?;
+                self.record_batched_decode_forward(total_rows, max_bt_len, abl_on, false, true, true, true, false)?;
             }
 
             // Copy lightweight GPU Top-64 (<= 8 KiB) for all rows, and ONLY copy full pinned logits for
@@ -3065,7 +3142,7 @@ impl GlimmerEngine {
                     &inj_df_slots, &inj_positions, &self.stream, &self.cublas, &self.ws.ws_wtmp, use_cg,
                 )?;
             }
-            let verify_ms_per = (t_vf.elapsed().as_secs_f64() * 1000.0) / (b as f64);
+            let verify_ms_per = (self.verify_ms(t_vf)?) / (b as f64);
             for o in &mut outcomes { o.verify_ms = verify_ms_per; }
             return Ok(outcomes);
         }
@@ -3099,7 +3176,7 @@ impl GlimmerEngine {
         let draft_ms_per = (t_dr.elapsed().as_secs_f64() * 1000.0) / (b as f64);
 
         // 2. Pack all `total_rows <= 16` into one M=16 batched causal forward pass with tap recording!
-        let t_vf = Instant::now();
+        let t_vf = self.start_verify()?;
         let mut row_offsets = Vec::with_capacity(b);
         let mut row_lens = Vec::with_capacity(b);
         let mut pad_slots = [-1i32; 16];
@@ -3130,7 +3207,7 @@ impl GlimmerEngine {
         }
 
         let (tile_starts, tile_counts, _) = pack_batch_qtiles(&row_lens);
-        let use_graph = self.opts.use_cuda_graphs && max_bt_len <= BATCH_GRAPH_BT_STRIDE;
+        let use_graph = self.opts.use_cuda_graphs && max_bt_len <= self.ws.graph_stride;
         let launch_b = if use_graph { 16 } else { total_rows };
         self.upload_embeddings(&row_tokens, None, launch_b)?;
         let slot_bytes = unsafe { std::slice::from_raw_parts(pad_slots.as_ptr() as *const u8, launch_b * 4) };
@@ -3143,35 +3220,14 @@ impl GlimmerEngine {
         self.ws.d_tile_row_count.copy_from_host(tcnt_bytes, &self.stream)?;
 
         if use_graph {
-            if !self.resident_bt_valid {
-                for c in &mut self.resident_bt_cache {
-                    c.clear();
-                }
-                self.resident_bt_valid = true;
-            }
             for (r, bt) in row_bts.iter().enumerate() {
-                let cached = &mut self.resident_bt_cache[r];
-                if cached.as_slice() == *bt {
-                    continue;
-                }
-                let row_byte_off = r * BATCH_GRAPH_BT_STRIDE * 4;
-                if bt.len() == cached.len() + 1 && bt[..cached.len()] == cached[..] {
-                    let last_pid = *bt.last().unwrap();
-                    let off = row_byte_off + cached.len() * 4;
-                    self.ws.d_batch_bt.copy_from_host_at(off, &last_pid.to_le_bytes(), &self.stream)?;
-                    cached.push(last_pid);
-                } else {
-                    let bytes = unsafe { std::slice::from_raw_parts(bt.as_ptr() as *const u8, bt.len() * 4) };
-                    self.ws.d_batch_bt.copy_from_host_at(row_byte_off, bytes, &self.stream)?;
-                    cached.clear();
-                    cached.extend_from_slice(bt);
-                }
+                self.upload_resident_table(r, bt)?;
             }
-            let key = (16, abl_on, false, true, true, false);
+            let key = (16, abl_on, false, true, true, false, false);
             if !self.batched_graphs.contains_key(&key) {
                 self.stream.sync()?;
                 let exec = CudaGraphExec::capture(&self.stream, || {
-                    self.record_batched_decode_forward(16, BATCH_GRAPH_BT_STRIDE, abl_on, false, true, true, false)
+                    self.record_batched_decode_forward(16, self.ws.graph_stride, abl_on, false, true, true, false, false)
                 })?;
                 self.batched_graphs.insert(key, exec);
             }
@@ -3184,7 +3240,7 @@ impl GlimmerEngine {
             }
             let bt_bytes = unsafe { std::slice::from_raw_parts(flat_bt.as_ptr() as *const u8, flat_bt.len() * 4) };
             self.ws.d_batch_bt.copy_from_host(bt_bytes, &self.stream)?;
-            self.record_batched_decode_forward(total_rows, max_bt_len, abl_on, false, true, true, false)?;
+            self.record_batched_decode_forward(total_rows, max_bt_len, abl_on, false, true, true, false, false)?;
         }
 
         // 3. Read back lightweight Top-64 for fast sequences, and full pinned logits ONLY for sequences needing them!
@@ -3270,7 +3326,7 @@ impl GlimmerEngine {
                 use_cg,
             )?;
         }
-        let verify_ms_per = (t_vf.elapsed().as_secs_f64() * 1000.0) / (b as f64);
+        let verify_ms_per = (self.verify_ms(t_vf)?) / (b as f64);
         for o in &mut outcomes {
             o.verify_ms = verify_ms_per;
         }
@@ -3346,7 +3402,7 @@ impl GlimmerEngine {
                         g,
                         &self.tokenizer,
                     );
-                    let (tok, next_child) = verify_tree_step_stochastic(&p_dist, tree, cur, rng_state);
+                    let (tok, next_child) = verify_tree_step_stochastic(&p_dist, tree, cur, params.race(), rng_state);
                     emitted.push(tok);
                     if let Some(ref mut gm) = tmp_guard {
                         gm.commit_token(tok, &self.tokenizer);
@@ -3377,7 +3433,7 @@ impl GlimmerEngine {
                     params.min_p,
                     params.top_p,
                 );
-                let (tok, next_child) = verify_tree_step_stochastic(&p_dist, tree, cur, rng_state);
+                let (tok, next_child) = verify_tree_step_stochastic(&p_dist, tree, cur, params.race(), rng_state);
                 emitted.push(tok);
                 if let Some(ref mut gm) = tmp_guard {
                     gm.commit_token(tok, &self.tokenizer);
@@ -3423,98 +3479,35 @@ impl GlimmerEngine {
             bail!("a draft of {m} rows accepted a token it did not propose");
         }
 
-        // Fast GPU top-64 path with lazy 1-row pinned fallback if an inactive guard activates mid-step!
-        let mut tmp_guard = guards.filter(|g| g.has_any()).cloned();
-        let mut accept = 0usize;
-        let mut chosen = 0u32;
+        let mut guard = guards.filter(|g| g.has_any()).cloned();
         for i in 0..m {
             let r = row_off + i;
-            let masking_now = tmp_guard.as_ref().is_some_and(|g| g.is_masking_active());
-            if masking_now {
+            let masked = guard.as_ref().filter(|g| g.is_masking_active());
+            let row = if masked.is_some() {
                 self.fetch_logits_m16_rows(r, 1)?;
-                let g = tmp_guard.as_ref().unwrap();
-                let row = &self.host_logits_m16_slice()[r * vocab..(r + 1) * vocab];
-                if params.temperature <= 0.0 {
-                    let tid = pick_best_guarded_token(row, g, &self.tokenizer);
-                    chosen = tid;
-                    if let Some(ref mut gm) = tmp_guard {
-                        gm.commit_token(tid, &self.tokenizer);
-                    }
-                    if i < proposals.len() && tid == proposals[i].token {
-                        accept += 1;
-                    } else {
-                        break;
-                    }
-                } else {
-                    let p_dist = build_target_dist_guarded(
-                        row,
-                        params.temperature,
-                        params.top_k,
-                        params.min_p,
-                        params.top_p,
-                        g,
-                        &self.tokenizer,
-                    );
-                    if i < proposals.len() {
-                        let prop = &proposals[i];
-                        let d_tok = prop.token;
-                        let p_d = p_dist.iter().find(|(id, _)| *id == d_tok).map(|(_, p)| *p).unwrap_or(0.0);
-                        let q_d = prop.q_prob(d_tok);
-                        let accept_prob = if q_d > 0.0 { (p_d / q_d).min(1.0) } else { 0.0 };
-                        if (xorshift64(rng_state) as f32) < accept_prob {
-                            accept += 1;
-                            if let Some(ref mut gm) = tmp_guard {
-                                gm.commit_token(d_tok, &self.tokenizer);
-                            }
-                            continue;
-                        }
-                        chosen = sample_residual_dist(&p_dist, prop, rng_state);
-                        break;
-                    } else {
-                        chosen = sample_from_dist(&p_dist, rng_state);
-                    }
-                }
-            } else if params.temperature <= 0.0 {
-                let tid = self.host_top64_ids[r * 64];
-                chosen = tid;
-                if let Some(ref mut gm) = tmp_guard {
-                    gm.commit_token(tid, &self.tokenizer);
-                }
-                if i < proposals.len() && tid == proposals[i].token {
-                    accept += 1;
-                } else {
-                    break;
-                }
+                Some(&self.host_logits_m16_slice()[r * vocab..(r + 1) * vocab])
+            } else { None };
+            let (tid, accepted) = if params.temperature <= 0.0 {
+                let tid = match row.zip(masked) {
+                    Some((row, gd)) => pick_best_guarded_token(row, gd, &self.tokenizer),
+                    None => self.host_top64_ids[r * 64],
+                };
+                (tid, proposals.get(i).is_some_and(|p| p.token == tid))
             } else {
-                let p_dist = build_target_dist_from_topk(
-                    &self.host_top64_ids[r * 64..(r + 1) * 64],
-                    &self.host_top64_vals[r * 64..(r + 1) * 64],
-                    params.temperature,
-                    params.top_k,
-                    params.min_p,
-                    params.top_p,
-                );
-                if i < proposals.len() {
-                    let prop = &proposals[i];
-                    let d_tok = prop.token;
-                    let p_d = p_dist.iter().find(|(id, _)| *id == d_tok).map(|(_, p)| *p).unwrap_or(0.0);
-                    let q_d = prop.q_prob(d_tok);
-                    let accept_prob = if q_d > 0.0 { (p_d / q_d).min(1.0) } else { 0.0 };
-                    if (xorshift64(rng_state) as f32) < accept_prob {
-                        accept += 1;
-                        if let Some(ref mut gm) = tmp_guard {
-                            gm.commit_token(d_tok, &self.tokenizer);
-                        }
-                        continue;
-                    }
-                    chosen = sample_residual_dist(&p_dist, prop, rng_state);
-                    break;
-                } else {
-                    chosen = sample_from_dist(&p_dist, rng_state);
-                }
-            }
+                let dist = match row.zip(masked) {
+                    Some((row, gd)) => build_target_dist_guarded(row, params.temperature, params.top_k,
+                        params.min_p, params.top_p, gd, &self.tokenizer),
+                    None => build_target_dist_from_topk(
+                        &self.host_top64_ids[r * 64..(r + 1) * 64],
+                        &self.host_top64_vals[r * 64..(r + 1) * 64],
+                        params.temperature, params.top_k, params.min_p, params.top_p),
+                };
+                verify_proposal(&dist, proposals.get(i), params.race(), i, rng_state)
+            };
+            if !accepted { return Ok((i, tid)); }
+            if let Some(gd) = &mut guard { gd.commit_token(tid, &self.tokenizer); }
         }
-        Ok((accept, chosen))
+        bail!("linear draft missing its final bonus row")
     }
 
     /// Sample one token from `ws.logits` after a paged prefill finishes (supports penalties, min_p, logit_bias, JSON & Tool FSM, and exact full-vocab logprobs!).
@@ -3559,6 +3552,7 @@ impl GlimmerEngine {
         record_taps: bool,
         use_qtiled_global: bool,
         use_tree: bool,
+        argmax_only: bool,
     ) -> Result<()> {
         let hp = &self.weights.hparams;
         let d_i32 = hp.d_model as i32;
@@ -3653,6 +3647,13 @@ impl GlimmerEngine {
             }
             _ => self.run_linear(&self.weights.output_head, &self.ws.verify_hids, &self.ws.logits_m16, b_i32, false)?,
         }
+        if argmax_only {
+            return rt_batch_softcap_argmax(
+                &self.stream, &self.ws.logits_m16, b_i32, vocab as i32,
+                hp.logit_scale, hp.logit_softcap, true,
+                Some(&self.ws.d_argmax_m16), Some(&self.ws.ws_top64_tmp),
+            );
+        }
         // Fused scale + tanh softcap + Top-64 in ONE single coalesced GDDR6X read pass!
         rt_batch_softcap_top64(
             &self.stream, &self.ws.logits_m16, b_i32, vocab as i32,
@@ -3696,7 +3697,7 @@ impl GlimmerEngine {
             && self.opts.use_dflash
             && dflash_tap_slots.is_some_and(|s| s.iter().any(|&id| id >= 0));
         let max_bt_len = block_tables.iter().map(|t| t.len()).max().unwrap_or(1).max(1);
-        let graph_bucket = if self.opts.use_cuda_graphs && max_bt_len <= BATCH_GRAPH_BT_STRIDE {
+        let graph_bucket = if self.opts.use_cuda_graphs && max_bt_len <= self.ws.graph_stride {
             batch_graph_bucket(b)
         } else {
             None
@@ -3715,33 +3716,12 @@ impl GlimmerEngine {
         self.ws.d_batch_slots.copy_from_host(slot_bytes, &self.stream)?;
         self.ws.d_batch_pos.copy_from_host(pos_bytes, &self.stream)?;
 
-        let bt_stride = if graph_bucket.is_some() { BATCH_GRAPH_BT_STRIDE } else { max_bt_len };
+        let bt_stride = if graph_bucket.is_some() { self.ws.graph_stride } else { max_bt_len };
         if graph_bucket.is_some() {
             // Incremental resident GPU block table update: 0 bytes H2D on 98.4% of decode steps,
             // 4 bytes H2D when a sequence crosses a 64-token page boundary!
-            if !self.resident_bt_valid {
-                for c in &mut self.resident_bt_cache {
-                    c.clear();
-                }
-                self.resident_bt_valid = true;
-            }
-            for (i, bt) in block_tables.iter().enumerate() {
-                let cached = &mut self.resident_bt_cache[i];
-                if cached.as_slice() == *bt {
-                    continue;
-                }
-                let row_byte_off = i * BATCH_GRAPH_BT_STRIDE * 4;
-                if bt.len() == cached.len() + 1 && bt[..cached.len()] == cached[..] {
-                    let last_pid = *bt.last().unwrap();
-                    let off = row_byte_off + cached.len() * 4;
-                    self.ws.d_batch_bt.copy_from_host_at(off, &last_pid.to_le_bytes(), &self.stream)?;
-                    cached.push(last_pid);
-                } else {
-                    let bytes = unsafe { std::slice::from_raw_parts(bt.as_ptr() as *const u8, bt.len() * 4) };
-                    self.ws.d_batch_bt.copy_from_host_at(row_byte_off, bytes, &self.stream)?;
-                    cached.clear();
-                    cached.extend_from_slice(bt);
-                }
+            for (r, bt) in block_tables.iter().enumerate() {
+                self.upload_resident_table(r, bt)?;
             }
         } else {
             self.resident_bt_valid = false;
@@ -3753,21 +3733,25 @@ impl GlimmerEngine {
             self.ws.d_batch_bt.copy_from_host(bt_bytes, &self.stream)?;
         }
 
+        let argmax_only = self.greedy_argmax && (0..b).all(|i| {
+            let p = &params_list[i];
+            p.temperature <= 0.0 && !needs_full_host_logits_multi(p, guards_list[i], logit_biases[i])
+        });
         // 2. Launch captured Bucketed Batched Decode CUDA Graph OR eager fallback!
         if let Some(bucket) = graph_bucket {
-            let key = (bucket, abl_on, use_tc_v2, record_taps, false, false);
+            let key = (bucket, abl_on, use_tc_v2, record_taps, false, false, argmax_only);
             if !self.batched_graphs.contains_key(&key) {
                 self.stream.sync()?;
                 let exec = CudaGraphExec::capture(&self.stream, || {
                     self.record_batched_decode_forward(
-                        bucket, BATCH_GRAPH_BT_STRIDE, abl_on, use_tc_v2, record_taps, false, false,
+                        bucket, self.ws.graph_stride, abl_on, use_tc_v2, record_taps, false, false, argmax_only,
                     )
                 })?;
                 self.batched_graphs.insert(key, exec);
             }
             self.batched_graphs.get(&key).unwrap().launch(&self.stream)?;
         } else {
-            self.record_batched_decode_forward(b, bt_stride, abl_on, use_tc_v2, record_taps, false, false)?;
+            self.record_batched_decode_forward(b, bt_stride, abl_on, use_tc_v2, record_taps, false, false, argmax_only)?;
         }
 
         // Feed recorded residual taps into owned DFlash 2 slots BEFORE sync so drafter context stays 100% live!
@@ -3793,6 +3777,15 @@ impl GlimmerEngine {
                     )?;
                 }
             }
+        }
+
+        if argmax_only {
+            let mut ids = [0u8; 64];
+            self.ws.d_argmax_m16.copy_to_host(&mut ids[..b * 4], &self.stream)?;
+            self.stream.sync()?;
+            return Ok(ids[..b * 4].chunks_exact(4).map(|id| {
+                (self.weights.perm_to_vocab(u32::from_le_bytes(id.try_into().unwrap())), None)
+            }).collect());
         }
 
         // 3. Copy ONLY real rows `0..b` Top-64 IDs & values back to host (b * 512 B)!
@@ -3845,7 +3838,7 @@ impl GlimmerEngine {
                     p.min_p,
                     p.top_p,
                 );
-                sample_from_dist(&probs, &mut rng_states[i])
+                p.draw(&probs, &mut rng_states[i])
             };
             out.push((tok, None));
         }
@@ -3899,7 +3892,19 @@ impl GlimmerEngine {
             ..Default::default()
         };
 
-        let (cached, park_ms, restore_ms) = self.prepare_slot_for_prompt(slot_id, prompt_tokens)?;
+        ensure!(prompt_tokens.len() < self.kv.max_ctx, "prompt leaves no generation space");
+        let params = &SampleParams {
+            max_tokens: params.max_tokens.min(self.kv.max_ctx - prompt_tokens.len()), ..*params
+        };
+        // The legacy CLI slot map has no projection-mode or media key. Avoid unsafe prefix hits.
+        let (cached, park_ms, restore_ms) = if self.abl.as_ref().is_some_and(|a| a.has_gate()) || vision_map.is_some() {
+            self.kv.clear_active();
+            self.kv.active_slot_id = slot_id.to_string();
+            if let Some(df) = self.dflash.as_mut() { df.reset_slot(0, 0, &self.stream)?; }
+            (0, 0.0, 0.0)
+        } else {
+            self.prepare_slot_for_prompt(slot_id, prompt_tokens)?
+        };
         stats.cached_tokens = cached;
         stats.park_ms = park_ms;
         stats.restore_ms = restore_ms;
@@ -3927,7 +3932,8 @@ impl GlimmerEngine {
                     "[glimmer-abl] Refusal GATE triggered (score={score:+.4} > 0) — re-prefilling {} tokens with ABL2 projection ON",
                     prompt_tokens.len() - cached
                 );
-                self.kv.active_tokens.truncate(cached);
+                self.kv.clear_active();
+                if let Some(df) = self.dflash.as_mut() { df.reset_slot(0, 0, &self.stream)?; }
                 stats.prefill_ms += self.prefill_tokens_with_vision(
                     &prompt_tokens[cached..],
                     vision_map,
@@ -3964,6 +3970,7 @@ impl GlimmerEngine {
         *token_counts.entry(next_tok).or_insert(0) += 1;
         if let Some(ref mut jg) = json_guard {
             jg.commit_token(next_tok, &self.tokenizer);
+            if let Some(reason) = jg.failure() { bail!("{reason}"); }
         }
         let mut keep_going = on_token(next_tok);
         if !keep_going
@@ -3986,6 +3993,7 @@ impl GlimmerEngine {
                 if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                     break;
                 }
+                let params = &SampleParams { ze_position: params.ze_position.map(|_| generated.len()), ..*params };
                 let pos = self.kv.seq_len();
                 let room_ctx = self.kv.max_ctx.saturating_sub(pos + 1);
                 let room_gen = params.max_tokens - generated.len() - 1;
@@ -4019,7 +4027,7 @@ impl GlimmerEngine {
                 stats.dflash_draft_ms += t_dr.elapsed().as_secs_f64() * 1000.0;
 
                 // 2. Verify [next_tok, draft_tokens...] in a single batched target forward pass (M = 1..=16)
-                let t_vf = Instant::now();
+                let t_vf = self.start_verify()?;
                 batch.clear();
                 batch.push(next_tok);
                 for p in &proposals {
@@ -4095,22 +4103,27 @@ impl GlimmerEngine {
                 if let Some(ref mut df) = self.dflash {
                     df.inject_taps(&self.stream, &self.cublas, pos, n_commit, &self.ws.ws_wtmp, use_cg)?;
                 }
-                stats.dflash_verify_ms += t_vf.elapsed().as_secs_f64() * 1000.0;
+                stats.dflash_verify_ms += self.verify_ms(t_vf)?;
                 stats.dflash_steps += 1;
                 stats.dflash_drafted += proposals.len();
-                stats.dflash_accepted += accept;
+                stats.dflash_verified += accept;
 
                 // 5. Stream accepted drafts + bonus token
                 let mut stopped = false;
-                for tok in proposals[..accept]
+                for (d, tok) in proposals[..accept]
                     .iter()
                     .map(|p| p.token)
-                    .chain(std::iter::once(bonus))
+                    .chain(std::iter::once(bonus)).enumerate()
                 {
+                    if d < accept {
+                        stats.dflash_accepted += 1;
+                        stats.dflash_depth_accepts[d] += 1;
+                    }
                     generated.push(tok);
                     *token_counts.entry(tok).or_insert(0) += 1;
                     if let Some(ref mut jg) = json_guard {
                         jg.commit_token(tok, &self.tokenizer);
+                        if let Some(reason) = jg.failure() { bail!("{reason}"); }
                     }
                     keep_going = on_token(tok);
                     if !keep_going
@@ -4130,6 +4143,7 @@ impl GlimmerEngine {
             }
         } else {
             while generated.len() < params.max_tokens {
+                let params = &SampleParams { ze_position: params.ze_position.map(|_| generated.len()), ..*params };
                 if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                     break;
                 }
@@ -4139,6 +4153,7 @@ impl GlimmerEngine {
                 *token_counts.entry(next_tok).or_insert(0) += 1;
                 if let Some(ref mut jg) = json_guard {
                     jg.commit_token(next_tok, &self.tokenizer);
+                    if let Some(reason) = jg.failure() { bail!("{reason}"); }
                 }
                 keep_going = on_token(next_tok);
                 if !keep_going || next_tok == EOS_ID || next_tok == EOT_ID {
@@ -4160,7 +4175,7 @@ fn header_recipient(header: &[u8]) -> String {
     h.strip_prefix("to=").unwrap_or(h).trim().to_string()
 }
 
-/// Tracks Muse Glimmer's output channel so JSON FSM logit masking ONLY activates on `to=user`
+/// Apply the JSON FSM to every channel rendered as content by the stream parser
 /// (leaving `to=self` private reasoning completely free!).
 #[derive(Clone)]
 pub struct JsonChannelGuard {
@@ -4192,11 +4207,11 @@ impl JsonChannelGuard {
     }
 
     pub fn allows_token(&self, tok_id: u32, tok: &GlimmerTokenizer) -> bool {
-        if !self.in_user {
-            return true;
-        }
         if tok_id == EOT_ID || tok_id == EOS_ID {
             return self.fsm.is_complete();
+        }
+        if !self.in_user {
+            return true;
         }
         tok.token_bytes(tok_id).is_some_and(|raw| !raw.is_empty() && self.fsm.can_accept_bytes(raw))
     }
@@ -4204,14 +4219,16 @@ impl JsonChannelGuard {
     pub fn commit_token(&mut self, tok_id: u32, tok: &GlimmerTokenizer) {
         match tok_id {
             START_ID | EOM_ID | EOT_ID | EOS_ID => {
-                self.failed |= self.in_user && !self.fsm.is_complete();
+                self.failed |= (self.in_user || matches!(tok_id, EOT_ID | EOS_ID)) && !self.fsm.is_complete();
                 self.in_header = true;
                 self.in_user = false;
                 self.header_buf.clear();
             }
             MESSAGE_ID => {
+                if !self.in_header { return; }
+                use glimmer_core::tokenizer::Channel;
                 self.in_header = false;
-                self.in_user = header_recipient(&self.header_buf) == "user";
+                self.in_user = Channel::from_header(&String::from_utf8_lossy(&self.header_buf)) == Channel::Content;
                 self.header_buf.clear();
             }
             _ => {
@@ -4446,14 +4463,24 @@ impl SamplingGuards {
         }
     }
 
+    // A tool-only turn has its own end condition. A visible JSON reply, once
+    // started, must still finish, even if the model changes channels.
+    fn tool_terminal(&self, id: u32) -> bool {
+        matches!(id, EOT_ID | EOS_ID)
+            && self.tool.as_ref().is_some_and(|t| t.emitted_tool_call)
+            && self.json.as_ref().is_some_and(|j| !j.in_user)
+    }
+
     pub fn allows_token(&self, tok_id: u32, tok: &GlimmerTokenizer) -> bool {
-        self.json.as_ref().is_none_or(|j| j.allows_token(tok_id, tok))
+        (self.tool_terminal(tok_id) || self.json.as_ref().is_none_or(|j| j.allows_token(tok_id, tok)))
             && self.tool.as_ref().is_none_or(|t| t.allows_token(tok_id, tok))
     }
 
     pub fn commit_token(&mut self, tok_id: u32, tok: &GlimmerTokenizer) {
-        if let Some(ref mut j) = self.json {
-            j.commit_token(tok_id, tok);
+        if !self.tool_terminal(tok_id) {
+            if let Some(ref mut j) = self.json {
+                j.commit_token(tok_id, tok);
+            }
         }
         if let Some(ref mut t) = self.tool {
             t.commit_token(tok_id, tok);
@@ -4591,19 +4618,18 @@ fn sample_host_logits_row(
                 gd,
                 tok,
             );
-            sample_from_dist(&probs, rng_state)
+            params.draw(&probs, rng_state)
         }
     } else if params.temperature <= 0.0 {
         argmax_smallest_idx(row)
     } else {
-        sample_top_k_top_p(
-            row,
-            params.temperature,
-            params.top_k,
-            params.min_p,
-            params.top_p,
-            rng_state,
-        )
+        if params.race().is_none() && params.top_k == 0 && params.min_p == 0.0 && params.top_p >= 1.0
+            && unrestricted_draw_enabled()
+        {
+            return sample_unsorted(row, params.temperature, rng_state);
+        }
+        let dist = build_target_dist(row, params.temperature, params.top_k, params.min_p, params.top_p);
+        params.draw(&dist, rng_state)
     }
 }
 
@@ -4611,8 +4637,15 @@ fn verify_tree_step_stochastic(
     p_dist: &[(u32, f32)],
     tree: &DraftTree,
     cur: usize,
+    race: Option<Race>,
     rng_state: &mut u64,
 ) -> (u32, Option<usize>) {
+    if let Some(race) = race {
+        let node = &tree.nodes[cur];
+        let tid = race.draw(node.depth as usize, p_dist);
+        let child = node.children.iter().copied().find(|&i| tree.nodes[i].token == tid);
+        return (tid, child);
+    }
     let children = &tree.nodes[cur].children;
     if children.is_empty() {
         return (sample_from_dist(p_dist, rng_state), None);
@@ -4621,23 +4654,24 @@ fn verify_tree_step_stochastic(
     // Exact TVD=0 Multi-Child Max-Coupling:
     // Accept distinct child x_j with exact target probability p(x_j); on miss sample from p restricted to V \ C.
     let mut child_ps = [0.0f32; 16];
-    let mut sum_c = 0.0f32;
+    let mut sum_c = 0.0f64;
     let mut last_pos_child: Option<usize> = None;
     for (ci, &c_idx) in children.iter().enumerate() {
         let c_tok = tree.nodes[c_idx].token;
         let p_c = p_dist.iter().find(|(id, _)| *id == c_tok).map(|(_, p)| *p).unwrap_or(0.0);
         child_ps[ci] = p_c;
-        sum_c += p_c;
+        sum_c += f64::from(p_c);
         if p_c > 0.0 {
             last_pos_child = Some(c_idx);
         }
     }
-    let u = xorshift64(rng_state) as f32;
+    let total: f64 = p_dist.iter().map(|&(_, p)| f64::from(p)).sum();
+    let u = xorshift64(rng_state) * total;
     if u < sum_c {
         let mut rem_u = u;
         let mut picked = last_pos_child.unwrap_or(children[0]);
         for (ci, &c_idx) in children.iter().enumerate() {
-            rem_u -= child_ps[ci];
+            rem_u -= f64::from(child_ps[ci]);
             if rem_u < 0.0 {
                 picked = c_idx;
                 break;
@@ -4647,24 +4681,15 @@ fn verify_tree_step_stochastic(
     }
 
     let mut rem_dist: Vec<(u32, f32)> = Vec::with_capacity(p_dist.len());
-    let mut rem_sum = 0.0f32;
+    let mut rem_sum = 0.0f64;
     for &(id, p) in p_dist {
         if !children.iter().any(|&c| tree.nodes[c].token == id) {
             rem_dist.push((id, p));
-            rem_sum += p;
+            rem_sum += f64::from(p);
         }
     }
-    if rem_sum > 1e-12 && !rem_dist.is_empty() {
-        let mut r_u = (xorshift64(rng_state) as f32) * rem_sum;
-        let mut bonus = rem_dist[0].0;
-        for &(id, w) in &rem_dist {
-            r_u -= w;
-            if r_u <= 0.0 {
-                bonus = id;
-                break;
-            }
-        }
-        (bonus, None)
+    if rem_sum > 0.0 {
+        (sample_from_dist(&rem_dist, rng_state), None)
     } else if let Some(c_idx) = last_pos_child {
         (tree.nodes[c_idx].token, Some(c_idx))
     } else {
@@ -4675,6 +4700,7 @@ fn verify_tree_step_stochastic(
 /// Exact sampling from full host logits while walking the rows of one speculative step. Penalties and
 /// guards advance with every token, so each row sees the state the accepted path actually reached.
 struct ExactVerifier<'a> {
+    offset: usize,
     params: &'a SampleParams,
     logit_bias: Option<&'a HashMap<u32, f32>>,
     tok: &'a GlimmerTokenizer,
@@ -4694,12 +4720,14 @@ impl<'a> ExactVerifier<'a> {
             params,
             logit_bias,
             tok,
+            offset: 0,
             counts: params.has_penalties().then(|| counts.clone()),
             guards: guards.cloned(),
         }
     }
 
     fn commit(&mut self, tid: u32) {
+        self.offset += 1;
         if let Some(ref mut gd) = self.guards {
             gd.commit_token(tid, self.tok);
         }
@@ -4750,7 +4778,7 @@ impl<'a> ExactVerifier<'a> {
             let tid = self.greedy(row);
             (tid, tree.nodes[cur].children.iter().copied().find(|&c| tree.nodes[c].token == tid))
         } else {
-            verify_tree_step_stochastic(&self.distribution(row), tree, cur, rng_state)
+            verify_tree_step_stochastic(&self.distribution(row), tree, cur, self.params.race(), rng_state)
         };
         self.commit(tid);
         (tid, next)
@@ -4768,23 +4796,26 @@ impl<'a> ExactVerifier<'a> {
             let tid = self.greedy(row);
             (tid, proposal.is_some_and(|p| p.token == tid))
         } else {
-            let p_dist = self.distribution(row);
-            match proposal {
-                None => (sample_from_dist(&p_dist, rng_state), false),
-                Some(prop) => {
-                    let p_d = p_dist.iter().find(|(id, _)| *id == prop.token).map_or(0.0, |(_, p)| *p);
-                    let q_d = prop.q_prob(prop.token);
-                    let accept_prob = if q_d > 0.0 { (p_d / q_d).min(1.0) } else { 0.0 };
-                    if (xorshift64(rng_state) as f32) < accept_prob {
-                        (prop.token, true)
-                    } else {
-                        (sample_residual_dist(&p_dist, prop, rng_state), false)
-                    }
-                }
-            }
+            verify_proposal(&self.distribution(row), proposal, self.params.race(), self.offset, rng_state)
         };
         self.commit(tid);
         (tid, accepted)
+    }
+}
+
+fn verify_proposal(dist: &[(u32, f32)], proposal: Option<&crate::dflash::DraftProposal>,
+                   race: Option<Race>, offset: usize, rng: &mut u64) -> (u32, bool) {
+    if let Some(race) = race {
+        let id = race.draw(offset, dist);
+        return (id, proposal.is_some_and(|p| p.token == id));
+    }
+    let Some(prop) = proposal else { return (sample_from_dist(dist, rng), false) };
+    let p = dist.iter().find(|(id, _)| *id == prop.token).map_or(0.0, |(_, p)| *p);
+    let q = prop.q_prob(prop.token);
+    if q > 0.0 && xorshift64(rng) * f64::from(q) < f64::from(p) {
+        (prop.token, true)
+    } else {
+        (sample_residual_dist(dist, prop, rng), false)
     }
 }
 
@@ -4987,14 +5018,16 @@ fn build_target_dist(logits: &[f32], temperature: f32, top_k: usize, min_p: f32,
 }
 
 fn sample_from_dist(probs: &[(u32, f32)], rng_state: &mut u64) -> u32 {
-    let mut r = xorshift64(rng_state) as f32;
+    let sum: f64 = probs.iter().map(|&(_, p)| f64::from(p)).sum();
+    let mut r = xorshift64(rng_state) * sum;
+    let mut last = probs[0].0;
     for &(id, p) in probs {
-        r -= p;
-        if r <= 0.0 {
-            return id;
-        }
+        if p <= 0.0 { continue; }
+        r -= f64::from(p);
+        last = id;
+        if r < 0.0 { break; }
     }
-    probs[0].0
+    last
 }
 
 fn sample_residual_dist(
@@ -5003,37 +5036,30 @@ fn sample_residual_dist(
     rng_state: &mut u64,
 ) -> u32 {
     let mut res: Vec<(u32, f32)> = Vec::with_capacity(p_dist.len());
-    let mut sum = 0.0f32;
     for &(id, p) in p_dist {
-        let diff = (p - prop.q_prob(id)).max(0.0);
-        if diff > 0.0 {
-            res.push((id, diff));
-            sum += diff;
-        }
+        let diff = p - prop.q_prob(id);
+        if diff > 0.0 { res.push((id, diff)); }
     }
-    if sum <= 1e-12 || res.is_empty() {
-        return sample_from_dist(p_dist, rng_state);
-    }
-    let mut r = (xorshift64(rng_state) as f32) * sum;
-    for &(id, w) in &res {
-        r -= w;
-        if r <= 0.0 {
-            return id;
-        }
-    }
-    res[0].0
+    sample_from_dist(if res.is_empty() { p_dist } else { &res }, rng_state)
 }
 
-fn sample_top_k_top_p(
-    logits: &[f32],
-    temperature: f32,
-    top_k: usize,
-    min_p: f32,
-    top_p: f32,
-    rng_state: &mut u64,
-) -> u32 {
-    let probs = build_target_dist(logits, temperature, top_k, min_p, top_p);
-    sample_from_dist(&probs, rng_state)
+fn unrestricted_draw_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("GLIMMER_UNSORTED_SAMPLE").is_ok_and(|v| v == "1"))
+}
+
+// Direct full-vocabulary sampling in ID order. Opt in because the same seed maps to different IDs.
+fn sample_unsorted(logits: &[f32], temperature: f32, rng: &mut u64) -> u32 {
+    let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let inv = 1.0 / f64::from(temperature.max(1e-5));
+    let mut cdf = Vec::with_capacity(logits.len());
+    let mut sum = 0.0;
+    for &v in logits {
+        sum += ((f64::from(v) - f64::from(max)) * inv).exp();
+        cdf.push(sum);
+    }
+    let r = xorshift64(rng) * sum;
+    cdf.partition_point(|x| *x <= r).min(logits.len() - 1) as u32
 }
 
 #[cfg(test)]
@@ -5067,6 +5093,105 @@ mod tests {
         toks.push(b"{}".to_vec());
         let slices: Vec<&[u8]> = toks.iter().map(|v| v.as_slice()).collect();
         GlimmerTokenizer::from_test_vocab(&slices)
+    }
+
+    #[test]
+    fn json_guard_matches_rendered_content_and_requires_an_answer() {
+        use glimmer_core::tokenizer::{GlimmerStreamParser, StreamDelta};
+        let tok = GlimmerTokenizer::from_test_vocab(&[
+            b" to=commentary", b" to=user", b" to=self", b"Here: ", b"{", b"}", b" to=weather",
+            br#"<atem:invoke name="weather"></atem:invoke>"#,
+        ]);
+        for header in [Some(0), Some(1), None] {
+            let mut guard = JsonChannelGuard::new(false, true);
+            let mut parser = GlimmerStreamParser::with_options(false, Vec::new(), None);
+            let mut content = String::new();
+            for id in [2, MESSAGE_ID, 3, EOM_ID, START_ID].into_iter().chain(header).chain([MESSAGE_ID, 4, 5, EOT_ID]) {
+                if id == 4 {
+                    assert!(!guard.allows_token(3, &tok));
+                    assert!(!guard.allows_token(EOS_ID, &tok));
+                }
+                assert!(guard.allows_token(id, &tok));
+                guard.commit_token(id, &tok);
+                for d in parser.push_token_id(id, &tok) {
+                    if let StreamDelta::Content(s) = d { content.push_str(&s); }
+                }
+            }
+            assert_eq!(content, "{}");
+            assert!(!guard.failed);
+        }
+        let mut guard = JsonChannelGuard::new(false, true);
+        guard.commit_token(EOS_ID, &tok);
+        assert!(guard.failed);
+        let tools = [serde_json::json!({"function":{"name":"weather"}})];
+        let mut both = SamplingGuards {
+            json: Some(JsonChannelGuard::new(false, true)),
+            tool: ToolCallChannelGuard::new(&tools, None, false, false, false),
+        };
+        for id in [6, MESSAGE_ID, 7, EOT_ID] {
+            assert!(both.allows_token(id, &tok), "tool token {id}");
+            both.commit_token(id, &tok);
+        }
+        assert!(both.failure().is_none());
+    }
+
+    #[test]
+    fn uniform_draw_reaches_the_full_vocabulary_tail() {
+        let n = 202_048;
+        let seed = (0..100_000).map(init_rng_state)
+            .find(|&rng| xorshift64(&mut rng.clone()) > 0.9997).unwrap();
+        let expected = (xorshift64(&mut seed.clone()) * n as f64) as u32;
+        let probs: Vec<_> = (0..n).map(|i| (i, 1.0 / n as f32)).collect();
+        assert_eq!(sample_from_dist(&probs, &mut seed.clone()), expected);
+        assert_eq!(sample_unsorted(&vec![0.0; n as usize], 1.0, &mut seed.clone()), expected);
+    }
+
+    #[test]
+    fn ze_plain_linear_and_branching_agree_after_mask_bias_and_penalties() {
+        let tok = GlimmerTokenizer::from_test_vocab(&[b"bad", b"{", b"{}", br#""a":4}"#, br#""b":5}"#, b" "]);
+        let bias = HashMap::from([(1, 0.4), (3, 0.2)]);
+        let counts = HashMap::from([(1, 1)]);
+        let guard = SamplingGuards { json: Some(JsonChannelGuard::new(true, true)), tool: None };
+        let node = |token, parent, children| DraftTreeNode {
+            token, parent, depth: u32::from(parent >= 0), anc_mask: 1, children, score: 1.0,
+        };
+        let tree = DraftTree {
+            nodes: vec![node(0, -1, vec![1, 2]), node(2, 0, vec![]), node(1, 0, vec![])],
+            depths: [0; 16], masks: [1; 16],
+        };
+        let first = [100.0, 1.2, 1.1, 2.0, 2.0, -4.0];
+        let second = [100.0, 2.0, 2.0, 1.0, 0.9, -4.0];
+        let mut seen = [false; 2];
+        for seed in 0..512 {
+            let p = SampleParams { seed, ze_position: Some(73), temperature: 0.7, top_k: 2,
+                top_p: 0.92, presence_penalty: 0.3, ..Default::default() };
+            let verifier = || ExactVerifier::new(&p, &counts, Some(&guard), Some(&bias), &tok);
+            let mut rng = 888;
+            let mut linear = verifier();
+            let mut branching = verifier();
+            let mut plain_guard = guard.clone();
+            let mut plain_counts = counts.clone();
+            let mut cur = 0;
+            for (offset, row) in [first, second].into_iter().enumerate() {
+                let plain = SampleParams { ze_position: Some(73 + offset), ..p };
+                let expected = sample_host_logits_row(&mut row.clone(), &plain, &mut rng,
+                    &plain_counts, Some(&plain_guard), Some(&bias), &tok);
+                let (tid, next) = branching.tree_step(&mut row.clone(), &tree, cur, &mut rng);
+                assert_eq!(tid, expected);
+                let proposal = DraftProposal { token: 1, cand_ids: [1; 16], q_probs: [0.0; 16] };
+                assert_eq!(linear.sequence_step(&mut row.clone(), Some(&proposal), &mut rng),
+                    (expected, expected == 1));
+                assert_eq!(rng, 888, "race sampling must not consume the legacy RNG");
+                if offset == 0 {
+                    seen[(expected - 1) as usize] = true;
+                    if expected == 2 { break; }
+                    cur = next.unwrap();
+                    plain_guard.commit_token(expected, &tok);
+                    *plain_counts.entry(expected).or_insert(0) += 1;
+                }
+            }
+        }
+        assert_eq!(seen, [true, true]);
     }
 
     #[test]

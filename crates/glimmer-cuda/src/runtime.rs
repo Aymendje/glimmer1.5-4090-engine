@@ -392,6 +392,17 @@ unsafe impl Send for CudaEvent {}
 unsafe impl Sync for CudaEvent {}
 
 impl CudaEvent {
+    pub fn timing() -> Result<Self> {
+        let mut ptr = ptr::null_mut();
+        check(unsafe { ffi::glimmer_cuda_timing_event_create(&mut ptr) }, "cudaEventCreate")?;
+        Ok(Self { ptr })
+    }
+    pub fn elapsed_ms(&self, end: &Self) -> Result<f64> {
+        let mut ms = 0.0;
+        end.sync()?;
+        check(unsafe { ffi::glimmer_cuda_elapsed_ms(self.ptr, end.ptr, &mut ms) }, "cudaEventElapsedTime")?;
+        Ok(f64::from(ms))
+    }
     pub fn new() -> Result<Self> {
         let mut ptr = ptr::null_mut();
         check(unsafe { ffi::glimmer_cuda_event_create(&mut ptr) }, "cudaEventCreate")?;

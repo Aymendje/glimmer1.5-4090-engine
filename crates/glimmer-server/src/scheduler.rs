@@ -19,7 +19,7 @@ use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, oneshot, Semaphore};
 
@@ -79,6 +79,7 @@ pub struct MetricsSnapshot {
     pub dflash_steps_total: u64,
     pub dflash_drafted_total: u64,
     pub dflash_accepted_total: u64,
+    pub dflash_verified_total: u64,
     pub prefill_seconds_total: f64,
     pub decode_seconds_total: f64,
     pub start_time: Instant,
@@ -95,6 +96,7 @@ impl Default for MetricsSnapshot {
             dflash_steps_total: 0,
             dflash_drafted_total: 0,
             dflash_accepted_total: 0,
+            dflash_verified_total: 0,
             prefill_seconds_total: 0.0,
             decode_seconds_total: 0.0,
             start_time: Instant::now(),
@@ -122,12 +124,7 @@ pub enum JobEvent {
 /// stall active text SSE ITL!
 pub enum PreprocessedMedia {
     Image(DecodedImage),
-    Pdf {
-        pdf_hash: u128,
-        max_pages: usize,
-        dpi: u32,
-        pages: Vec<PdfPageRaw>,
-    },
+    Pdf(Vec<PdfPageContent>),
     Video {
         video_hash: u128,
         extracted: ExtractedVideoFrames,
@@ -135,8 +132,14 @@ pub enum PreprocessedMedia {
     },
 }
 
+// Same document/configuration within one engine. A weak flight lives only while
+// an ingest worker is still producing or waiting for this document.
+type PdfFlight = Mutex<Option<Vec<PdfPageContent>>>;
+type PdfFlights = Arc<Mutex<HashMap<(u128, usize, u32), Weak<PdfFlight>>>>;
+
 #[derive(Clone)]
 pub struct IngestConfig {
+    pub pdf_flights: PdfFlights,
     pub pdf_max_pages: usize,
     pub pdf_dpi: u32,
     pub video_max_frames: usize,
@@ -178,6 +181,9 @@ pub struct JobRequest {
 }
 
 pub enum SchedulerCmd {
+    PdfLookup { key: (u128, usize, u32), reply: oneshot::Sender<Option<Vec<PdfPageContent>>> },
+    PdfPage { page: PdfPageRaw, dpi: u32, cancel: Arc<AtomicBool>, reply: oneshot::Sender<Result<PdfPageContent>> },
+    PdfStore { key: (u128, usize, u32), pages: Vec<PdfPageContent> },
     Submit(JobRequest),
     EncodeStreamFrame {
         rgb: Vec<u8>,
@@ -224,6 +230,8 @@ struct PreparedJob {
     media_spans: Vec<MediaSpanIdentity>,
     /// A shared prefix of this job could not be prewarmed; admit it normally.
     skip_prewarm: bool,
+    // A positive gate needs a fresh prefix under the projected model. Preserve first-pass timing.
+    replay_gate: Option<(f32, f64)>,
     /// Pages that were available when this job last failed to fit. Retry once there are more.
     blocked_at: Option<usize>,
 }
@@ -257,8 +265,6 @@ struct ActiveJob {
     prefill_burst_start: Option<Instant>,
     decode_start: Option<Instant>,
     abl_on: bool,
-    /// False if a gated ABL model flipped `abl_on` mid-request (mixed prompt/decode KV must not be cached).
-    abl_prefix_clean: bool,
     /// Assigned DFlash 2 drafter ring slot (`0..MAX_DFLASH_SLOTS`), if any!
     dflash_slot: Option<usize>,
     /// True if `dflash_slot` drafter ring is populated & synced for this job's KV prefix.
@@ -654,10 +660,56 @@ fn request_needs_async_ingest(messages: &[ChatMessage]) -> bool {
     false
 }
 
+fn preprocess_pdf(
+    bytes: Vec<u8>, cfg: &IngestConfig, cancel: &Arc<AtomicBool>,
+    tx: &mpsc::UnboundedSender<SchedulerCmd>,
+) -> Result<Vec<PdfPageContent>> {
+    let key = (hash_bytes_128(&bytes), cfg.pdf_max_pages, cfg.pdf_dpi);
+    let flight = {
+        let mut flights = cfg.pdf_flights.lock().unwrap();
+        flights.retain(|_, f| f.strong_count() != 0);
+        let entry = flights.entry(key).or_default();
+        entry.upgrade().unwrap_or_else(|| {
+            let result = Arc::new(Mutex::new(None));
+            *entry = Arc::downgrade(&result);
+            result
+        })
+    };
+    let mut result = flight.lock().unwrap();
+    if cancel.load(Ordering::Relaxed) { bail!("PDF request cancelled"); }
+    if let Some(pages) = &*result { return Ok(pages.clone()); }
+    let send = |cmd| tx.send(cmd).map_err(|_| anyhow::anyhow!("PDF scheduler stopped"));
+    let (reply, rx) = oneshot::channel();
+    send(SchedulerCmd::PdfLookup { key, reply })?;
+    if let Some(pages) = rx.blocking_recv().context("PDF cache lookup aborted")? {
+        *result = Some(pages.clone());
+        return Ok(pages);
+    }
+    let mut pages = Vec::new();
+    // Producer channel is bounded at two. Await each GPU operation on this worker,
+    // never on the scheduler, so text can advance while the next raster is prepared.
+    for item in GlimmerVisionEncoder::spawn_pdf_hybrid_pipeline(bytes, cfg.pdf_max_pages, cfg.pdf_dpi) {
+        if cancel.load(Ordering::Relaxed) { bail!("request cancelled during PDF rasterization"); }
+        pages.push(match item? {
+            PdfPageRaw::DigitalText { page, text } => PdfPageContent::DigitalText { page, text },
+            page => {
+                let (reply, rx) = oneshot::channel();
+                send(SchedulerCmd::PdfPage { page, dpi: cfg.pdf_dpi, cancel: Arc::clone(cancel), reply })?;
+                rx.blocking_recv().context("PDF page encode aborted")??
+            }
+        });
+    }
+    if pages.is_empty() || cancel.load(Ordering::Relaxed) { bail!("empty or cancelled PDF"); }
+    send(SchedulerCmd::PdfStore { key, pages: pages.clone() })?;
+    *result = Some(pages.clone());
+    Ok(pages)
+}
+
 fn preprocess_messages_blocking(
     messages: Vec<ChatMessage>,
     cfg: &IngestConfig,
-    cancel: &AtomicBool,
+    cancel: &Arc<AtomicBool>,
+    tx: &mpsc::UnboundedSender<SchedulerCmd>,
 ) -> Result<(Vec<ChatMessage>, Vec<PreprocessedMedia>)> {
     let mut rewritten = Vec::with_capacity(messages.len());
     let mut media_out: Vec<PreprocessedMedia> = Vec::new();
@@ -683,26 +735,9 @@ fn preprocess_messages_blocking(
                             || hint.to_lowercase().ends_with(".pdf")
                             || bytes.starts_with(b"%PDF-");
                         if is_pdf {
-                            let pdf_hash = hash_bytes_128(&bytes);
-                            let rx = GlimmerVisionEncoder::spawn_pdf_hybrid_pipeline(
-                                bytes,
-                                cfg.pdf_max_pages,
-                                cfg.pdf_dpi,
-                            );
-                            let mut pages = Vec::new();
-                            for item in rx {
-                                if cancel.load(Ordering::Relaxed) {
-                                    bail!("request cancelled during PDF rasterization");
-                                }
-                                pages.push(item?);
-                            }
+                            let pages = preprocess_pdf(bytes, cfg, cancel, tx)?;
                             let idx = media_out.len();
-                            media_out.push(PreprocessedMedia::Pdf {
-                                pdf_hash,
-                                max_pages: cfg.pdf_max_pages,
-                                dpi: cfg.pdf_dpi,
-                                pages,
-                            });
+                            media_out.push(PreprocessedMedia::Pdf(pages));
                             new_parts.push(serde_json::json!({
                                 "type": "preprocessed_media",
                                 "index": idx
@@ -868,6 +903,7 @@ pub async fn preprocess_job_media(
     job: &mut JobRequest,
     cfg: &IngestConfig,
     sem: &Arc<Semaphore>,
+    tx: &mpsc::UnboundedSender<SchedulerCmd>,
 ) -> Result<()> {
     let has_media = request_needs_async_ingest(&job.messages);
     let large_plain_text =
@@ -875,16 +911,18 @@ pub async fn preprocess_job_media(
     if !has_media && !large_plain_text {
         return Ok(());
     }
-    let _permit = sem
-        .acquire()
+    let permit = Arc::clone(sem)
+        .acquire_owned()
         .await
         .map_err(|_| anyhow::anyhow!("ingest semaphore closed"))?;
     let msgs = std::mem::take(&mut job.messages);
     let cfg_owned = cfg.clone();
     let cancel = Arc::clone(&job.cancel);
     if has_media {
+        let tx = tx.clone();
         let (rewritten, media) = tokio::task::spawn_blocking(move || {
-            preprocess_messages_blocking(msgs, &cfg_owned, &cancel)
+            let _permit = permit;
+            preprocess_messages_blocking(msgs, &cfg_owned, &cancel, &tx)
         })
         .await
         .context("media preprocessing worker panicked")??;
@@ -899,6 +937,7 @@ pub async fn preprocess_job_media(
     let forced_tool_name = job.forced_tool_name.clone();
     let require_tool_call = job.require_tool_call;
     let (rewritten, tok_pair) = tokio::task::spawn_blocking(move || -> Result<(Vec<ChatMessage>, (Vec<u32>, usize))> {
+        let _permit = permit;
         if cancel.load(Ordering::Relaxed) {
             bail!("request cancelled during tokenization");
         }
@@ -966,14 +1005,7 @@ fn prepare_multimodal_prompt(
                                 chunks.push(eng.encode_image(&img)?);
                                 new_parts.push(serde_json::json!({"type": "image"}));
                             }
-                            PreprocessedMedia::Pdf { pdf_hash, max_pages, dpi, pages: raw_pages } => {
-                                let pages = eng.encode_pdf_raw_pages(
-                                    pdf_hash,
-                                    max_pages,
-                                    dpi,
-                                    raw_pages,
-                                    &ctl,
-                                )?;
+                            PreprocessedMedia::Pdf(pages) => {
                                 for pg in pages {
                                     match pg {
                                         PdfPageContent::DigitalText { page, text } => {
@@ -1134,15 +1166,6 @@ fn snapshot_health(
     }
 }
 
-fn lcp_len(a: &[u32], b: &[u32]) -> usize {
-    let lim = a.len().min(b.len());
-    let mut i = 0;
-    while i < lim && a[i] == b[i] {
-        i += 1;
-    }
-    i
-}
-
 /// Find the longest shared page-aligned prefix (`>= 256` tokens) among pending requests so we can
 /// prefill it ONCE into the Radix + SWA prefix cache before D2D-forking all concurrent requests!
 fn find_shared_prefix_candidate(pending: &VecDeque<PreparedJob>) -> Option<(usize, usize)> {
@@ -1157,14 +1180,14 @@ fn find_shared_prefix_candidate(pending: &VecDeque<PreparedJob>) -> Option<(usiz
             if pending[i].skip_prewarm || pending[j].skip_prewarm {
                 continue;
             }
-            let l = lcp_len(&pending[i].prompt_tokens, &pending[j].prompt_tokens);
-            let usable = l
-                .min(pending[i].prompt_tokens.len().saturating_sub(1))
-                .min(pending[j].prompt_tokens.len().saturating_sub(1));
-            let aligned = (usable / PAGE_SIZE) * PAGE_SIZE;
-            if aligned <= best_len {
+            let (a, b) = (&pending[i].prompt_tokens, &pending[j].prompt_tokens);
+            let cap = a.len().min(b.len()).saturating_sub(1) / PAGE_SIZE;
+            if cap * PAGE_SIZE <= best_len || cap * PAGE_SIZE < 256 {
                 continue;
             }
+            let aligned = a.chunks_exact(PAGE_SIZE).zip(b.chunks_exact(PAGE_SIZE))
+                .take(cap).take_while(|(x, y)| x == y).count() * PAGE_SIZE;
+            if aligned <= best_len { continue; }
             // Ensure media identities match within `0..aligned` so two different images don't share a prewarm!
             if spans_before(&pending[i].media_spans, aligned) == spans_before(&pending[j].media_spans, aligned) {
                 best_len = aligned;
@@ -1376,7 +1399,8 @@ fn pause_job(
         job.req.priority,
         global_offload.is_some(),
     );
-    paused.push_back(PausedJob {
+    let index = paused.partition_point(|p| p.job.req.priority >= job.req.priority);
+    paused.insert(index, PausedJob {
         job,
         was_decoding,
         swa_offload: OffloadedBuf::Pinned(swa_pinned),
@@ -1413,6 +1437,7 @@ fn finalize_active_job(
         m.dflash_steps_total += job.stats.dflash_steps as u64;
         m.dflash_drafted_total += job.stats.dflash_drafted as u64;
         m.dflash_accepted_total += job.stats.dflash_accepted as u64;
+        m.dflash_verified_total += job.stats.dflash_verified as u64;
         m.prefill_seconds_total += job.stats.prefill_ms * 1e-3;
         m.decode_seconds_total += job.stats.decode_ms * 1e-3;
     }
@@ -1457,7 +1482,6 @@ fn finalize_active_job(
     if !was_cancelled
         && job.prefill_pos == job.prompt_tokens.len()
         && job.all_tokens.len() >= 128
-        && job.abl_prefix_clean
     {
         if let Ok(swa_snap) = engine.kv.snapshot_swa_slot_pooled(job.swa_slot, &engine.stream) {
             let df_snap = if let Some(ds) = job.dflash_slot.filter(|_| job.dflash_synced) {
@@ -1537,6 +1561,7 @@ fn push_and_check_finish(
     tokenizer: &glimmer_core::tokenizer::GlimmerTokenizer,
 ) -> bool {
     job.generated_count += 1;
+    if let Some(pos) = &mut job.req.params.ze_position { *pos = job.generated_count; }
     *job.token_counts.entry(tok).or_insert(0) += 1;
     if let Some(ref mut gd) = job.guards {
         gd.commit_token(tok, tokenizer);
@@ -1784,6 +1809,17 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                               shutdown_ack: &mut Option<oneshot::Sender<()>>| {
                 heartbeat();
                 match cmd {
+                    SchedulerCmd::PdfLookup { key: (hash, max, dpi), reply } => {
+                        if shutdown_ack.is_none() { let _ = reply.send(eng.cached_pdf(hash, max, dpi)); }
+                    }
+                    SchedulerCmd::PdfStore { key: (hash, max, dpi), pages } => {
+                        if shutdown_ack.is_none() { eng.cache_complete_pdf(hash, max, dpi, pages); }
+                    }
+                    SchedulerCmd::PdfPage { page, dpi, cancel, reply } => {
+                        if shutdown_ack.is_none() && !cancel.load(Ordering::Relaxed) && !reply.is_closed() {
+                            let _ = reply.send(eng.encode_pdf_page(page, dpi));
+                        }
+                    }
                     SchedulerCmd::Submit(req) if shutdown_ack.is_some() => {
                         report_error(&req, &metrics_bg, SHUTDOWN_MESSAGE);
                     }
@@ -1801,6 +1837,8 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                                 report_error(&req, &metrics_bg, msg);
                             }
                             Ok((prompt_tokens, sys_snap_pos, vision_map, media_spans)) => {
+                                // The next visible token is sampled before its KV entry is written.
+                                req.params.max_tokens = req.params.max_tokens.min(cfg.max_ctx - prompt_tokens.len());
                                 let id = *next_job_id;
                                 *next_job_id += 1;
                                 enqueue_by_priority(
@@ -1813,6 +1851,7 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                                         vision_map,
                                         media_spans,
                                         skip_prewarm: false,
+                                        replay_gate: None,
                                         blocked_at: None,
                                     },
                                 );
@@ -1860,7 +1899,13 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                               next_job_id: &mut u64,
                               shutdown_ack: &mut Option<oneshot::Sender<()>>| {
                 while let Ok(cmd) = cmd_rx.try_recv() {
+                    let expensive = match &cmd {
+                        SchedulerCmd::EncodeStreamFrame { .. } | SchedulerCmd::PdfPage { .. } => true,
+                        SchedulerCmd::Submit(job) => !job.preprocessed_media.is_empty(),
+                        _ => false,
+                    };
                     handle_cmd(cmd, eng, pending, next_job_id, shutdown_ack);
+                    if expensive && shutdown_ack.is_none() { break; }
                 }
             };
 
@@ -2143,7 +2188,7 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                         break;
                     };
 
-                    let initial_abl_on = engine.abl.as_ref().is_some_and(|a| !a.has_gate());
+                    let initial_abl_on = job.replay_gate.is_some() || engine.abl.as_ref().is_some_and(|a| !a.has_gate());
                     let cached =
                         acquire_prefix(&engine, &mut pool, &job.prompt_tokens, &job.media_spans, initial_abl_on, swa_slot);
                     let (cached_len, swa_earliest_valid, restore_ms, mut block_table, swa_key) = match cached {
@@ -2219,6 +2264,9 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                     let stats = GenerationStats {
                         prompt_tokens: job.prompt_tokens.len(),
                         cached_tokens: cached_len,
+                        abl_triggered: job.replay_gate.is_some(),
+                        abl_gate_score: job.replay_gate.map(|(score, _)| score),
+                        prefill_ms: job.replay_gate.map_or(0.0, |(_, ms)| ms),
                         restore_ms,
                         ..Default::default()
                     };
@@ -2248,7 +2296,6 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                         prefill_burst_start: None,
                         decode_start: None,
                         abl_on: initial_abl_on,
-                        abl_prefix_clean: true,
                         dflash_slot,
                         dflash_synced: restored_dflash_ring && cached_len == prompt_len,
                         taps_gap: false,
@@ -2373,7 +2420,7 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                     if job.prefill_burst_start.is_none() {
                         job.prefill_burst_start = Some(Instant::now());
                     }
-                    let eval_gate = is_last && engine.abl.as_ref().is_some_and(|a| a.has_gate());
+                    let eval_gate = is_last && !job.abl_on && engine.abl.as_ref().is_some_and(|a| a.has_gate());
                     last_act_bg.store(unix_secs_now(), Ordering::Relaxed);
 
                     // Populate this job's dedicated DFlash 2 ring slot (`0..4`) whenever total active <= 4!
@@ -2426,7 +2473,6 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                             if !is_last
                                 && job.sys_snap_pos >= 256
                                 && job.prefill_pos == job.sys_snap_pos
-                                && job.abl_prefix_clean
                                 && !pool.has_exact_swa_snapshot(&job.all_tokens, &job.media_spans, job.abl_on)
                             {
                                 if let Ok(swa_snap) =
@@ -2456,22 +2502,30 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                                     job.dflash_synced = true;
                                 }
                                 if eval_gate {
-                                    if let Ok(score) = engine.abl.as_ref().unwrap().read_gate_score(&engine.stream) {
-                                        job.stats.abl_gate_score = Some(score);
-                                        if score > 0.0 {
-                                            if !job.abl_on {
-                                                job.abl_prefix_clean = false;
-                                            }
-                                            job.abl_on = true;
-                                            job.stats.abl_triggered = true;
+                                    let score = match engine.abl.as_ref().unwrap().read_gate_score(&engine.stream) {
+                                        Ok(score) => score,
+                                        Err(e) => {
+                                            fail_job(job, e.to_string(), &mut pool, &mut free_dflash_slots, &metrics_bg);
+                                            continue;
                                         }
+                                    };
+                                    job.stats.abl_gate_score = Some(score);
+                                    if score > 0.0 {
+                                        // Never overwrite shared pages or reuse unprojected logits.
+                                        release_job(&mut job, &mut pool, &mut free_dflash_slots);
+                                        enqueue_by_priority(&mut pending, PreparedJob {
+                                            id: job.id, req: job.req, prompt_tokens: job.prompt_tokens,
+                                            sys_snap_pos: job.sys_snap_pos, vision_map: job.vision_map,
+                                            media_spans: job.media_spans, skip_prewarm: true, blocked_at: None,
+                                            replay_gate: Some((score, job.stats.prefill_ms)),
+                                        });
+                                        continue;
                                     }
                                 }
                                 // Bug 1 (Prompt-end snapshot): Save the clean SWA ring BEFORE generation overwrites
                                 // the 512-token ring slack — guarantees >90% prefix reuse on multi-turn reasoning chats
                                 // even when OpenAI clients drop >512 tokens of `reasoning_content` on the next turn!
                                 if job.prompt_tokens.len() >= 128
-                                    && job.abl_prefix_clean
                                     && (job.prompt_tokens.len() / PAGE_SIZE) > (job.stats.cached_tokens / PAGE_SIZE)
                                     && !pool.has_exact_swa_snapshot(&job.all_tokens, &job.media_spans, job.abl_on)
                                 {
@@ -2785,12 +2839,9 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                                 job.seq_len += outcome.n_committed_kv;
                                 job.stats.dflash_steps += 1;
                                 job.stats.dflash_drafted += outcome.drafted;
-                                job.stats.dflash_accepted += outcome.accepted;
+                                job.stats.dflash_verified += outcome.accepted;
                                 job.stats.dflash_draft_ms += outcome.draft_ms;
                                 job.stats.dflash_verify_ms += outcome.verify_ms;
-                                for d in 0..outcome.accepted.min(16) {
-                                    job.stats.dflash_depth_accepts[d] += 1;
-                                }
                                 job.spec_steps_seen += 1;
                                 job.spec_ema_tok_per_step =
                                     0.75 * job.spec_ema_tok_per_step + 0.25 * (outcome.n_committed_kv as f32);
@@ -2803,7 +2854,11 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
 
                                 let mut stopped = false;
                                 let last_tok = *outcome.emitted_tokens.last().unwrap();
-                                for (tok, lp) in outcome.emitted_tokens.into_iter().zip(outcome.emitted_logprobs.into_iter()) {
+                                for (d, (tok, lp)) in outcome.emitted_tokens.into_iter().zip(outcome.emitted_logprobs).enumerate() {
+                                    if d < outcome.accepted {
+                                        job.stats.dflash_accepted += 1;
+                                        job.stats.dflash_depth_accepts[d] += 1;
+                                    }
                                     if push_and_check_finish(job, tok, lp, &engine.tokenizer) {
                                         stopped = true;
                                         break;
@@ -2894,12 +2949,9 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                                     job.seq_len += outcome.n_committed_kv;
                                     job.stats.dflash_steps += 1;
                                     job.stats.dflash_drafted += outcome.drafted;
-                                    job.stats.dflash_accepted += outcome.accepted;
+                                    job.stats.dflash_verified += outcome.accepted;
                                     job.stats.dflash_draft_ms += outcome.draft_ms;
                                     job.stats.dflash_verify_ms += outcome.verify_ms;
-                                    for d in 0..outcome.accepted.min(16) {
-                                        job.stats.dflash_depth_accepts[d] += 1;
-                                    }
                                     if max_offers[idx] == 0 {
                                         if job.spec_cooldown > 0 {
                                             job.spec_cooldown -= 1;
@@ -2922,7 +2974,11 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
 
                                     let mut stopped = false;
                                     let last_tok = *outcome.emitted_tokens.last().unwrap();
-                                    for (tok, lp) in outcome.emitted_tokens.into_iter().zip(outcome.emitted_logprobs.into_iter()) {
+                                    for (d, (tok, lp)) in outcome.emitted_tokens.into_iter().zip(outcome.emitted_logprobs).enumerate() {
+                                        if d < outcome.accepted {
+                                            job.stats.dflash_accepted += 1;
+                                            job.stats.dflash_depth_accepts[d] += 1;
+                                        }
                                         if push_and_check_finish(job, tok, lp, &engine.tokenizer) {
                                             stopped = true;
                                             break;
@@ -3280,6 +3336,7 @@ mod tests {
             vision_map: VisionEmbeddingMap::new(),
             media_spans,
             skip_prewarm: false,
+            replay_gate: None,
             blocked_at: None,
         }
     }
@@ -3296,6 +3353,47 @@ mod tests {
             abl_on: false,
             started: Instant::now(),
         }
+    }
+
+    #[test]
+    fn shared_prefix_preserves_first_best_and_reserves_a_token() {
+        let mut pending: VecDeque<_> = [512, 513, 513, 513].into_iter().enumerate()
+            .map(|(i, len)| queued(i as u64, vec![1; len], vec![])).collect();
+        assert_eq!(find_shared_prefix_candidate(&pending), Some((1, 512)));
+        pending[1].skip_prewarm = true;
+        assert_eq!(find_shared_prefix_candidate(&pending), Some((2, 512)));
+        pending[2].prompt_tokens[511] = 2;
+        assert_eq!(find_shared_prefix_candidate(&pending), Some((0, 448)));
+        pending[0].prompt_tokens.truncate(256);
+        pending[2].prompt_tokens[255] = 3;
+        assert_eq!(find_shared_prefix_candidate(&pending), None);
+    }
+
+    #[test]
+    fn pdf_cache_hit_precedes_parsing_and_rasterization() {
+        let cfg = IngestConfig {
+            pdf_flights: Default::default(), pdf_max_pages: 8, pdf_dpi: 96,
+            video_max_frames: 0, video_fps: 1.0, video_scene_threshold: 0.0,
+            video_patch_hw: 56, video_max_frame_tokens: 64, stt_url: String::new(),
+            stt_api_key: None, stt_model: String::new(), stt_language: String::new(),
+            allow_private_media_urls: false, tokenizer: Arc::new(GlimmerTokenizer::from_test_vocab(&[b"a"])),
+        };
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let bytes = b"%PDF-invalid".to_vec();
+        let key = (hash_bytes_128(&bytes), 8, 96);
+        let worker = std::thread::spawn(move || {
+            preprocess_pdf(bytes, &cfg, &Arc::new(AtomicBool::new(false)), &tx)
+        });
+        match rx.blocking_recv().unwrap() {
+            SchedulerCmd::PdfLookup { key: requested, reply } => {
+                assert_eq!(requested, key);
+                assert!(reply.send(Some(vec![PdfPageContent::DigitalText { page: 1, text: "cached".into() }])).is_ok());
+            }
+            _ => panic!("expected lookup before page encoding"),
+        }
+        assert!(matches!(&worker.join().unwrap().unwrap()[..],
+            [PdfPageContent::DigitalText { page: 1, text }] if text == "cached"));
+        assert!(rx.blocking_recv().is_none());
     }
 
     #[test]

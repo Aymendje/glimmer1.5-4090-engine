@@ -1,4 +1,5 @@
 use crate::weights::ModelWeights;
+use crate::zero_entropy::Race;
 use anyhow::{bail, ensure, Context, Result};
 use glimmer_core::gguf::{dequantize_slice, f16_bits_to_f32, GgmlType, GgufFile, GgufValue};
 use glimmer_cuda::runtime::{
@@ -62,6 +63,23 @@ fn dflash_xorshift64(state: &mut u64) -> f64 {
     x ^= x << 17;
     *state = x;
     (x >> 11) as f64 / ((1u64 << 53) as f64)
+}
+
+// A draw-dependent gate must stop the NEXT proposal. Dropping the token just drawn
+// changes the proposal distribution seen by rejection sampling.
+fn sample_proposal(q: &[f32], cumulative: &mut f32, cutoff: f32, rng: &mut u64) -> Option<usize> {
+    if cutoff > 0.0 && *cumulative < cutoff { return None; }
+    let mut u = dflash_xorshift64(rng) * q.iter().map(|&p| f64::from(p)).sum::<f64>();
+    let mut last = None;
+    for (idx, &p) in q.iter().enumerate() {
+        if p <= 0.0 { continue; }
+        last = Some(idx);
+        u -= f64::from(p);
+        if u < 0.0 { break; }
+    }
+    let pick = last?;
+    *cumulative *= q[pick];
+    Some(pick)
 }
 
 pub enum DrafterLinear {
@@ -1240,22 +1258,8 @@ impl DFlash2Drafter {
                         }
                     }
                 }
-                // Skip candidates that top-p removed: the target can never accept a token with q = 0.
-                let mut r = dflash_xorshift64(rng_state) as f32;
-                let mut pick = best;
-                for j in (0..self.top_k).filter(|&j| q_probs[j] > 0.0) {
-                    r -= q_probs[j];
-                    if r <= 0.0 {
-                        pick = j;
-                        break;
-                    }
-                }
-                if min_p > 0.0 {
-                    all_prob *= q_probs[pick];
-                    if all_prob < min_p {
-                        break;
-                    }
-                }
+                let Some(pick) = sample_proposal(&q_probs[..self.top_k], &mut all_prob, min_p, rng_state)
+                    else { break };
                 pick
             };
 
@@ -1284,6 +1288,7 @@ impl DFlash2Drafter {
         min_p: f32,
         temperature: f32,
         logit_scale: f32,
+        race: Option<Race>,
     ) -> Result<DraftTree> {
         let cap_nodes = max_nodes.clamp(1, 16);
         let branch_cap = max_branch.clamp(1, self.top_k);
@@ -1362,6 +1367,9 @@ impl DFlash2Drafter {
                 let inv_sum = 1.0 / sum_exp.max(1e-30);
                 for j in 0..this.top_k {
                     probs[j] *= inv_sum;
+                }
+                if let Some(race) = race {
+                    race.transform(depth, &cand_ids[..this.top_k], &mut probs[..this.top_k]);
                 }
                 let mut order: [usize; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
                 order[..this.top_k].sort_unstable_by(|&a, &b| probs[b].total_cmp(&probs[a]));
@@ -1444,10 +1452,11 @@ impl DFlash2Drafter {
         min_p: f32,
         use_cuda_graphs: bool,
         temperature: f32,
+        race: Option<Race>,
     ) -> Result<DraftTree> {
         let offer = max_offer.min(self.block_size - 1);
         if offer == 0 {
-            return self.build_draft_tree(last_tok, 0, 0, 1, 1, 0.0, temperature, weights.hparams.logit_scale);
+            return self.build_draft_tree(last_tok, 0, 0, 1, 1, 0.0, temperature, weights.hparams.logit_scale, race);
         }
         ensure!(df_slot < self.max_slots, "df_slot {df_slot} >= {}", self.max_slots);
         let b = self.block_size;
@@ -1502,6 +1511,7 @@ impl DFlash2Drafter {
             min_p,
             temperature,
             weights.hparams.logit_scale,
+            race,
         )
     }
 
@@ -1803,21 +1813,8 @@ impl DFlash2Drafter {
                             }
                         }
                     }
-                    let mut r = dflash_xorshift64(&mut rng_states[s]) as f32;
-                    let mut pick = 0usize;
-                    for j in 0..self.top_k {
-                        r -= q_probs[j];
-                        if r <= 0.0 {
-                            pick = j;
-                            break;
-                        }
-                    }
-                    if min_p > 0.0 {
-                        all_prob *= q_probs[pick];
-                        if all_prob < min_p {
-                            break;
-                        }
-                    }
+                    let Some(pick) = sample_proposal(&q_probs[..self.top_k], &mut all_prob, min_p, &mut rng_states[s])
+                        else { break };
                     pick
                 };
                 let chosen = cand_ids[chosen_idx];
@@ -1858,6 +1855,7 @@ impl DFlash2Drafter {
         min_p: f32,
         use_cuda_graphs: bool,
         temperatures: &[f32],
+        races: &[Option<Race>],
     ) -> Result<Vec<DraftTree>> {
         let n_seqs = df_slots.len();
         ensure!(n_seqs >= 2 && n_seqs <= self.max_slots, "draft_trees_batched expects 2..=4 seqs, got {n_seqs}");
@@ -2044,6 +2042,7 @@ impl DFlash2Drafter {
             min_p,
             temperatures,
             weights.hparams.logit_scale,
+            races,
         )
     }
 
@@ -2061,6 +2060,7 @@ impl DFlash2Drafter {
         min_p: f32,
         temperatures: &[f32],
         logit_scale: f32,
+        races: &[Option<Race>],
     ) -> Result<Vec<DraftTree>> {
         static TREE_GREEDY_SCALE: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
         static TREE_SAMPLE_MULT: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
@@ -2125,6 +2125,9 @@ impl DFlash2Drafter {
                 let inv_sum = 1.0 / sum_exp.max(1e-30);
                 for j in 0..self.top_k {
                     probs[j] *= inv_sum;
+                }
+                if let Some(race) = races[seq_idx] {
+                    race.transform(depth, &cand_ids[..self.top_k], &mut probs[..self.top_k]);
                 }
                 let mut order: [usize; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
                 order[..self.top_k].sort_unstable_by(|&a, &b| probs[b].total_cmp(&probs[a]));
@@ -2868,4 +2871,19 @@ mod tests {
         history.extend([1, 2, 3, 4, 5, 6, 7]);
         assert_eq!(find_suffix_continuation(&history, 8, 3), Some((8, vec![501, 502, 503])));
     }
+}
+
+#[test]
+fn linear_cutoff_only_stops_after_the_complete_draw() {
+    let mut state = 42;
+    let mut rare = 0usize;
+    for _ in 0..50_000 {
+        let mut prob = 1.0;
+        let first = sample_proposal(&[0.8, 0.0, 0.2], &mut prob, 0.3, &mut state).unwrap();
+        assert_ne!(first, 1);
+        let next = sample_proposal(&[1.0], &mut prob, 0.3, &mut state);
+        assert_eq!(next.is_none(), first == 2);
+        rare += usize::from(first == 2);
+    }
+    assert!(rare.abs_diff(10_000) < 500);
 }
