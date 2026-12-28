@@ -11,6 +11,10 @@ permissions:
   contents: read
   packages: write
 
+# One at a time, so that two releases can't both move `latest`.
+concurrency:
+  group: release-image
+
 jobs:
   image:
     runs-on: ubuntu-24.04
