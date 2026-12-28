@@ -4222,12 +4222,16 @@ impl HeaderSet {
 pub struct ToolCallChannelGuard {
     /// The tools this request may call.
     schemas: Arc<BTreeMap<String, Arc<ToolParamSchema>>>,
-    /// Legal headers normally, before a required call, and before a required call once there was a note.
-    headers: Arc<[HeaderSet; 3]>,
+    /// Legal headers normally, before a required call, before a required call once there was a note, and
+    /// after the only call.
+    headers: Arc<[HeaderSet; 4]>,
     in_header: bool,
     header_buf: Vec<u8>,
     active_fsm: Option<ToolCallFsm>,
     require_tool_call: bool,
+    single_call: bool,
+    /// A JSON answer has to follow the only call.
+    answer_due: bool,
     emitted_tool_call: bool,
     /// The model has already written its note on the `commentary` channel.
     noted: bool,
@@ -4259,6 +4263,7 @@ impl ToolCallChannelGuard {
             // may pick an unrelated tool. Only one note, so the call has to follow.
             HeaderSet::new(std::iter::once(NOTE_CHANNEL).chain(own).chain(names()), false),
             HeaderSet::new(own.into_iter().chain(names()), false),
+            HeaderSet::new(std::iter::once("user"), true),
         ];
         let mut guard = Self {
             headers: Arc::new(headers),
@@ -4267,6 +4272,8 @@ impl ToolCallChannelGuard {
             header_buf: Vec::new(),
             active_fsm: None,
             require_tool_call,
+            single_call: false,
+            answer_due: false,
             emitted_tool_call: false,
             noted: false,
             failed: false,
@@ -4285,6 +4292,14 @@ impl ToolCallChannelGuard {
         guard
     }
 
+    /// Allow no more than one call. It ends the reply, unless an answer in JSON is due. A model that wanted
+    /// to make another call would otherwise go on announcing it until it runs out of tokens.
+    pub fn allow_single_call(mut self, single: bool, answer_due: bool) -> Self {
+        self.single_call = single;
+        self.answer_due = answer_due;
+        self
+    }
+
     /// The tools this request may call.
     pub fn tool_names(&self) -> impl Iterator<Item = &str> {
         self.schemas.keys().map(String::as_str)
@@ -4295,13 +4310,17 @@ impl ToolCallChannelGuard {
     }
 
     fn headers(&self) -> &HeaderSet {
-        &self.headers[if self.must_call() { 1 + usize::from(self.noted) } else { 0 }]
+        &self.headers[match self.emitted_tool_call {
+            false if self.require_tool_call => 1 + usize::from(self.noted),
+            true if self.single_call => 3,
+            _ => 0,
+        }]
     }
 
     pub fn allows_token(&self, tok_id: u32, tok: &GlimmerTokenizer) -> bool {
         if let Some(ref fsm) = self.active_fsm {
             if tok_id == EOT_ID || tok_id == EOM_ID || tok_id == EOS_ID {
-                return fsm.can_end();
+                return fsm.can_end() && (tok_id != EOM_ID || !self.single_call || self.answer_due);
             }
             return tok.token_bytes(tok_id).is_some_and(|raw| !raw.is_empty() && fsm.can_accept_bytes(raw));
         }
@@ -5629,6 +5648,39 @@ mod tests {
         g.commit_token(tool, &tok);
         g.commit_token(MESSAGE_ID, &tok);
         assert!(g.active_fsm.is_some() && !g.failed);
+    }
+
+    #[test]
+    fn a_single_call_is_the_last_one() {
+        let tok = GlimmerTokenizer::from_test_vocab(&[
+            b" to=weather", b" to=user", b" to=self", b" to=commentary", b"assistant", b"</atem:invoke>",
+            b"<atem:invoke name=\"weather\"></atem:invoke>",
+        ]);
+        let (tool, user, own, note, assistant, close, call) = (0, 1, 2, 3, 4, 5, 6);
+        let tools = [serde_json::json!({"function": {"name": "weather"}})];
+        let prefix = " to=weather<|message|><atem:function_calls>\n<atem:invoke name=\"weather\">\n";
+        for (forced, required) in [(None, false), (None, true), (Some(prefix), false)] {
+            for (single, answer_due) in [(false, false), (true, false), (true, true)] {
+                let mut g = ToolCallChannelGuard::new(&tools, forced, false, required, true)
+                    .allow_single_call(single, answer_due);
+                let first = if forced.is_some() { vec![close] } else { vec![assistant, tool, MESSAGE_ID, call] };
+                for t in first {
+                    assert!(g.allows_token(t, &tok), "the first call is always fine");
+                    g.commit_token(t, &tok);
+                }
+                assert!(g.allows_token(EOT_ID, &tok), "the reply may end here");
+                assert_eq!(g.allows_token(EOM_ID, &tok), !single || answer_due, "and has to, if nothing may follow");
+                g.commit_token(EOM_ID, &tok);
+                g.commit_token(START_ID, &tok);
+                for (header, legal) in [(tool, !single), (own, !single), (note, !single), (user, true)] {
+                    assert_eq!(g.allows_token(header, &tok), legal);
+                    assert_eq!(g.header_tokens(&tok).contains(&header), legal, "the shortcut must agree");
+                }
+                g.commit_token(tool, &tok);
+                g.commit_token(MESSAGE_ID, &tok);
+                assert_eq!(g.failed, single);
+            }
+        }
     }
 
     /// The definition of constrained sampling, written without any of the engine's shortcuts: forbidden

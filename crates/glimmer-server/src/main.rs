@@ -245,6 +245,9 @@ struct ChatCompletionRequest {
     tools: Option<Vec<serde_json::Value>>,
     #[serde(default)]
     tool_choice: Option<serde_json::Value>,
+    /// `false` allows one tool call per reply at most.
+    #[serde(default)]
+    parallel_tool_calls: Option<bool>,
     #[serde(default)]
     reasoning_effort: Option<String>,
     #[serde(default)]
@@ -939,6 +942,7 @@ async fn chat_completions(
         forced_tool_name,
         forced_tool_prefix,
         require_tool_call,
+        single_tool_call: req.parallel_tool_calls == Some(false),
         params,
         logit_bias,
         json_schema,

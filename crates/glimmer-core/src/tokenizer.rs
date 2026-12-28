@@ -1205,6 +1205,8 @@ pub struct GlimmerStreamParser {
     tool_param_types: Option<ToolParamTypes>,
     /// The only tools that may be called, if there is such a list.
     allowed_tools: Option<BTreeSet<String>>,
+    /// Refuse every call after the first.
+    single_call: bool,
     refused_tool: Option<String>,
 }
 
@@ -1250,6 +1252,7 @@ impl GlimmerStreamParser {
             reasoning_break: false,
             tool_param_types,
             allowed_tools: None,
+            single_call: false,
             refused_tool: None,
         }
     }
@@ -1261,6 +1264,12 @@ impl GlimmerStreamParser {
         self
     }
 
+    /// Accept no more than one call, and treat another one like a call to a tool that isn't allowed.
+    pub fn allow_single_call(mut self, single: bool) -> Self {
+        self.single_call = single;
+        self
+    }
+
     /// The tool of a call that was not allowed. The reply must not be used then.
     pub fn refused_tool(&self) -> Option<&str> {
         self.refused_tool.as_deref()
@@ -1268,7 +1277,8 @@ impl GlimmerStreamParser {
 
     /// Whether a call to `name` may be emitted from a message addressed to `recipient`.
     fn may_call(&mut self, name: &str, recipient: &str) -> bool {
-        let ok = self.allowed_tools.as_ref().is_none_or(|t| name == recipient && t.contains(name));
+        let ok = self.allowed_tools.as_ref().is_none_or(|t| name == recipient && t.contains(name))
+            && !(self.single_call && !self.reply.tool_calls.is_empty());
         if !ok {
             self.refused_tool.get_or_insert_with(|| name.to_string());
         }

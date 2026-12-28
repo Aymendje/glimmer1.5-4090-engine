@@ -166,6 +166,8 @@ pub struct JobRequest {
     pub forced_tool_name: Option<String>,
     pub forced_tool_prefix: Option<String>,
     pub require_tool_call: bool,
+    /// The reply may have one tool call at most (`parallel_tool_calls: false`).
+    pub single_tool_call: bool,
     pub params: SampleParams,
     pub logit_bias: Option<HashMap<u32, f32>>,
     pub json_schema: Option<Arc<CompiledSchema>>,
@@ -1276,7 +1278,8 @@ fn build_sampling_guards(req: &JobRequest) -> SamplingGuards {
         req.started_in_user,
         req.require_tool_call,
         req.effort != "off" && req.effort != "none",
-    );
+    )
+    .allow_single_call(req.single_tool_call, json.is_some());
     SamplingGuards { json, tool: Some(tool) }
 }
 
@@ -1290,6 +1293,7 @@ fn build_parser(req: &JobRequest, guards: &SamplingGuards) -> GlimmerStreamParse
         Some(extract_tool_param_types(req.tools.as_deref())),
     )
     .allow_only_tools(guards.tool.iter().flat_map(|t| t.tool_names()).map(str::to_string))
+    .allow_single_call(req.single_tool_call)
 }
 
 /// OpenAI `finish_reason`. `ended` means the model ended its reply or wrote a stop sequence. Otherwise
@@ -1624,7 +1628,7 @@ impl ContentLogprobs {
 }
 
 fn undeclared_tool(name: &str) -> String {
-    format!("the model tried to call the tool \"{name}\", which this request does not allow")
+    format!("the model tried to make a call to \"{name}\", which this request does not allow")
 }
 
 fn push_and_check_finish(
@@ -3334,6 +3338,7 @@ mod tests {
             forced_tool_name: None,
             forced_tool_prefix: None,
             require_tool_call: false,
+            single_tool_call: false,
             params: SampleParams::default(),
             logit_bias: None,
             json_schema: None,
@@ -3528,6 +3533,28 @@ mod tests {
             assert_eq!((got.calls.len(), got.content.as_str()), (1, "sunny"));
             let got = deliver(test_request(None), &tok, &[user, MESSAGE_ID, words, EOT_ID], sampler_errs);
             assert_eq!((got.content.as_str(), got.end.unwrap().1), ("sunny", "stop"));
+        }
+        // A second call, with tags and without. If only one is allowed, nothing of the second may be sent.
+        for second in [&[forecast, MESSAGE_ID, open, param, close][..], &[forecast, MESSAGE_ID, empty]] {
+            for (single, sampler_errs) in [(false, false), (false, true), (true, true)] {
+                if !single && !sampler_errs && second.len() == 3 {
+                    continue; // the guard insists on tags
+                }
+                let (mut req, events) = test_request(tools(&["forecast"]));
+                req.single_tool_call = single;
+                let reply = then(if single { &second[..2] } else { second });
+                let got = deliver((req, events), &tok, &[&reply[..], if single { &[] } else { &[EOT_ID] }].concat(), sampler_errs);
+                assert_eq!(got.calls.len(), if single { 1 } else { 2 });
+                assert_eq!(got.end.is_err(), single);
+            }
+        }
+        for single in [false, true] {
+            let mut req = test_request(tools(&["forecast"])).0;
+            req.single_tool_call = single;
+            let mut guards = build_sampling_guards(&req);
+            call.iter().for_each(|&id| guards.commit_token(id, &tok));
+            assert_eq!(guards.allows_token(EOM_ID, &tok), !single, "the sampler must not go on either");
+            assert!(guards.allows_token(EOT_ID, &tok));
         }
         // Bodies without tags: plain JSON and nothing at all are calls, if the tool was declared.
         for body in [&[forecast, MESSAGE_ID, empty, EOT_ID][..], &[forecast, MESSAGE_ID, EOT_ID]] {
@@ -3743,6 +3770,7 @@ mod tests {
                 forced_tool_name: None,
                 forced_tool_prefix: None,
                 require_tool_call: false,
+                single_tool_call: false,
                 params: SampleParams::default(),
                 logit_bias: None,
                 json_schema: None,

@@ -239,6 +239,7 @@ Short interactive requests, such as a voice assistant's, go ahead of long ones:
 
 - **Tools**: the model can only call tools that the request declares, and with a named `tool_choice` only that one. Without `tools`, or with `tool_choice: "none"`, it can't call any. A `tool_choice` that isn't valid or can't be satisfied gets HTTP 400. So does a tool without a name, or with a name the model can't write in a call: one that contains `<|message|>` or `">`, or has spaces around it. Tools named `self`, `user` or `commentary` are left out: the model uses these names for its own messages and can't call them.
 - **Required calls**: with `tool_choice: "required"` or a named tool, a reply that ends without the call is an error. That includes a stop sequence in the text before the call.
+- **`parallel_tool_calls`**: `false` allows one tool call per reply at most. The reply ends with that call, unless `response_format` still requires an answer. Vision streams take it in the session's settings and in queries.
 - **Cut-off replies**: `finish_reason` is `length` whenever `max_tokens` or the context limit ended the reply, even if it already contains complete tool calls. More could have followed.
 - **`logprobs`**: every visible token has one entry, sent with the text that completes the token. If a stop sequence begins inside a token, that token has no entry, because its bytes would show hidden text.
 - **Vision streams**: `query_result`, `event` and the HTTP query reply have a `finish_reason` (`stop`, `tool_calls` or `length`), as in chat completions. If it is `length`, `json` and `tool_calls` are null, also for calls that were already complete, and `content` has the text so far. `truncated_tool_call` is true if the reply was cut off inside a call. A cut in the message header before a call doesn't count.
@@ -255,7 +256,7 @@ Short interactive requests, such as a voice assistant's, go ahead of long ones:
 ### Upgrading from `v2.18.0`
 
 - **Saved cache**: old snapshots are ignored once, because the new ones carry checksums.
-- **Tools**: calls to undeclared tools no longer reach the client. An unknown `tool_choice` is an error instead of `auto`, and so is a tool without a name. A stop sequence before a required call is an error instead of a normal reply.
+- **Tools**: calls to undeclared tools no longer reach the client. An unknown `tool_choice` is an error instead of `auto`, and so is a tool without a name. A stop sequence before a required call is an error instead of a normal reply. `parallel_tool_calls: false` is obeyed.
 - **Cut-off replies**: `finish_reason` is `length` instead of `tool_calls` if a reply was cut off after a complete call.
 - **Vision streams**: `tool_choice` was ignored. Now `none` is obeyed, and anything but `none` and `auto` is an error.
 - **Vision streams**: `json` and `tool_calls` are null in replies that were cut off. See [above](#tool-calls-stop-sequences-and-cut-off-replies).

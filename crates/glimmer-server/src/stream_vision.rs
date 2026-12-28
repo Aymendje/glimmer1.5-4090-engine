@@ -93,6 +93,9 @@ pub struct StreamConfig {
     /// Applies to the watch prompt, and to every query that doesn't have its own.
     #[serde(default)]
     pub tool_choice: StreamToolChoice,
+    /// `false` allows one tool call per reply at most. Queries inherit it like `tool_choice`.
+    #[serde(default = "default_parallel_tool_calls")]
+    pub parallel_tool_calls: bool,
     /// Vision token budget per encoded frame (`64..=4096`; default `512` for fast camera/screen push).
     #[serde(default = "default_max_vision_tokens")]
     pub max_vision_tokens: usize,
@@ -133,6 +136,9 @@ fn default_system_prompt() -> String {
 fn default_watch_prompt() -> String {
     DEFAULT_WATCH_PROMPT.to_string()
 }
+fn default_parallel_tool_calls() -> bool {
+    true
+}
 fn default_max_vision_tokens() -> usize {
     512
 }
@@ -164,6 +170,7 @@ impl Default for StreamConfig {
             response_format: Some(serde_json::json!({"type": "json_object"})),
             tools: None,
             tool_choice: StreamToolChoice::Auto,
+            parallel_tool_calls: default_parallel_tool_calls(),
             max_vision_tokens: default_max_vision_tokens(),
             temporal_pair: false,
             max_history_frames: default_max_history_frames(),
@@ -202,6 +209,7 @@ pub struct StreamConfigPatch {
     pub tools: Option<Option<Vec<serde_json::Value>>>,
     #[serde(default, deserialize_with = "present")]
     pub tool_choice: Option<Option<serde_json::Value>>,
+    pub parallel_tool_calls: Option<bool>,
     pub max_vision_tokens: Option<usize>,
     pub temporal_pair: Option<bool>,
     pub max_history_frames: Option<usize>,
@@ -304,6 +312,9 @@ impl StreamConfig {
         }
         if let Some(v) = tool_choice {
             self.tool_choice = v;
+        }
+        if let Some(v) = p.parallel_tool_calls {
+            self.parallel_tool_calls = v;
         }
         if let Some(v) = p.max_vision_tokens {
             self.max_vision_tokens = v;
@@ -1034,6 +1045,7 @@ pub struct StreamQueryRequest {
     pub response_format: Option<serde_json::Value>,
     pub tools: Option<Vec<serde_json::Value>>,
     pub tool_choice: Option<serde_json::Value>,
+    pub parallel_tool_calls: Option<bool>,
     pub max_frames: Option<usize>,
     /// Optional per-query vision token override when encoding an unencoded fresh frame (e.g. 1536 for reading small text!).
     pub max_vision_tokens: Option<usize>,
@@ -1179,6 +1191,7 @@ async fn run_stream_inference(
     current_ts_s: f64,
     response_format: Option<&serde_json::Value>,
     tools: Option<Vec<serde_json::Value>>,
+    parallel_tool_calls: bool,
     max_tokens: usize,
     temperature: f32,
     effort: &str,
@@ -1233,6 +1246,7 @@ async fn run_stream_inference(
         forced_tool_name: None,
         forced_tool_prefix: None,
         require_tool_call: false,
+        single_tool_call: !parallel_tool_calls,
         params,
         logit_bias: None,
         json_schema,
@@ -1473,6 +1487,7 @@ async fn process_pushed_frame(
             entry.ts_s,
             cfg_snapshot.response_format.as_ref(),
             cfg_snapshot.tools.clone().filter(|_| cfg_snapshot.tool_choice == StreamToolChoice::Auto),
+            cfg_snapshot.parallel_tool_calls,
             cfg_snapshot.max_tokens,
             cfg_snapshot.temperature,
             &cfg_snapshot.reasoning_effort,
@@ -1644,6 +1659,7 @@ async fn execute_stream_query(
         current_ts_s,
         rf,
         tools,
+        q.parallel_tool_calls.unwrap_or(cfg.parallel_tool_calls),
         max_tokens,
         temperature,
         &effort,

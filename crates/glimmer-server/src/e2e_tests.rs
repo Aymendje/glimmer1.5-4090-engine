@@ -589,6 +589,74 @@ async fn only_tools_that_can_be_called_count() {
     }
 }
 
+/// `parallel_tool_calls: false` reaches the guard and the parser from every place it can be set.
+#[tokio::test]
+async fn one_tool_call_at_a_time_if_the_client_asks() {
+    use serde_json::json;
+    const CALL: &str = "<atem:invoke name=\"t\"></atem:invoke>";
+    let twice = [" to=t", MESSAGE, CALL, EOM, START, " to=t", MESSAGE, CALL, EOT];
+    let once = [&twice[..3], &[EOT]].concat();
+    let number = json!({"type": "json_schema", "json_schema": {"name": "n", "schema": {"type": "integer", "minimum": 100, "maximum": 999}}});
+    let then_json = [&twice[..5], &[" to=user", MESSAGE, "123", EOT]].concat();
+    for stream in [false, true] {
+        for (option, reply, calls) in [
+            (json!({}), &twice[..], 2),
+            (json!({"parallel_tool_calls": true}), &twice, 2),
+            (json!({"parallel_tool_calls": null}), &twice, 2),
+            (json!({"parallel_tool_calls": false}), &once, 1),
+            // Without the call, the reply is as free as ever. With a schema, the answer still has to follow.
+            (json!({"parallel_tool_calls": false}), &[" to=commentary", MESSAGE, "note", EOM, START, " to=t", MESSAGE, CALL, EOT], 1),
+            (json!({"parallel_tool_calls": false, "response_format": number}), &then_json, 1),
+        ] {
+            let mut request = json!({"tools": [tool("t"), tool("other")]});
+            request.as_object_mut().unwrap().extend(option.as_object().unwrap().clone());
+            let text = chat(request, stream, reply).await;
+            assert_eq!(text.matches(r#""name":"t""#).count(), calls, "{option}: {text}");
+            assert!(text.contains(r#""finish_reason":"tool_calls""#), "{option}: {text}");
+        }
+    }
+
+    let mut srv = start(None).await;
+    let _conn = send(srv.addr, "POST", "/v1/chat/completions", "", &format!("{CHAT},\"parallel_tool_calls\":false}}")).await;
+    assert!(within("chat", srv.jobs.recv()).await.unwrap().single_tool_call);
+    let mut ws = Ws::open(srv.addr, "cam").await;
+    ws.text(json!({"type": "config", "mode": "on_demand", "tools": [tool("t")], "reasoning_effort": "low"})).await;
+    assert_eq!(ws.read_until("config_ack").await["config"]["parallel_tool_calls"], true);
+    ws.frame(2, &png(9)).await;
+    for (settings, query, single) in [
+        (json!({}), json!({}), false),
+        (json!({}), json!({"parallel_tool_calls": false}), true),
+        (json!({}), json!({}), false), // that was for one query only
+        (json!({"parallel_tool_calls": false}), json!({}), true),
+        (json!({"max_tokens": 99}), json!({"tools": [tool("t")]}), true),
+        (json!({}), json!({"parallel_tool_calls": true}), false),
+        (json!({"parallel_tool_calls": true}), json!({}), false),
+    ] {
+        let what = format!("{settings} then {query}");
+        let (mut settings, mut query) = (settings, query);
+        settings["type"] = "config".into();
+        ws.text(settings).await;
+        ws.read_until("config_ack").await;
+        query["type"] = "query".into();
+        query["prompt"] = "What is this?".into();
+        ws.text(query).await;
+        let job = within("query", srv.jobs.recv()).await.unwrap();
+        assert_eq!(job.single_tool_call, single, "{what}");
+        write_reply(job, if single { &once } else { &twice });
+        let calls = ws.read_until("query_result").await["tool_calls"].as_array().map_or(0, Vec::len);
+        assert_eq!(calls, if single { 1 } else { 2 }, "{what}");
+    }
+    for (i, parallel) in [false, true].into_iter().enumerate() {
+        ws.text(json!({"type": "config", "mode": "watch", "min_interval_ms": 0, "response_format": null, "parallel_tool_calls": parallel})).await;
+        ws.read_until("config_ack").await;
+        ws.frame(2, &png(120 + 100 * i as u8)).await;
+        let job = within("watch", srv.jobs.recv()).await.unwrap();
+        assert_eq!(job.single_tool_call, !parallel);
+        write_reply(job, if parallel { &twice } else { &once });
+        assert_eq!(ws.read_until("event").await["tool_calls"].as_array().unwrap().len(), if parallel { 2 } else { 1 });
+    }
+}
+
 /// `tool_choice` in a vision stream: for one query, for the session, and through every way to set it.
 #[tokio::test]
 async fn vision_streams_obey_tool_choice() {
