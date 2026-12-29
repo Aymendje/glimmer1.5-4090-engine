@@ -642,7 +642,12 @@ impl<'a> Compiler<'a> {
                     return Err(Unsatisfiable("`minimum` is above `maximum`".into()).into());
                 }
             }
-            return Ok(NumberSpec { integer, min, max, int: None });
+            let spec = NumberSpec { integer, min, max, int: None };
+            ensure!(
+                !spec.is_bounded() || crate::json_fsm::can_be_written(&spec),
+                "unsupported JSON Schema limits: no number between them can be written in {MAX_BOUNDED_DIGITS} digits"
+            );
+            return Ok(spec);
         }
 
         if min.is_none() && max.is_none() && step.is_none() {
@@ -889,8 +894,8 @@ impl<'a> Compiler<'a> {
 
     /// A schema that accepts exactly the values both `a` and `b` accept.
     fn merge(&mut self, a: &Value, b: &Value) -> Result<Value> {
-        let a = self.inline_ref(a)?;
-        let b = self.inline_ref(b)?;
+        let a = with_numeric_limits(self.inline_ref(a)?)?;
+        let b = with_numeric_limits(self.inline_ref(b)?)?;
         let (ma, mb) = match (&a, &b) {
             (Value::Bool(false), _) | (_, Value::Bool(false)) => {
                 return Err(Unsatisfiable("a combined schema is `false`".into()).into())
@@ -967,10 +972,10 @@ impl<'a> Compiler<'a> {
                     Value::Array(both)
                 }
                 "const" => return Err(Unsatisfiable("combined `const` values differ".into()).into()),
-                "minimum" | "minLength" | "minItems" | "minProperties" => pick_number(va, vb, true),
-                "maximum" | "maxLength" | "maxItems" | "maxProperties" => pick_number(va, vb, false),
-                "exclusiveMinimum" if va.is_number() && vb.is_number() => pick_number(va, vb, true),
-                "exclusiveMaximum" if va.is_number() && vb.is_number() => pick_number(va, vb, false),
+                "minimum" | "minLength" | "minItems" | "minProperties" => pick_number(va, vb, true)?,
+                "maximum" | "maxLength" | "maxItems" | "maxProperties" => pick_number(va, vb, false)?,
+                "exclusiveMinimum" => pick_number(va, vb, true)?,
+                "exclusiveMaximum" => pick_number(va, vb, false)?,
                 "uniqueItems" => Value::Bool(va == &Value::Bool(true) || vb == &Value::Bool(true)),
                 "items" if !va.is_array() && !vb.is_array() => all_of(va, vb),
                 "allOf" => {
@@ -1159,17 +1164,18 @@ impl<'a> Compiler<'a> {
                     }
                     Node::Object(o) => {
                         let mut deepest = 0;
-                        let mut usable = 0u32;
+                        let mut optional = Vec::new();
                         for (v, &req) in o.vals.iter().zip(&o.required) {
                             let vd = v.map_or(UNPRODUCTIVE, |v| d[v as usize]);
-                            usable += u32::from(vd != UNPRODUCTIVE);
-                            if req {
-                                deepest = deepest.max(vd);
-                            }
+                            if req { deepest = deepest.max(vd) } else { optional.push(vd) }
                         }
-                        let open = o.additional.is_some_and(|a| d[a as usize] != UNPRODUCTIVE);
-                        if !open && usable < o.min_props {
-                            deepest = UNPRODUCTIVE;
+                        // `minProperties` may ask for more keys than the required ones: the shallowest of the rest.
+                        let more = o.min_props.saturating_sub(o.n_required) as usize;
+                        if more > 0 {
+                            optional.sort_unstable();
+                            let listed = optional.get(more - 1).copied().unwrap_or(UNPRODUCTIVE);
+                            let other = o.additional.map_or(UNPRODUCTIVE, |a| d[a as usize]);
+                            deepest = deepest.max(listed.min(other));
                         }
                         deepest.saturating_add(1)
                     }
@@ -1415,16 +1421,33 @@ fn exact_integer(v: &Value) -> Option<i128> {
     v.as_i64().map(i128::from).or_else(|| v.as_u64().map(i128::from))
 }
 
-fn pick_number(a: &Value, b: &Value, want_max: bool) -> Value {
+/// Draft 4 wrote `exclusiveMinimum: true` next to `minimum`. Combined with another schema's `minimum`, the flag
+/// would apply to the wrong number, so write it as a limit of its own first.
+fn with_numeric_limits(mut schema: Value) -> Result<Value> {
+    let Some(m) = schema.as_object_mut() else { return Ok(schema) };
+    for (limit, flag) in [("minimum", "exclusiveMinimum"), ("maximum", "exclusiveMaximum")] {
+        let Some(exclusive) = m.get(flag).and_then(Value::as_bool) else { continue };
+        m.remove(flag);
+        if let Some(value) = m.remove(limit) {
+            ensure!(value.is_number(), "JSON Schema `{limit}` must be a number");
+            m.insert(if exclusive { flag } else { limit }.into(), value);
+        }
+    }
+    Ok(schema)
+}
+
+/// The stricter of two limits.
+fn pick_number(a: &Value, b: &Value, want_max: bool) -> Result<Value> {
+    ensure!(a.is_number() && b.is_number(), "JSON Schema limits must be numbers, not {a} and {b}");
     let whole = |v: &Value| {
         let exact = |f: &f64| f.fract() == 0.0 && f.abs() < 1e30;
         exact_integer(v).or_else(|| v.as_f64().filter(exact).map(|f| f as i128))
     };
     if let (Some(x), Some(y)) = (whole(a), whole(b)) {
-        return if (y > x) == want_max { b.clone() } else { a.clone() };
+        return Ok(if (y > x) == want_max { b.clone() } else { a.clone() });
     }
     let (x, y) = (a.as_f64().unwrap_or(0.0), b.as_f64().unwrap_or(0.0));
-    if (y > x) == want_max { b.clone() } else { a.clone() }
+    Ok(if (y > x) == want_max { b.clone() } else { a.clone() })
 }
 
 fn intersect_types(a: &Value, b: &Value) -> Result<Value> {

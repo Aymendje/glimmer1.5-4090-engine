@@ -67,6 +67,16 @@ struct ExtraKey {
     prev: Option<Arc<ExtraKey>>,
 }
 
+impl Drop for ExtraKey {
+    /// Frees the list in a loop. One call per key would overflow the stack after some 100,000 of them.
+    fn drop(&mut self) {
+        let mut next = self.prev.take();
+        while let Some(mut key) = next.and_then(|key| Arc::try_unwrap(key).ok()) {
+            next = key.prev.take();
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ObjPhase {
     KeyOrEnd,
@@ -924,11 +934,9 @@ fn feasible(spec: &NumberSpec, n: &NumState) -> bool {
     if !spec.is_bounded() {
         return true;
     }
-    // Every value with this prefix lies in [mant*10^k, (mant+1)*10^k) for some number k of extra digits.
-    let extra = match n.stage {
-        NumStage::IntDigits => MAX_BOUNDED_DIGITS - n.digits.min(MAX_BOUNDED_DIGITS),
-        _ => 0,
-    };
+    let rest = MAX_BOUNDED_DIGITS - n.digits.min(MAX_BOUNDED_DIGITS);
+    // How many more digits there may be before the decimal point.
+    let extra = if n.stage == NumStage::IntDigits { rest } else { 0 };
     if let Some(i) = spec.int {
         let (lo, hi) = if n.neg { (-i.max, -i.min) } else { (i.min, i.max) };
         if n.stage == NumStage::AfterMinus {
@@ -942,23 +950,55 @@ fn feasible(spec: &NumberSpec, n: &NumState) -> bool {
     }
     let flip = |b: Option<Bound>| b.map(|b| Bound { value: -b.value, ..b });
     let (min, max) = if n.neg { (flip(spec.max), flip(spec.min)) } else { (spec.min, spec.max) };
-    let ok = |v: f64| above(v, min) && below(v, max);
     if n.stage == NumStage::AfterMinus {
-        return max.is_none_or(|m| if m.exclusive { m.value > 0.0 } else { m.value >= 0.0 });
+        return any_first_digit(spec, n);
     }
-    if n.digits == MAX_BOUNDED_DIGITS {
-        return ok(magnitude(n.mant, n.scale));
-    }
-    (0..=extra).any(|k| {
-        let p = 10i128.pow(k);
-        let a = magnitude(n.mant.saturating_mul(p), n.scale);
-        let b = magnitude((n.mant + 1).saturating_mul(p), n.scale);
-        let inside = |v: Option<Bound>| v.is_some_and(|x| x.value >= a && x.value < b && ok(x.value));
-        ok(a)
-            || inside(min)
-            || inside(max)
-            || min.map_or(a, |m| a.max(m.value)) < max.map_or(b, |m| b.min(m.value))
+    // With all digits used, the number is one of these, divided by a power of ten. Fewer digits are the same as
+    // zeros at the end.
+    let first = n.mant * 10i128.pow(rest);
+    let last = first + 10i128.pow(rest) - 1;
+    (0..=extra).any(|k| any_within(first, last, n.scale + rest - k, min, max))
+}
+
+fn any_first_digit(spec: &NumberSpec, n: &NumState) -> bool {
+    (0..10).any(|digit| {
+        let stage = if digit == 0 { NumStage::LeadingZero } else { NumStage::IntDigits };
+        feasible(spec, &NumState { stage, mant: digit, digits: 1, ..*n })
     })
+}
+
+/// Whether the limits leave any number that can be written out in `MAX_BOUNDED_DIGITS` digits.
+pub(crate) fn can_be_written(spec: &NumberSpec) -> bool {
+    [false, true].into_iter().any(|neg| {
+        any_first_digit(spec, &NumState { node: 0, stage: NumStage::AfterMinus, neg, mant: 0, scale: 0, digits: 0 })
+    })
+}
+
+/// Whether any of the numbers `first..=last`, divided by `10^scale`, is within the limits after rounding to `f64`.
+fn any_within(first: i128, last: i128, scale: u32, min: Option<Bound>, max: Option<Bound>) -> bool {
+    // Nearly always a rough look is enough. It is off by a few units in the 16th digit.
+    let rough = |mant: i128| {
+        let v = mant as f64 / 10f64.powi(scale as i32);
+        (v * (1.0 - 1e-12), v * (1.0 + 1e-12))
+    };
+    let ((a, a_up), (_, b_up)) = (rough(first), rough(last));
+    if max.is_some_and(|m| a > m.value) || min.is_some_and(|m| b_up < m.value) {
+        return false;
+    }
+    if min.is_none_or(|m| a > m.value) && max.is_none_or(|m| a_up < m.value) {
+        return true;
+    }
+    // Larger digits never round to a smaller number, so look for the first one that reaches the lower limit.
+    let reaches = |mant: i128| above(magnitude(mant, scale), min);
+    if !reaches(last) {
+        return false;
+    }
+    let (mut low, mut high) = (first, last);
+    while low < high {
+        let mid = low + (high - low) / 2;
+        if reaches(mid) { high = mid } else { low = mid + 1 }
+    }
+    below(magnitude(low, scale), max)
 }
 
 #[cfg(test)]
@@ -1425,6 +1465,127 @@ mod tests {
         ] {
             refused(impossible);
         }
+    }
+
+    /// Every byte the grammar allows next.
+    fn legal(fsm: &JsonFsm) -> Vec<u8> {
+        let mask = fsm.allowed_first_byte_mask();
+        (0..=255).filter(|b| mask[usize::from(b >> 6)] >> (b & 63) & 1 == 1).collect()
+    }
+
+    #[test]
+    fn number_limits_never_lead_into_a_dead_end() {
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut random = move |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 33) as usize % n
+        };
+        let after = |x: f64, steps: u32| (0..steps).fold(x, |x, _| x.next_up());
+        let mut limits = vec![
+            (0.0, 100.0), (-5.5, -5.25), (1234.5, 1234.6), (0.0, 3e-29), (-3e-29, 0.0), (1.0, after(1.0, 2)), (1.0, after(1.0, 3)),
+            (-after(0.1, 2), -0.1), (1e15, after(1e15, 2)), (9.99e28, 1e29), (-1e-20, 1e-20), (999_999.5, 1_000_000.5),
+        ];
+        for _ in 0..60 {
+            let x = (random(2_000_000) as f64 - 1e6) / 10f64.powi(random(12) as i32);
+            limits.push((x, after(x, 2 + random(5) as u32)));
+        }
+        for (low, high) in limits {
+            for exclusive in [true, false] {
+                let (min, max) = if exclusive { ("exclusiveMinimum", "exclusiveMaximum") } else { ("minimum", "maximum") };
+                let start = JsonFsm::from_json_schema_value(&json!({"type": "number", min: low, max: high}));
+                for _ in 0..40 {
+                    let (mut fsm, mut text) = (start.clone(), String::new());
+                    loop {
+                        // White space is always legal around a value, but leads nowhere.
+                        let next: Vec<u8> = legal(&fsm).into_iter().filter(|b| !b.is_ascii_whitespace()).collect();
+                        if next.is_empty() || fsm.is_complete() && random(4) == 0 { break; }
+                        let b = next[random(next.len())];
+                        assert!(fsm.advance_bytes(&[b]));
+                        text.push(char::from(b));
+                    }
+                    assert!(fsm.is_complete(), "stuck after {text:?} between {low:e} and {high:e}");
+                    let v: f64 = text.parse().unwrap();
+                    let inside = if exclusive { low < v && v < high } else { low <= v && v <= high };
+                    assert!(inside, "{text} is not between {low:e} and {high:e}");
+                }
+                if !exclusive {
+                    for v in [low, high].into_iter().filter(|v| v.to_string().len() <= 30) {
+                        let mut fsm = start.clone();
+                        assert!(fsm.advance_bytes(v.to_string().as_bytes()) && fsm.is_complete(), "{v} between {low:e} and {high:e}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn limits_that_no_written_number_meets_are_refused() {
+        for schema in [
+            json!({"type": "number", "minimum": 1e35}),
+            json!({"type": "number", "maximum": -1e35}),
+            json!({"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 1e-29}),
+            json!({"type": "number", "exclusiveMinimum": 1.0, "exclusiveMaximum": 1.0f64.next_up()}),
+        ] {
+            let err = CompiledSchema::compile(&schema).unwrap_err().to_string();
+            assert!(err.contains("unsupported JSON Schema limits"), "{schema}: {err}");
+        }
+        for schema in [json!({"type": "number", "minimum": -1e35}), json!({"type": "number", "maximum": 1e35}), json!({"type": "number", "minimum": 1e29})] {
+            CompiledSchema::compile(&schema).unwrap();
+        }
+    }
+
+    #[test]
+    fn combined_limits_keep_their_own_flag() {
+        let accepts = |schema: &Value, text: &str| {
+            let mut fsm = JsonFsm::from_schema(CompiledSchema::compile(schema).unwrap());
+            fsm.advance_bytes(text.as_bytes()) && fsm.is_complete()
+        };
+        // Above 5, and at least 10.
+        let both = json!({"type": "number", "allOf": [{"minimum": 5, "exclusiveMinimum": true}, {"minimum": 10}]});
+        assert!(accepts(&both, "10") && !accepts(&both, "9.5"));
+        let beside = json!({"type": "number", "minimum": 5, "exclusiveMinimum": true, "allOf": [{"minimum": 10}]});
+        assert!(accepts(&beside, "10") && !accepts(&beside, "9.5"));
+        let both = json!({"type": "integer", "allOf": [{"maximum": 5, "exclusiveMaximum": true}, {"maximum": 5, "exclusiveMaximum": false}]});
+        assert!(accepts(&both, "4") && !accepts(&both, "5"));
+        let mixed = json!({"type": "number", "allOf": [{"minimum": 5, "exclusiveMinimum": true}, {"exclusiveMinimum": 7}]});
+        assert!(accepts(&mixed, "7.5") && !accepts(&mixed, "7"));
+        for bad in [json!({"allOf": [{"minimum": "bad"}, {"minimum": 5}]}), json!({"allOf": [{"minimum": "bad", "exclusiveMinimum": true}, {"maximum": 5}]})] {
+            assert!(CompiledSchema::compile(&bad).unwrap_err().to_string().contains("must be"), "{bad}");
+        }
+    }
+
+    #[test]
+    fn enough_depth_is_left_for_the_fewest_properties() {
+        // Each object needs one of two optional keys: another object, or 20 arrays in a row.
+        let mut deep = json!({"type": "integer"});
+        for _ in 0..20 { deep = json!({"type": "array", "minItems": 1, "items": deep}); }
+        let open = |levels: usize, extra: Value| {
+            let mut node = json!({"type": "object", "properties": {"c": {"$ref": "#/$defs/n"}, "x": deep}, "additionalProperties": false});
+            node.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            let mut fsm = JsonFsm::from_schema(CompiledSchema::compile(&json!({"$ref": "#/$defs/n", "$defs": {"n": node}})).unwrap());
+            fsm.advance_bytes(format!("{}{{", "{\"c\":".repeat(levels)).as_bytes())
+        };
+        for levels in [200, 235, 236, 254] {
+            let same = open(levels, json!({"required": ["x"]}));
+            assert_eq!((open(levels, json!({"minProperties": 1})), same), (levels <= 235, levels <= 235), "{levels}");
+            assert!(open(levels, json!({})), "an empty object is always possible");
+        }
+        // Any other key will do as well, if there may be some.
+        assert!(open(254, json!({"minProperties": 1, "additionalProperties": true})));
+        assert!(!open(254, json!({"minProperties": 1, "additionalProperties": deep})));
+    }
+
+    #[test]
+    fn a_very_long_object_is_freed_without_recursion() {
+        let mut last = None;
+        for _ in 0..300_000 { last = Some(Arc::new(ExtraKey { key: Vec::new(), prev: last })); }
+        let shared = last.clone();
+        let drop_it = |keys| std::thread::Builder::new().stack_size(64 << 10).spawn(move || drop(keys)).unwrap().join().unwrap();
+        drop_it(last);
+        assert!(shared.as_ref().unwrap().prev.is_some(), "another state still has these keys");
+        drop_it(shared);
     }
 
     #[test]
