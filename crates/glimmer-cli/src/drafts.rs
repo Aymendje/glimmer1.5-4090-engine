@@ -13,6 +13,12 @@ use std::ops::Range;
 
 type Scores = Vec<Vec<f32>>;
 
+/// Limits for each single row of right scores, on the card with the model of 2026-12: right drafts stay within 0.38 and
+/// 1.4 %, reading the same text at once within 0.53 and 3.0 %. The worst row of the smallest mistake has 1.10 and 4.7 %.
+/// Two tokens can change places only if they are less than twice `MOST` apart.
+const MOST: f64 = 0.8;
+const WORST: f64 = 0.04;
+
 /// Stands for a wrong token in the shape of a draft tree.
 const WRONG: usize = usize::MAX;
 
@@ -53,24 +59,41 @@ fn branches(right: &[u32], wrong: u32) -> (DraftTree, Vec<usize>) {
     (tree(&nodes), path)
 }
 
-/// How far two rows of scores are apart.
+/// How far rows of scores are apart: `mean` over the best scores and `moved` are sums over the rows, `most` and
+/// `worst` belong to the worst single row, which an average would hide.
 #[derive(Default, Clone, Copy)]
-struct Gap { rows: f64, mean: f64, most: f64, moved: f64 }
+struct Gap { rows: f64, mean: f64, most: f64, moved: f64, worst: f64 }
 
 impl Gap {
+    /// Compares the 8 best scores of either row, so a token that only one of them ranks high counts too.
+    /// Rows that can't be compared are infinitely far apart.
     fn of(a: &[f32], b: &[f32]) -> Self {
-        let mut best: Vec<usize> = (0..a.len()).collect();
-        best.select_nth_unstable_by(8, |&x, &y| a[y].total_cmp(&a[x]));
-        let gaps: Vec<f64> = best[..8].iter().map(|&i| f64::from((a[i] - b[i]).abs())).collect();
+        if a.is_empty() || a.len() != b.len() || a.iter().chain(b).any(|v| !v.is_finite()) {
+            let far = f64::INFINITY;
+            return Gap { rows: 1.0, mean: far, most: far, moved: far, worst: far };
+        }
+        let top = |r: &[f32]| {
+            let mut ids: Vec<usize> = (0..r.len()).collect();
+            if ids.len() > 8 {
+                ids.select_nth_unstable_by(8, |&x, &y| r[y].total_cmp(&r[x]));
+                ids.truncate(8);
+            }
+            ids
+        };
+        let mut best = [top(a), top(b)].concat();
+        best.sort_unstable();
+        best.dedup();
+        let gaps: Vec<f64> = best.iter().map(|&i| (f64::from(a[i]) - f64::from(b[i])).abs()).collect();
         let shares = |r: &[f32]| {
             let top = r.iter().copied().fold(f32::MIN, f32::max);
-            let w: Vec<f64> = r.iter().map(|&v| f64::from(v - top).exp()).collect();
+            let w: Vec<f64> = r.iter().map(|&v| (f64::from(v) - f64::from(top)).exp()).collect();
             let sum: f64 = w.iter().sum();
             w.into_iter().map(move |x| x / sum).collect::<Vec<_>>()
         };
         // Total variation: how often a draw at temperature 1 would come out differently.
         let moved = shares(a).iter().zip(shares(b)).map(|(p, q)| (p - q).abs()).sum::<f64>() / 2.0;
-        Gap { rows: 1.0, mean: gaps.iter().sum::<f64>() / 8.0, most: gaps.iter().copied().fold(0.0, f64::max), moved }
+        let mean = gaps.iter().sum::<f64>() / gaps.len() as f64;
+        Gap { rows: 1.0, mean, most: gaps.iter().copied().fold(0.0, f64::max), moved, worst: moved }
     }
 
     fn add(&mut self, o: Gap) {
@@ -78,14 +101,24 @@ impl Gap {
         self.mean += o.mean;
         self.most = self.most.max(o.most);
         self.moved += o.moved;
+        self.worst = self.worst.max(o.worst);
     }
 
     fn average(&self) -> f64 {
         self.mean / self.rows
     }
 
+    fn is_finite(&self) -> bool {
+        self.rows > 0.0 && [self.mean, self.most, self.moved, self.worst].iter().all(|v| v.is_finite())
+    }
+
+    /// Whether every single row is as close as rounding leaves it.
+    fn all_close(&self) -> bool {
+        self.is_finite() && self.most < MOST && self.worst < WORST
+    }
+
     fn show(&self) -> String {
-        format!("{:.4} avg {:.3} max {:.2}%", self.average(), self.most, 100.0 * self.moved / self.rows)
+        format!("{:.4} avg {:.3} max {:.2}% ({:.2}%)", self.average(), self.most, 100.0 * self.moved / self.rows, 100.0 * self.worst)
     }
 }
 
@@ -130,12 +163,17 @@ fn go_on_plain(e: &mut GlimmerEngine, slot: usize, table: &[i32], prompt: usize,
 /// already, and much better than if nothing had been moved.
 fn check_moved(what: &str, moved: &Gap, straight: &Gap, unmoved: &Gap) -> Result<()> {
     let [m, s, u] = [moved, straight, unmoved].map(Gap::average);
-    ensure!(m.is_finite() && s.is_finite() && u.is_finite() && moved.rows > 0.0, "nothing was compared: {what}");
+    ensure!([moved, straight, unmoved].iter().all(|g| g.is_finite() && g.rows == moved.rows),
+        "scores are missing or not finite: {what}");
     ensure!(
         m < 0.1 + 3.0 * s && 4.0 * m < u,
         "the cache is wrong after accepting drafts ({what}): {m:.4} away from plain decoding, against {s:.4} after a \
          chain and {u:.4} if the accepted path is not moved"
     );
+    // An average can hide one bad row. The chain has to keep to the same limits, as it is what the path is measured by.
+    for (path, g) in [("a moved path", moved), ("a chain", straight)] {
+        ensure!(g.all_close(), "one row is wrong after {path} ({what}): {}", g.show());
+    }
     Ok(())
 }
 
@@ -315,7 +353,8 @@ pub(super) fn run(e: &mut GlimmerEngine, args: &Args) -> Result<()> {
         }
     }
 
-    println!("Average and largest difference of the 8 best scores, and how often a draw would come out differently");
+    println!("Average and largest difference of the 8 best scores of either side, and how often a draw would come out \
+        differently (in the worst row)");
     println!("  draft | chain to plain | tree to plain | reading to plain | chain to reading | several replies to plain");
     for (j, g) in by_depth.iter().enumerate() {
         let cell = |g: &Gap| if g.rows > 0.0 { g.show() } else { "-".into() };
@@ -326,11 +365,14 @@ pub(super) fn run(e: &mut GlimmerEngine, args: &Args) -> Result<()> {
     println!("  {} exact comparisons, {} with a difference", exact, wrong_bits.len());
     wrong_bits.iter().for_each(|w| println!("    {w}"));
     ensure!(wrong_bits.is_empty(), "something a draft must not see changes its scores");
+    let all = || by_depth.iter().flatten().filter(|g| g.rows > 0.0).chain(kinds.iter().map(|k| &k.1));
+    ensure!(all().all(Gap::is_finite), "some scores are missing or not finite");
     // The smallest of the mistakes is about four times as far off as the right drafts.
     let mut right = Gap::default();
     by_depth.iter().for_each(|g| { right.add(g[0]); right.add(g[1]); right.add(g[4]); });
     let mistake = kinds.iter().filter(|k| MISTAKES.contains(&k.0)).map(|k| k.1.average()).fold(f64::MAX, f64::min);
     println!("  All right drafts: {}", right.show());
+    ensure!(right.all_close(), "one row of right drafts is too far from plain decoding");
     ensure!(2.0 * right.average() < mistake, "right drafts are as far from plain decoding as a mistake would be");
     println!("PASS drafts");
     Ok(())
@@ -342,7 +384,7 @@ mod tests {
 
     #[test]
     fn a_path_that_was_not_moved_does_not_pass() {
-        let gap = |mean: f64| Gap { rows: 3.0, mean: 3.0 * mean, most: mean, moved: 0.0 };
+        let gap = |mean: f64| Gap { rows: 3.0, mean: 3.0 * mean, most: mean, moved: 0.0, worst: 0.0 };
         let check = |m, s, u| check_moved("test", &gap(m), &gap(s), &gap(u)).is_ok();
         assert!(check(0.0257, 0.0273, 4.775));
         assert!(!check(4.775, 0.0273, 4.775), "nothing was moved at all");
@@ -351,6 +393,42 @@ mod tests {
         assert!(!check(f64::NAN, 0.03, 4.0) && check_moved("test", &Gap::default(), &gap(0.03), &gap(4.0)).is_err());
         let row = |v: f32| vec![v; 3];
         assert!(same(&[row(1.0)], &[row(1.0)]) && !same(&[row(1.0)], &[row(1.0), row(1.0)]) && !same(&[row(0.0)], &[row(-0.0)]));
+    }
+
+    #[test]
+    fn one_bad_row_does_not_pass() {
+        let plain: Vec<f32> = (0..20).map(|i| -(i as f32)).collect();
+        let with = |i: usize, v: f32| { let mut row = plain.clone(); row[i] = v; row };
+        let rows = |rows: &[&[f32]]| rows.iter().fold(Gap::default(), |mut g, row| { g.add(Gap::of(&plain, row)); g });
+        let (fine, tied) = (&with(0, 0.05)[..], &with(19, 0.0)[..]);
+        let unmoved = rows(&[&[9.0; 20][..]; 3]);
+        let check = |bad: &[f32]| check_moved("test", &rows(&[fine, bad, fine]), &rows(&[fine; 3]), &unmoved).is_ok();
+        assert!(check(fine) && check(&plain));
+        // Two tokens that are almost tied may change places.
+        assert!(Gap::of(&[1.0, 0.98, -9.0], &[0.98, 1.0, -9.0]).all_close());
+        // Far down in the plain row: a new best token, one that ties with the best, and scores that are none.
+        for v in [30.0, 0.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] { assert!(!check(&with(19, v)), "{v}"); }
+        assert_eq!(Gap::of(&plain, tied).most, 19.0);
+        // Each limit alone: an unlikely token far off changes hardly any draw, and the best one a little off many.
+        let (score, share) = (&with(7, -8.5)[..], &with(0, 0.3)[..]);
+        let [g, h] = [score, share].map(|row| Gap::of(&plain, row));
+        assert!(g.worst < WORST && h.most < MOST && !check(score) && !check(share));
+        // The best token lost its lead, and a row that is too short, too long or empty.
+        assert!(!check(&with(0, -1.0)));
+        for bad in [&plain[..19], &[&plain[..], &[-20.0]].concat(), &[]] { assert!(!check(bad), "{} scores", bad.len()); }
+        assert!(!Gap::of(&[], &[]).is_finite());
+        // One bad row among many still counts, also where its average would not show it.
+        for bad in [score, share] {
+            let mut many = rows(&vec![&plain[..]; 1000]);
+            assert!(many.all_close());
+            many.add(Gap::of(&plain, bad));
+            assert!(many.average() < 0.01 && !many.all_close());
+        }
+        // The chain is held to the same limits, and all three need the same number of rows.
+        assert!(check_moved("test", &rows(&[fine; 3]), &rows(&[fine, tied, fine]), &unmoved).is_err());
+        assert!(check_moved("test", &rows(&[fine; 2]), &rows(&[fine; 3]), &unmoved).is_err());
+        // Rows of different width are not the same, whichever is wider.
+        assert!(!same(&[plain.clone()], &[plain[..19].to_vec()]) && !same(&[plain[..19].to_vec()], &[plain.clone()]));
     }
 
     #[test]

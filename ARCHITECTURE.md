@@ -349,7 +349,7 @@ Recording dead ends and subtle hardware findings saves contributors from re-runn
 
 Since single-step RTX 4090 weight-read kernels are near physical GDDR6X peak (`7.55%` above idealized floor), highest-leverage future work is architectural/algorithmic (see [OPTIMIZATION_AND_LITERATURE.md](OPTIMIZATION_AND_LITERATURE.md) for paper evaluations and priority criteria):
 
-1. **Token-Exact Drafting**: Drafted and plain greedy replies differ on about 1 prompt in 8, in `v2.15.0` and `v2.16.0` alike. It happens only where the top two tokens are almost tied (gaps below 0.1 in log-probability), because the 1-row and 16-row kernels round differently. Matching their arithmetic would make drafting reproduce plain decoding exactly.
+1. **Token-Exact Drafting**: Drafted and plain greedy replies differ on about 1 prompt in 8, in `v2.15.0` and `v2.16.0` alike. The known cases are at tokens whose scores are close (mostly less than 0.1 apart, once 0.2), and the 1-row and 16-row kernels round differently. Which layer the difference starts in has not been traced, so rounding is the likely cause and not a proven one. Matching their arithmetic would make drafting reproduce plain decoding exactly.
 2. **Long-Context & Batched Speculation Studies (`Opt 5.6`, `Research 6.1`, `6.3`, `6.4`)**:
    - **32-row small-batch A/B (`Opt 5.6` / BASTION `6.4`)**: Benchmark `M=32` verify (`~28.4 ms` vs `~21 ms` for `M=16`) on identical `B=2..3` prompts to verify whether `>30%` extra accepted tokens clear the latency cost.
    - **SAW-INT4 Global KV Rotation (`Research 6.3`)**: Measure `100K+` recall with and without Hadamard-128 rotation on the 13 NoPE Global Q4_0 layers (zero VRAM cost, reusing existing Hadamard-128 kernels).
