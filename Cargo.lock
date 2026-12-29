@@ -476,7 +476,7 @@ dependencies = [
 
 [[package]]
 name = "glimmer-bench"
-version = "2.19.0"
+version = "2.19.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -489,7 +489,7 @@ dependencies = [
 
 [[package]]
 name = "glimmer-cli"
-version = "2.19.0"
+version = "2.19.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -500,7 +500,7 @@ dependencies = [
 
 [[package]]
 name = "glimmer-core"
-version = "2.19.0"
+version = "2.19.1"
 dependencies = [
  "anyhow",
  "fancy-regex",
@@ -511,7 +511,7 @@ dependencies = [
 
 [[package]]
 name = "glimmer-cuda"
-version = "2.19.0"
+version = "2.19.1"
 dependencies = [
  "anyhow",
  "serde",
@@ -519,7 +519,7 @@ dependencies = [
 
 [[package]]
 name = "glimmer-runtime"
-version = "2.19.0"
+version = "2.19.1"
 dependencies = [
  "anyhow",
  "glimmer-core",
@@ -532,7 +532,7 @@ dependencies = [
 
 [[package]]
 name = "glimmer-server"
-version = "2.19.0"
+version = "2.19.1"
 dependencies = [
  "anyhow",
  "axum",

@@ -318,7 +318,7 @@ Recording dead ends and subtle hardware findings saves contributors from re-runn
 
 ---
 
-## 10. Evolution Timeline (`v1.0` → `v2.19.0`)
+## 10. Evolution Timeline (`v1.0` → `v2.19.1`)
 
 | Version | Major Milestone | Key Measurable Result |
 |---|---|---|
