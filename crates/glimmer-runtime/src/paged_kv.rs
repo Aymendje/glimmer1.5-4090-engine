@@ -217,7 +217,7 @@ pub struct SwaPrefixSnapshot {
 impl SwaPrefixSnapshot {
     /// Leading pages this entry has in common with `other`. Page hashes are chained, so the first
     /// difference is also the last word.
-    fn common_pages(&self, other: &[u64]) -> usize {
+    pub(crate) fn common_pages(&self, other: &[u64]) -> usize {
         let n = self.page_hashes.len().min(other.len());
         let (mut lo, mut hi) = (0, n);
         while lo < hi {
@@ -389,6 +389,33 @@ impl PagedKvPool {
     /// Number of pages currently available immediately OR evictable from unpinned Radix entries.
     pub fn unpinned_page_count(&self) -> usize {
         self.total_pages.saturating_sub(self.pinned_page_count())
+    }
+
+    /// Pages that hold nothing, so that using them costs no cached prefix.
+    pub fn free_page_count(&self) -> usize {
+        self.free_pages.len()
+    }
+
+    /// Pin the cached pages of a text prefix, if all of them are there.
+    pub fn pin_cached_pages(&mut self, tokens: &[u32], abl_on: bool) -> Option<Vec<i32>> {
+        let cached = |(h, page): (&u64, &[u32])| {
+            let e = self.radix.get(h)?;
+            (e.tokens == *page && e.abl_on == abl_on && e.media_spans.is_empty()).then_some(e.phys_page)
+        };
+        let hashes = compute_page_hashes_ex(tokens, &[], abl_on);
+        let pages: Vec<i32> = hashes.iter().zip(tokens.chunks_exact(PAGE_SIZE)).map(cached).collect::<Option<_>>()?;
+        self.pin(&pages);
+        Some(pages)
+    }
+
+    fn pin(&mut self, pages: &[i32]) {
+        let now = self.tick();
+        for &pid in pages {
+            let meta = &mut self.pages[pid as usize];
+            self.n_pinned += usize::from(meta.ref_count == 0);
+            meta.ref_count += 1;
+            meta.last_used = now;
+        }
     }
 
     pub fn can_alloc_pages(&self, needed: usize) -> bool {
@@ -739,13 +766,7 @@ impl PagedKvPool {
                 }
             }
             if all_ok {
-                let now = self.tick();
-                for &pid in &matched_pages {
-                    let meta = &mut self.pages[pid as usize];
-                    self.n_pinned += usize::from(meta.ref_count == 0);
-                    meta.ref_count += 1;
-                    meta.last_used = now;
-                }
+                self.pin(&matched_pages);
                 let aging = self.aging;
                 let (live_slot, inherited_earliest) =
                     if let Some(snap) = self.swa_snapshots.get_mut(&swa_key) {
@@ -791,8 +812,9 @@ impl PagedKvPool {
         Ok(())
     }
 
-    /// Up to `max_entries` entries to save on shutdown, each with its pages: the fast lane's prefixes
-    /// first, then the most recent. Every turn of a chat adds entries, so only a few per chat are taken.
+    /// Up to `max_entries` entries to save on shutdown, each with its pages, the most important first: the
+    /// fast lane's prefixes, then the most recent. Every turn of a chat adds entries, so only a few per chat
+    /// are taken, and second ones only after the first of every chat.
     pub fn export_intact_snapshots(&self, max_entries: usize) -> Vec<(&SwaPrefixSnapshot, Vec<i32>)> {
         let mut snaps: Vec<_> = self
             .swa_snapshots
@@ -800,11 +822,9 @@ impl PagedKvPool {
             .map(|s| (self.protected.iter().any(|p| s.serves(p)), s.last_used, s))
             .collect();
         snaps.sort_by(|a, b| (b.0, b.1).cmp(&(a.0, a.1)));
-        let mut out: Vec<(&SwaPrefixSnapshot, Vec<i32>)> = Vec::new();
+        // With the number of earlier entries from the same chat.
+        let mut out: Vec<(usize, &SwaPrefixSnapshot, Vec<i32>)> = Vec::new();
         for (_, _, s) in snaps {
-            if out.len() >= max_entries {
-                break;
-            }
             // Do not persist multimodal snapshots to disk since synthetic media embeddings are ephemeral.
             if !s.media_spans.is_empty() {
                 continue;
@@ -812,7 +832,8 @@ impl PagedKvPool {
             let same_chat = |o: &SwaPrefixSnapshot| {
                 2 * s.common_pages(&o.page_hashes) > s.page_hashes.len().max(o.page_hashes.len())
             };
-            if out.iter().filter(|(o, _)| same_chat(o)).count() >= MAX_SAVED_PER_CHAT {
+            let earlier = out.iter().filter(|(_, o, _)| same_chat(o)).count();
+            if earlier >= MAX_SAVED_PER_CHAT {
                 continue;
             }
             let mut pages = Vec::with_capacity(s.page_hashes.len());
@@ -826,10 +847,12 @@ impl PagedKvPool {
                 }
             }
             if all_ok && !pages.is_empty() {
-                out.push((s, pages));
+                out.push((earlier, s, pages));
             }
         }
-        out
+        out.sort_by_key(|(earlier, ..)| *earlier);
+        out.truncate(max_entries);
+        out.into_iter().map(|(_, s, pages)| (s, pages)).collect()
     }
 }
 
@@ -1140,5 +1163,32 @@ mod tests {
             let first = text(50 + chat, 1)[0] as usize;
             assert!((1..=3).contains(&saved.iter().filter(|&&t| t == first).count()), "chat {chat}: {saved:?}");
         }
+        // Saving may be cut short, so every chat gets its first entry before any gets a second.
+        let first: Vec<usize> = pool.export_intact_snapshots(4).iter().map(|(s, _)| s.tokens[0] as usize).collect();
+        let newest_first = [question(0)[0], text(52, 1)[0], text(51, 1)[0], text(50, 1)[0]].map(|t| t as usize);
+        assert_eq!(first, newest_first);
+        let last_turn = pool.export_intact_snapshots(4).iter().map(|(s, _)| s.prefix_len).max();
+        assert_eq!(last_turn, Some(27_000 / 64 * 64), "and that is the most recent one");
+    }
+
+    /// A saved entry that shares its beginning with an earlier one finds those pages in the pool.
+    #[test]
+    fn pages_that_are_there_already_are_used_again() {
+        let mut pool = PagedKvPool::new(64 * 100, 16);
+        let chat = text(9, 64 * 40);
+        cache(&mut pool, &chat);
+        assert_eq!((pool.free_page_count(), pool.pinned_page_count()), (60, 0));
+        let mut pages = pool.pin_cached_pages(&chat[..64 * 30], false).unwrap();
+        assert_eq!((pages.len(), pool.free_page_count(), pool.pinned_page_count()), (30, 60, 30));
+        let longer = [&chat[..64 * 30], &text(10, 64 * 5)[..]].concat();
+        pages.extend(pool.alloc_pages(5).unwrap());
+        pool.register_prefix_full(&longer, &pages, PinnedHostBuf::empty_for_test(), None, None, 0, false, &[]);
+        pool.release_pages(&pages);
+        assert_eq!((pool.free_page_count(), pool.pinned_page_count()), (55, 0));
+        assert_eq!((cached(&mut pool, &[&longer[..], &[1]].concat()), cached(&mut pool, &[&chat[..], &[1]].concat())), (64 * 35, 64 * 40));
+        assert_eq!(pool.pin_cached_pages(&[], false), Some(vec![]));
+        assert_eq!(pool.pin_cached_pages(&text(11, 64), false), None);
+        assert_eq!(pool.pin_cached_pages(&chat[..64], true), None, "the other model variant");
+        assert_eq!(pool.pinned_page_count(), 0);
     }
 }

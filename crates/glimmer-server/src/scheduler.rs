@@ -3253,7 +3253,7 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                 );
                 if let Err(e) = engine
                     .kv
-                    .save_paged_radix_to_dir(&pool, snap_dir, 8, &engine.stream)
+                    .save_paged_radix_to_dir(&pool, snap_dir, 8, crate::SHUTDOWN_SAVE - Duration::from_secs(3), &engine.stream)
                 {
                     eprintln!("[glimmer-server] Warning: failed to save paged Radix snapshots: {e}");
                 }

@@ -6,6 +6,7 @@ use glimmer_cuda::runtime::{
     rt_kv_restore_pages_layer, CudaStream, GpuBuf, PinnedHostBuf,
 };
 use std::collections::HashMap;
+use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -35,10 +36,24 @@ fn is_snapshot_file(name: &str) -> bool {
         .is_some_and(|n| n.len() >= 2 && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
+/// The saved entries in the order they were written: the most important first, and each after the one that
+/// has its shared pages.
+fn saved_files(dir: &Path) -> Result<Vec<PathBuf>> {
+    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)?.flatten().map(|e| e.path()).collect();
+    files.retain(|p| p.extension().is_some_and(|e| e == "kvpaged"));
+    files.sort();
+    Ok(files)
+}
+
+/// The same while it is being written.
+fn is_part_file(name: &str) -> bool {
+    name.strip_suffix(".part").is_some_and(|n| is_snapshot_file(&format!("{n}.kvpaged")))
+}
+
 /// Delete one generation: only files this engine writes, then the folder if that leaves it empty.
 fn remove_generation(path: &Path) {
     for entry in std::fs::read_dir(path).into_iter().flatten().flatten() {
-        if entry.file_name().to_str().is_some_and(|n| is_snapshot_file(n) || n == "new-manifest") {
+        if entry.file_name().to_str().is_some_and(|n| is_snapshot_file(n) || is_part_file(n) || n == "new-manifest") {
             let _ = std::fs::remove_file(entry.path());
         }
     }
@@ -62,34 +77,78 @@ fn remove_leftovers(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn publish_generation(dir: &Path, write: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
-    use std::fs::{self, File};
-    let previous = current_generation(dir)?;
-    let id = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos();
-    let name = format!("radix-{id:032x}");
-    let stage = dir.join(&name);
-    fs::create_dir(&stage)?;
-    let manifest = stage.join("new-manifest");
-    let result = (|| -> Result<()> {
-        write(&stage)?;
-        let mut file = File::create_new(&manifest)?;
-        file.write_all(name.as_bytes())?;
-        file.sync_all()?;
-        File::open(&stage)?.sync_all()?;
-        File::open(dir)?.sync_all()?;
-        fs::rename(&manifest, dir.join("radix.current"))?;
+/// A new set of cache files. It replaces the current set as soon as its first file is complete, and each
+/// further file counts once it is complete. So whatever ends the save early, nothing finished is lost.
+struct Generation {
+    dir: PathBuf,
+    stage: PathBuf,
+    name: String,
+    previous: Option<PathBuf>,
+    files: usize,
+}
+
+impl Generation {
+    fn start(dir: &Path) -> Result<Self> {
+        let previous = current_generation(dir)?;
+        let id = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos();
+        let name = format!("radix-{id:032x}");
+        let stage = dir.join(&name);
+        std::fs::create_dir(&stage)?;
+        Ok(Self { dir: dir.to_path_buf(), stage, name, previous, files: 0 })
+    }
+
+    /// Write the next file. It keeps another name until it is safely on disk.
+    fn add(&mut self, write: impl FnOnce(&mut File) -> Result<()>) -> Result<()> {
+        let part = self.stage.join(format!("radix_{:02}.part", self.files));
+        let written = (|| {
+            let mut file = File::create_new(&part)?;
+            write(&mut file)?;
+            file.sync_all()?;
+            std::fs::rename(&part, part.with_extension("kvpaged"))?;
+            File::open(&self.stage)?.sync_all()?;
+            Ok(())
+        })();
+        if written.is_err() {
+            let _ = std::fs::remove_file(&part);
+            return written;
+        }
+        if self.files == 0 {
+            self.publish()?;
+        }
+        self.files += 1;
         Ok(())
-    })();
-    if let Err(e) = result {
-        let _ = fs::remove_dir_all(&stage);
-        return Err(e);
     }
-    // Never roll back a visible generation, even on a late sync error.
-    File::open(dir)?.sync_all()?;
-    if let Some(old) = previous {
-        remove_generation(&old);
+
+    fn publish(&self) -> Result<()> {
+        let manifest = self.stage.join("new-manifest");
+        let mut file = File::create_new(&manifest)?;
+        file.write_all(self.name.as_bytes())?;
+        file.sync_all()?;
+        File::open(&self.stage)?.sync_all()?;
+        File::open(&self.dir)?.sync_all()?;
+        std::fs::rename(&manifest, self.dir.join("radix.current"))?;
+        // The new set is visible now, so an error here must not take it back.
+        if let Err(e) = File::open(&self.dir).and_then(|d| d.sync_all()) {
+            eprintln!("[glimmer-kv] Warning: the saved cache may not survive a power cut: {e}");
+        }
+        Ok(())
     }
-    Ok(())
+}
+
+impl Drop for Generation {
+    /// Remove the set that is not the current one: the previous, or this one if none of its files is complete.
+    fn drop(&mut self) {
+        if self.files == 0 {
+            remove_generation(&self.stage);
+        } else if let Some(old) = &self.previous {
+            remove_generation(old);
+        }
+    }
+}
+
+/// Whether `next` more bytes can be written within `limit`, at the speed of the `written` bytes so far.
+fn fits_in_time(written: u64, next: u64, elapsed: Duration, limit: Duration) -> bool {
+    elapsed < limit && (written == 0 || elapsed.as_secs_f64() * (1.0 + next as f64 / written as f64) <= limit.as_secs_f64())
 }
 
 pub enum SwaStorage {
@@ -175,6 +234,8 @@ struct SnapshotHeader {
     abl_on: bool,
     n_tokens: u64,
     n_pages: u64,
+    /// Leading pages that are not in this file, because an earlier file of the same set has them.
+    shared_pages: u64,
     global_bytes: u64,
     swa_bytes: u64,
     /// The drafter's ring, which is optional, and the position up to which it was filled.
@@ -198,7 +259,7 @@ struct SnapshotLayout {
 }
 
 impl SnapshotHeader {
-    const FIELDS: usize = 4 + 6 * 8 + 1 + 6 * 8 + 5 * 8;
+    const FIELDS: usize = 4 + 6 * 8 + 1 + 6 * 8 + 6 * 8;
     /// The fields and their checksum.
     const LEN: usize = Self::FIELDS + 8;
 
@@ -210,7 +271,7 @@ impl SnapshotHeader {
         out.extend(self.earliest_valid_pos.to_le_bytes());
         out.push(u8::from(self.abl_on));
         let sizes = [self.n_tokens, self.n_pages, self.global_bytes, self.swa_bytes, self.dflash_bytes, self.dflash_end];
-        for v in sizes.into_iter().chain([self.drafter]).chain(self.checksums) {
+        for v in sizes.into_iter().chain([self.drafter]).chain(self.checksums).chain([self.shared_pages]) {
             out.extend(v.to_le_bytes());
         }
         out.extend(hash_bytes(0, &out).to_le_bytes());
@@ -237,6 +298,7 @@ impl SnapshotHeader {
             dflash_end: u(93),
             drafter: u(101),
             checksums: [u(109), u(117), u(125), u(133)],
+            shared_pages: u(141),
         })
     }
 
@@ -248,7 +310,8 @@ impl SnapshotHeader {
             && self.n_pages.checked_mul(page) == Some(self.n_tokens)
             && self.n_tokens <= self.geometry[0]
             && self.earliest_valid_pos <= self.n_tokens
-            && self.n_pages.checked_mul(layout.page_bytes) == Some(self.global_bytes)
+            && self.n_pages.checked_sub(self.shared_pages).and_then(|own| own.checked_mul(layout.page_bytes))
+                == Some(self.global_bytes)
             && self.swa_bytes == layout.swa_bytes
             && if self.dflash_bytes == 0 {
                 self.dflash_end == 0
@@ -466,7 +529,7 @@ impl HybridKvCache {
 
     fn snapshot_layout(&self) -> Result<SnapshotLayout> {
         Ok(SnapshotLayout {
-            magic: if self.swa_q8 { *b"GKPA" } else { *b"GKP9" },
+            magic: if self.swa_q8 { *b"GKPC" } else { *b"GKPB" },
             fingerprint: self.config_fingerprint.context("snapshots are not enabled for this engine")?,
             geometry: [self.max_ctx, self.swa_ring, self.n_global, self.n_swa].map(|v| v as u64),
             page_bytes: (self.n_global * Self::global_page_layer_bytes()) as u64,
@@ -971,32 +1034,37 @@ impl HybridKvCache {
         if written.reaches(len, Glimmer15Config::DEFAULT.swa_window) { len } else { 0 }
     }
 
-    /// Persist up to `max_entries` warm Radix+SWA snapshots from `PagedKvPool` to `dir` as `.kvpaged`
-    /// files on graceful SIGTERM so warm prefixes survive container restarts in Unified Paged Mode!
-    /// See `SnapshotHeader` for the format (`GKP9`, or `GKPA` with Q8 rings). The files become visible
-    /// together, once all of them are complete.
+    /// Save up to `max_entries` cached prefixes to `dir`, so that they survive a restart. The most important
+    /// ones come first, because the disk may be too slow for all of them within `limit`. Returns how many
+    /// were saved. See `SnapshotHeader` for the format (`GKPB`, or `GKPC` with Q8 rings).
     pub fn save_paged_radix_to_dir(
         &self,
         pool: &crate::paged_kv::PagedKvPool,
         dir: &Path,
         max_entries: usize,
+        limit: Duration,
         stream: &CudaStream,
     ) -> Result<usize> {
         let layout = self.snapshot_layout()?;
         std::fs::create_dir_all(dir)?;
         let snaps = pool.export_intact_snapshots(max_entries);
-        let t0 = Instant::now();
         if snaps.is_empty() { return Ok(0); }
-        let saved = snaps.len();
-        publish_generation(dir, |stage| {
-            for (idx, (snap, pages)) in snaps.into_iter().enumerate() {
-                let global_buf = self.park_global_pages(&pages, stream)
-                    .with_context(|| format!("copying snapshot {idx}"))?;
-                let mut f = std::fs::File::create_new(stage.join(format!("radix_{idx:02}.kvpaged")))?;
+        let (t0, wanted, mut bytes_written) = (Instant::now(), snaps.len(), 0);
+        let mut set = Generation::start(dir)?;
+        let mut saved: Vec<&crate::paged_kv::SwaPrefixSnapshot> = Vec::new();
+        for (snap, pages) in snaps {
+            // Pages that this set has already are not written again. For a few pages that is not worth it,
+            // because this file then depends on the other one.
+            let common = saved.iter().map(|s| s.common_pages(&snap.page_hashes)).max();
+            let shared = common.filter(|n| 2 * n > pages.len()).unwrap_or(0);
+            let ring = snap.dflash_pinned.as_ref().zip(self.drafter_fingerprint);
+            let size = (pages.len() - shared) as u64 * layout.page_bytes + layout.swa_bytes
+                + ring.map_or(0, |(buf, _)| buf.len_bytes() as u64);
+            if !fits_in_time(bytes_written, size, t0.elapsed(), limit) { continue; }
+            let written = self.park_global_pages(&pages[shared..], stream).and_then(|global| {
                 let bytes = |buf: &PinnedHostBuf| unsafe {
                     std::slice::from_raw_parts(buf.as_ptr() as *const u8, buf.len_bytes())
                 };
-                let ring = snap.dflash_pinned.as_ref().zip(self.drafter_fingerprint);
                 let header = SnapshotHeader {
                     magic: layout.magic,
                     fingerprint: layout.fingerprint,
@@ -1005,6 +1073,7 @@ impl HybridKvCache {
                     abl_on: snap.abl_on,
                     n_tokens: snap.tokens.len() as u64,
                     n_pages: pages.len() as u64,
+                    shared_pages: shared as u64,
                     dflash_end: ring.map_or(0, |_| snap.dflash_end) as u64,
                     drafter: ring.map_or(0, |(_, hash)| hash),
                     // Filled in by `write_snapshot`.
@@ -1014,19 +1083,28 @@ impl HybridKvCache {
                     checksums: [0; 4],
                 };
                 let ring = ring.map_or(&[][..], |(buf, _)| bytes(buf));
-                write_snapshot(&mut f, header, &snap.tokens, bytes(&global_buf), bytes(&snap.swa_pinned), ring)?;
-                f.sync_all()?;
+                set.add(|f| write_snapshot(f, header, &snap.tokens, bytes(&global), bytes(&snap.swa_pinned), ring))
+            });
+            match written {
+                Ok(()) => {
+                    saved.push(snap);
+                    bytes_written += size;
+                }
+                Err(e) if saved.is_empty() => return Err(e),
+                Err(e) => {
+                    eprintln!("[glimmer-kv] Warning: could not save all of the cache: {e:#}");
+                    break;
+                }
             }
-            Ok(())
-        })?;
-        if saved > 0 {
-            eprintln!(
-                "[glimmer-kv] Saved {saved} warm Radix+SWA snapshot(s) to {} in {:.1} ms",
-                dir.display(),
-                t0.elapsed().as_secs_f64() * 1000.0
-            );
         }
-        Ok(saved)
+        eprintln!(
+            "[glimmer-kv] Saved {} of {wanted} cached prefixes ({:.1} GB) to {} in {:.1} s",
+            saved.len(),
+            bytes_written as f64 / 1e9,
+            dir.display(),
+            t0.elapsed().as_secs_f64()
+        );
+        Ok(saved.len())
     }
 
     /// Load one saved entry into `pool`. `Ok(false)` if it isn't for this engine or doesn't fit any more.
@@ -1040,8 +1118,9 @@ impl HybridKvCache {
         let mut f = std::fs::File::open(path)?;
         let file_len = f.metadata()?.len();
         let Some(header) = read_snapshot_header(&mut f, file_len, layout)? else { return Ok(false) };
-        let n_pages = header.n_pages as usize;
-        if !pool.can_alloc_pages(n_pages) {
+        let (n_pages, shared) = (header.n_pages as usize, header.shared_pages as usize);
+        // The files come in order of importance: a later one must not push out an earlier one.
+        if pool.free_page_count() < n_pages - shared {
             return Ok(false);
         }
         let mut global = PinnedHostBuf::alloc(header.global_bytes as usize)?;
@@ -1062,15 +1141,20 @@ impl HybridKvCache {
         if !ring_ok {
             ring.take().into_iter().for_each(|buf| self.recycle_pinned(buf));
         }
-        let restored = pool.alloc_pages(n_pages).and_then(|pages| {
-            self.restore_global_pages(&pages, &global, stream).inspect_err(|_| pool.release_pages(&pages))?;
-            Ok(pages)
-        });
+        let restored = (|| {
+            // An earlier file may have been skipped or damaged.
+            let Some(mut pages) = pool.pin_cached_pages(&tokens[..shared * crate::paged_kv::PAGE_SIZE], header.abl_on)
+            else { return Ok(None) };
+            let own = pool.alloc_pages(n_pages - shared).inspect_err(|_| pool.release_pages(&pages))?;
+            pages.extend(&own);
+            self.restore_global_pages(&own, &global, stream).inspect_err(|_| pool.release_pages(&pages))?;
+            Ok(Some(pages))
+        })();
         let pages = match restored {
-            Ok(pages) => pages,
-            Err(e) => {
+            Ok(Some(pages)) => pages,
+            other => {
                 ring.into_iter().chain([swa]).for_each(|buf| self.recycle_pinned(buf));
-                return Err(e);
+                return other.map(|_| false);
             }
         };
         let dflash_end = if ring.is_some() { header.dflash_end as usize } else { 0 };
@@ -1100,21 +1184,18 @@ impl HybridKvCache {
         if let Err(e) = remove_leftovers(dir) {
             eprintln!("[glimmer-kv] Warning: could not remove old cache files: {e}");
         }
-        let active = current_generation(dir)?.unwrap_or_else(|| dir.to_owned());
-        for entry in std::fs::read_dir(active)?.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|s| s.to_str()) != Some("kvpaged") {
-                continue;
-            }
-            match self.load_snapshot(&path, &layout, pool, stream) {
+        let files = saved_files(&current_generation(dir)?.unwrap_or_else(|| dir.to_owned()))?;
+        for path in &files {
+            match self.load_snapshot(path, &layout, pool, stream) {
                 Ok(true) => loaded += 1,
                 Ok(false) => {}
                 Err(e) => eprintln!("[glimmer-kv] Ignoring saved cache {}: {e:#}", path.display()),
             }
         }
-        if loaded > 0 {
+        if !files.is_empty() {
             eprintln!(
-                "[glimmer-kv] Restored {loaded} warm Radix+SWA snapshot(s) from {} in {:.1} ms",
+                "[glimmer-kv] Restored {loaded} of {} cached prefixes from {} in {:.1} ms",
+                files.len(),
                 dir.display(),
                 t0.elapsed().as_secs_f64() * 1000.0
             );
@@ -1218,7 +1299,7 @@ mod tests {
 
     fn layout() -> SnapshotLayout {
         SnapshotLayout {
-            magic: *b"GKP9",
+            magic: *b"GKPB",
             fingerprint: 0x1234,
             geometry: [1 << 20, 2560, 13, 39],
             page_bytes: 1000,
@@ -1229,16 +1310,21 @@ mod tests {
 
     /// A saved entry of three pages, with or without the drafter's ring.
     fn saved(with_ring: bool) -> Vec<u8> {
+        saved_after(with_ring, 0)
+    }
+
+    /// The same, if an earlier file has the first `shared` pages.
+    fn saved_after(with_ring: bool, shared: usize) -> Vec<u8> {
         let l = layout();
         let header = SnapshotHeader {
             magic: l.magic, fingerprint: l.fingerprint, geometry: l.geometry, earliest_valid_pos: 64, abl_on: true,
-            n_tokens: 192, n_pages: 3, global_bytes: 0, swa_bytes: 0, dflash_bytes: 0,
+            n_tokens: 192, n_pages: 3, shared_pages: shared as u64, global_bytes: 0, swa_bytes: 0, dflash_bytes: 0,
             dflash_end: if with_ring { 200 } else { 0 }, drafter: if with_ring { 0xD4AF } else { 0 }, checksums: [0; 4],
         };
         let fill = |n: usize, seed: usize| (0..n).map(|i| (i * 31 + seed) as u8).collect::<Vec<u8>>();
         let mut out = Vec::new();
         let ring = if with_ring { fill(RING as usize, 3) } else { Vec::new() };
-        write_snapshot(&mut out, header, &(0..192).collect::<Vec<u32>>(), &fill(3000, 1), &fill(500, 2), &ring).unwrap();
+        write_snapshot(&mut out, header, &(0..192).collect::<Vec<u32>>(), &fill(3000 - 1000 * shared, 1), &fill(500, 2), &ring).unwrap();
         out
     }
 
@@ -1279,6 +1365,16 @@ mod tests {
     }
 
     #[test]
+    fn pages_of_an_earlier_file_are_left_out() {
+        for shared in 0..=3 {
+            let file = saved_after(true, shared);
+            assert_eq!(saved(true).len() - file.len(), 1000 * shared);
+            let header = read_snapshot_header(&mut &file[..], file.len() as u64, &layout()).unwrap().unwrap();
+            assert_eq!((header.n_pages, header.shared_pages, header.global_bytes), (3, shared as u64, 3000 - 1000 * shared as u64));
+        }
+    }
+
+    #[test]
     fn saved_entries_are_only_used_by_the_engine_they_fit() {
         let (good, tokens) = (saved(true), (0..192).collect::<Vec<u32>>());
         let with = |change: fn(&mut SnapshotLayout)| {
@@ -1294,10 +1390,10 @@ mod tests {
         }
         assert_eq!(with(|l| l.fingerprint ^= 1).unwrap(), None);
         assert_eq!(with(|l| l.geometry[1] = 2048).unwrap(), None);
-        assert_eq!(with(|l| l.magic = *b"GKPA").unwrap(), None);
+        assert_eq!(with(|l| l.magic = *b"GKPC").unwrap(), None);
         assert!(with(|l| l.swa_bytes = 501).is_err());
         assert!(with(|l| l.page_bytes = 1001).is_err());
-        for old in [b"GKP5", b"GKP7", b"GKP8"] {
+        for old in [b"GKP5", b"GKP7", b"GKP8", b"GKP9"] {
             let mut file = good.clone();
             file[..4].copy_from_slice(old);
             assert_eq!(load(&file, &layout()).unwrap(), None, "older versions are ignored, not misread");
@@ -1310,9 +1406,10 @@ mod tests {
         let header = SnapshotHeader::from_bytes(good[..SnapshotHeader::LEN].try_into().unwrap()).unwrap();
         let len = good.len() as u64;
         assert!(header.is_consistent(len, &layout()));
-        let changes: [fn(&mut SnapshotHeader, u64); 7] = [
+        let changes: [fn(&mut SnapshotHeader, u64); 8] = [
             |h, v| h.n_tokens = v, |h, v| h.n_pages = v, |h, v| h.global_bytes = v, |h, v| h.swa_bytes = v,
             |h, v| h.dflash_bytes = v, |h, v| h.dflash_end = v, |h, v| h.earliest_valid_pos = v,
+            |h, v| h.shared_pages = v,
         ];
         for (i, change) in changes.into_iter().enumerate() {
             for v in [u64::MAX, u64::MAX / 4, 1 << 40, 1 << 20 | 1] {
@@ -1324,6 +1421,11 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+fn add_file(set: &mut Generation, content: &str) -> Result<()> {
+    set.add(|f| Ok(f.write_all(content.as_bytes())?))
+}
+
 #[test]
 fn startup_removes_leftovers_but_nothing_else() {
     let dir = std::env::temp_dir().join(format!("glimmer-leftovers-{}", std::process::id()));
@@ -1332,7 +1434,8 @@ fn startup_removes_leftovers_but_nothing_else() {
     let touch = |name: &str| std::fs::write(dir.join(name), "x").unwrap();
     let killed = dir.join(format!("radix-{:032x}", 7));
     std::fs::create_dir(&killed).unwrap();
-    std::fs::write(killed.join("radix_00.kvpaged"), "half").unwrap();
+    std::fs::write(killed.join("radix_00.kvpaged"), "whole").unwrap();
+    std::fs::write(killed.join("radix_01.part"), "half").unwrap();
     for name in ["radix_00.kvpaged", "notes.txt", "radix_ab.kvpaged"] {
         touch(name);
     }
@@ -1340,7 +1443,7 @@ fn startup_removes_leftovers_but_nothing_else() {
     remove_leftovers(&dir).unwrap();
     assert!(killed.exists() && dir.join("radix_00.kvpaged").exists());
 
-    publish_generation(&dir, |stage| Ok(std::fs::write(stage.join("radix_00.kvpaged"), "ok")?)).unwrap();
+    add_file(&mut Generation::start(&dir).unwrap(), "ok").unwrap();
     remove_leftovers(&dir).unwrap();
     assert!(!killed.exists() && !dir.join("radix_00.kvpaged").exists());
     assert!(dir.join("notes.txt").exists() && dir.join("radix_ab.kvpaged").exists());
@@ -1350,27 +1453,59 @@ fn startup_removes_leftovers_but_nothing_else() {
 }
 
 #[test]
-fn failed_snapshot_keeps_last_complete_generation() {
+fn an_interrupted_save_keeps_every_complete_file() {
     let dir = std::env::temp_dir().join(format!("glimmer-publish-{}-{}",
         std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
     std::fs::create_dir(&dir).unwrap();
-    let legacy = dir.join("unrelated.kvpaged");
-    std::fs::write(&legacy, "legacy").unwrap();
-    assert!(current_generation(&dir).unwrap().is_none());
-    let save = |dir: &Path| -> Result<()> {
-        std::fs::write(dir.join("radix_00.kvpaged"), "saved")?;
-        Ok(())
+    let unrelated = dir.join("unrelated.kvpaged");
+    std::fs::write(&unrelated, "legacy").unwrap();
+    let current = || current_generation(&dir).unwrap();
+    let files = || {
+        let mut names: Vec<_> = std::fs::read_dir(current().unwrap()).unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        names.sort();
+        names
     };
-    publish_generation(&dir, save).unwrap();
-    let old = current_generation(&dir).unwrap().unwrap();
-    assert!(publish_generation(&dir, |stage| {
-        save(stage)?;
+    let disk_full = |f: &mut File| -> Result<()> {
+        f.write_all(b"half")?;
         Err(std::io::Error::from_raw_os_error(28).into())
-    }).is_err());
-    assert_eq!(current_generation(&dir).unwrap().unwrap(), old);
-    assert_eq!(std::fs::read(old.join("radix_00.kvpaged")).unwrap(), b"saved");
-    publish_generation(&dir, save).unwrap();
-    assert!(!old.exists());
-    assert!(legacy.exists());
+    };
+    assert!(current().is_none());
+    add_file(&mut Generation::start(&dir).unwrap(), "first").unwrap();
+    let old = current().unwrap();
+
+    // Nothing complete: the previous set stays, and nothing else is left.
+    let mut set = Generation::start(&dir).unwrap();
+    assert!(set.add(disk_full).is_err());
+    drop(set);
+    assert_eq!(current().unwrap(), old);
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 3, "the old set, its manifest and the unrelated file");
+
+    // Two complete files, then the disk is full. They count from the moment they are complete, even if the
+    // process is killed and never gets to clean up.
+    let mut set = Generation::start(&dir).unwrap();
+    add_file(&mut set, "voice").unwrap();
+    assert_ne!(current().unwrap(), old);
+    assert_eq!(files(), ["radix_00.kvpaged"]);
+    add_file(&mut set, "chat").unwrap();
+    assert!(set.add(disk_full).is_err());
+    assert_eq!(files(), ["radix_00.kvpaged", "radix_01.kvpaged"]);
+    for i in 2..12 { add_file(&mut set, &i.to_string()).unwrap(); }
+    drop(set);
+    // They are read in the order they were written, however the disk lists them.
+    let read: Vec<_> = saved_files(&current().unwrap()).unwrap().iter().map(|p| std::fs::read_to_string(p).unwrap()).collect();
+    assert_eq!(read, ["voice", "chat", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11"]);
+    assert!(!old.exists() && unrelated.exists());
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_file_is_only_started_if_it_can_be_finished() {
+    let (limit, s) = (Duration::from_secs(17), Duration::from_secs_f64);
+    assert!(fits_in_time(0, 1 << 40, s(0.0), limit), "nothing is known about the disk yet");
+    // 200 MB took one second.
+    assert!(fits_in_time(200, 800, s(1.0), limit));
+    assert!(fits_in_time(200, 3200, s(1.0), limit));
+    assert!(!fits_in_time(200, 3201, s(1.0), limit));
+    assert!(!fits_in_time(200, 0, s(17.0), limit));
 }
