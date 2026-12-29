@@ -3,13 +3,18 @@
 //!
 //! Drafted and plain decoding round scores differently, so comparing their replies can't show whether a
 //! token was drawn correctly. This can: both sides use the scores that are on the GPU at that moment.
+//!
+//! The row, the guards, the settings and the position of each choice are worked out here, from the reply so far
+//! and from what the rows were given. Not covered: the first token of a reply, penalties, logit bias, pictures,
+//! and pausing or restoring a reply.
 
 use super::{first_difference, paged::prefill, user_message, Args};
 use anyhow::{ensure, Context, Result};
 use glimmer_core::json_schema::CompiledSchema;
 use glimmer_core::tokenizer::{EOS_ID, EOT_ID};
 use glimmer_runtime::{
-    init_rng_state, GlimmerEngine, JsonChannelGuard, PagedKvPool, SampleParams, SamplingGuards, ToolCallChannelGuard,
+    init_rng_state, Expected, FedRow, GlimmerEngine, JsonChannelGuard, PagedKvPool, SampleParams, SamplingGuards,
+    ToolCallChannelGuard,
 };
 use serde_json::json;
 use std::collections::HashMap;
@@ -68,7 +73,7 @@ fn cases(e: &GlimmerEngine) -> Result<Vec<Case>> {
 struct Row {
     history: Vec<u32>,
     table: Vec<i32>,
-    output: Vec<u32>,
+    reply: Scored,
     params: SampleParams,
     rng: u64,
     guards: SamplingGuards,
@@ -76,10 +81,71 @@ struct Row {
 
 impl Row {
     fn live(&self) -> bool {
-        self.output.len() < self.params.max_tokens
-            && !matches!(self.output.last(), Some(&EOS_ID) | Some(&EOT_ID))
+        self.reply.tokens.len() < self.params.max_tokens
+            && !matches!(self.reply.tokens.last(), Some(&EOS_ID) | Some(&EOT_ID))
             && self.guards.failure().is_none()
     }
+}
+
+/// A reply, and for each of its tokens the best legal ones with their scores. The first token comes from the
+/// prompt's scores and has none here.
+#[derive(Default)]
+pub(super) struct Scored {
+    pub tokens: Vec<u32>,
+    pub best: Vec<Vec<(u32, f64)>>,
+}
+
+impl Scored {
+    /// The scores of some tokens at one place.
+    fn scores(&self, at: usize, ids: [Option<u32>; 2]) -> String {
+        let of = |id| self.best.get(at)?.iter().find(|x| Some(x.0) == id).map(|x| x.1);
+        ids.map(|id| of(id).map_or("no score".to_string(), |v| format!("{v:.5}"))).join(" and ")
+    }
+
+    /// How far the scores of two runs are apart, over the first `n` tokens, which have to be the same.
+    fn drift(&self, other: &Scored, n: usize) -> String {
+        let gaps: Vec<f64> = self.best.iter().zip(&other.best).take(n)
+            .flat_map(|(p, q)| p.iter().take(8).filter_map(|x| q.iter().find(|y| y.0 == x.0).map(|y| (x.1 - y.1).abs())))
+            .collect();
+        let (sum, most) = gaps.iter().fold((0.0, 0.0f64), |(sum, most), &gap| (sum + gap, most.max(gap)));
+        format!("{:.5} on average and {most:.5} at most", sum / gaps.len().max(1) as f64)
+    }
+}
+
+/// Where two replies to the same prompt part, with both runs' scores for the two tokens. Up to and including
+/// that place both runs had read the same text, so this shows how far apart their scores are otherwise.
+///
+/// `control` is a third run that has something in common with each of them.
+pub(super) fn parting(a: &Scored, b: &Scored, names: [&str; 2], control: Option<(&str, &Scored)>) -> Option<String> {
+    let at = first_difference(&a.tokens, &b.tokens)?;
+    let ids = [a, b].map(|r| r.tokens.get(at).copied());
+    let mut text = format!("output {at}: {} {:?}, {} {:?}. Scores {}: {}. Scores {}: {}. Before that, the 8 best scores differ by {}.",
+        names[0], ids[0], names[1], ids[1], names[0], a.scores(at, ids), names[1], b.scores(at, ids), a.drift(b, at));
+    if let Some((name, c)) = control {
+        let same = first_difference(&a.tokens, &c.tokens).map_or(at, |other| other.min(at));
+        text += &format!(" {name}: ");
+        text += &if same == at { format!("scores {}, ", c.scores(at, ids)) } else { format!("another token at output {same}, ") };
+        text += &format!("and before that {} away from {}.", a.drift(c, same), names[0]);
+    }
+    Some(text)
+}
+
+/// Check that the rows of a step continue the replies they belong to. `replies` has the slot, position and last
+/// token of each. Returns the row where each reply's step starts.
+fn first_rows(rows: &[FedRow], replies: &[(usize, usize, u32)]) -> Result<Vec<usize>> {
+    for (r, row) in rows.iter().enumerate() {
+        let Some(p) = row.parent else { continue };
+        ensure!(p < r && rows[p].slot == row.slot && rows[p].position + 1 == row.position,
+            "row {r} {row:?} does not continue row {p} {:?}", rows[p]);
+        ensure!(!rows[..r].iter().any(|x| x.parent == row.parent && x.token == row.token),
+            "row {r} {row:?} repeats another draft for the same place");
+    }
+    let first: Vec<usize> = (0..rows.len()).filter(|&r| rows[r].parent.is_none()).collect();
+    ensure!(first.len() == replies.len(), "{} replies, but {} starts in {rows:?}", replies.len(), first.len());
+    replies.iter().map(|&(slot, position, token)| {
+        first.iter().copied().find(|&r| rows[r] == FedRow { slot, position, token, parent: None })
+            .with_context(|| format!("no row continues slot {slot} at position {position} after token {token}: {rows:?}"))
+    }).collect()
 }
 
 /// What the checks have covered, and what they found.
@@ -91,8 +157,13 @@ struct Tally {
     /// The 64 best tokens could have been enough, but too few of them were legal.
     complete_rows: usize,
     changed_mid_step: usize,
+    /// Choices where drafts were offered: one of them was right, or none.
     accepted: usize,
-    rejected: usize,
+    missed: usize,
+    /// Choices after the last draft of a branch, where nothing was offered.
+    after_drafts: usize,
+    /// Choices made after the token that ended the reply. Nobody sees them, so they are not checked.
+    past_end: usize,
     rng: u64,
     packed: usize,
     raced: usize,
@@ -116,7 +187,7 @@ fn race_winner(dist: &[(u32, f64)], seed: u64, position: usize) -> Option<u32> {
 
 /// Write `b` replies at once and check every token after the first.
 fn write(e: &mut GlimmerEngine, args: &Args, name: &str, sample: SampleParams, b: usize, plain: bool, tally: &mut Tally)
-    -> Result<Vec<Vec<u32>>> {
+    -> Result<Vec<Scored>> {
     e.opts.use_cuda_graphs = !plain && !args.no_cuda_graph;
     e.set_decode_experiments(false);
     let draft = !plain && b <= 4;
@@ -139,7 +210,8 @@ fn write(e: &mut GlimmerEngine, args: &Args, name: &str, sample: SampleParams, b
         let mut guards = guards.clone();
         let (first, _) = e.sample_from_prefill_logits(&params, &mut rng, &empty, Some(&guards), None)?;
         guards.commit_token(first, &e.tokenizer);
-        rows.push(Row { history: prompt.clone(), table, output: vec![first], params, rng, guards });
+        let reply = Scored { tokens: vec![first], best: vec![Vec::new()] };
+        rows.push(Row { history: prompt.clone(), table, reply, params, rng, guards });
     }
     for step in 0.. {
         let mut slots: Vec<usize> = (0..b).filter(|&i| rows[i].live()).collect();
@@ -148,19 +220,20 @@ fn write(e: &mut GlimmerEngine, args: &Args, name: &str, sample: SampleParams, b
         let mut offers = Vec::new();
         for &i in &slots {
             let row = &mut rows[i];
-            let offer = if draft { (row.params.max_tokens - row.output.len() - 1).min(15) } else { 0 };
+            let offer = if draft { (row.params.max_tokens - row.reply.tokens.len() - 1).min(15) } else { 0 };
             offers.push(offer);
             pool.ensure_pages(&mut row.table, row.history.len() + 1 + offer)?;
         }
         let n = slots.len();
         let tables: Vec<_> = slots.iter().map(|&i| rows[i].table.as_slice()).collect();
         let positions: Vec<_> = slots.iter().map(|&i| rows[i].history.len()).collect();
-        let inputs: Vec<_> = slots.iter().map(|&i| *rows[i].output.last().unwrap()).collect();
-        let params: Vec<_> = slots.iter().map(|&i| rows[i].params.after(rows[i].output.len())).collect();
+        let inputs: Vec<_> = slots.iter().map(|&i| *rows[i].reply.tokens.last().unwrap()).collect();
+        let params: Vec<_> = slots.iter().map(|&i| rows[i].params.after(rows[i].reply.tokens.len())).collect();
         let guards: Vec<_> = slots.iter().map(|&i| Some(&rows[i].guards)).collect();
         let mut rng: Vec<_> = slots.iter().map(|&i| rows[i].rng).collect();
         let (counts, bias) = (vec![&empty; n], vec![None; n]);
-        let outputs: Vec<Vec<u32>> = if draft {
+        // The tokens of each reply, and how many of them the engine says were drafted.
+        let outputs: Vec<(Vec<u32>, usize)> = if draft {
             let outcomes = if n == 1 {
                 let i = slots[0];
                 vec![e.dflash_step_paged(i, i, tables[0], positions[0], inputs[0], offers[0],
@@ -169,67 +242,93 @@ fn write(e: &mut GlimmerEngine, args: &Args, name: &str, sample: SampleParams, b
                 e.dflash_batched_step_paged(&slots, &slots, &tables, &positions, &inputs, &offers,
                     &params, &mut rng, &counts, &guards, &bias, false)?
             };
-            for o in &outcomes {
-                tally.accepted += o.accepted;
-                tally.rejected += usize::from(o.accepted < o.drafted);
-            }
-            outcomes.into_iter().map(|o| o.emitted_tokens).collect()
+            outcomes.into_iter().map(|o| (o.emitted_tokens, o.accepted)).collect()
         } else {
             let ints = |v: &[usize]| v.iter().map(|&x| x as i32).collect::<Vec<_>>();
             e.decode_batched_paged(&ints(&slots), &ints(&positions), &tables, &inputs, &params,
                 &mut rng, &counts, &guards, &bias, false, None)?
-                .into_iter().map(|(id, _)| vec![id]).collect()
+                .into_iter().map(|(id, _)| (vec![id], 0)).collect()
         };
-        let mut checked = e.check_decisions()?.into_iter();
-        for ((&slot, state), output) in slots.iter().zip(rng).zip(outputs) {
+        let trace = e.take_trace();
+        let fed = &trace.rows;
+        let replies: Vec<_> = (0..n).map(|s| (slots[s], positions[s], inputs[s])).collect();
+        let starts = first_rows(fed, &replies)?;
+        // First follow every reply through the step, then check its choices.
+        let mut decisions = trace.decisions.iter();
+        let (mut expected, mut places) = (Vec::new(), Vec::new());
+        for (s, (state, (output, drafted))) in rng.into_iter().zip(outputs).enumerate() {
+            let slot = slots[s];
             let row = &mut rows[slot];
             row.rng = state;
-            let mut guard_before = None;
+            let (mut at, mut accepted) = (Some(starts[s]), 0);
             for (depth, &token) in output.iter().enumerate() {
-                let c = checked.next().context("a token without a recorded choice")?;
-                ensure!(c.token == token, "the recorded choices are out of order");
-                let position = row.params.ze_position.map(|first| first + row.output.len());
-                let mut problem = c.problem;
-                if sample.temperature > 0.0 && problem.is_none() {
-                    if let Some(position) = position {
-                        tally.raced += 1;
-                        let want = race_winner(&c.definition, sample.seed, position);
-                        problem = (want != Some(token)).then(|| format!("token {token}, but {want:?} wins the race"));
-                    } else if let Some(&(best, p)) = c.definition.first() {
-                        tally.draws += 1;
-                        tally.surplus += f64::from(u8::from(token == best)) - p;
-                        tally.variance += p * (1.0 - p);
-                        let at = c.definition.iter().position(|x| x.0 == token).context("checked above")?;
-                        let before: f64 = c.definition[..at].iter().map(|x| x.1).sum();
-                        // Anywhere within the token's own share, by numbers of its own.
-                        tally.rng = init_rng_state(tally.rng);
-                        let within = (tally.rng >> 11) as f64 / (1u64 << 53) as f64;
-                        tally.tenths[((before + within * c.definition[at].1) * 10.0).min(9.0) as usize] += 1;
-                    }
+                let d = decisions.next().context("a token without a recorded choice")?;
+                let here = at.with_context(|| format!("slot {slot} goes on after a token that was not drafted"))?;
+                ensure!(d.token == token && d.row == here,
+                    "slot {slot}, depth {depth}: token {} from row {}, but the reply has {token} from row {here}", d.token, d.row);
+                let offered = fed.iter().any(|r| r.parent == Some(here));
+                at = fed.iter().position(|r| r.parent == Some(here) && r.token == token);
+                accepted += usize::from(at.is_some());
+                if !row.live() {
+                    tally.past_end += 1;
+                    continue;
                 }
-                tally.choices += 1;
-                tally.limited += usize::from(c.guard != "none");
-                tally.complete_rows += usize::from(!c.by_shortlist && !sample.want_logprobs && (1..=64).contains(&sample.top_k));
-                tally.packed += usize::from(draft && slots[0] != slot);
-                tally.changed_mid_step += usize::from(guard_before.is_some_and(|g| g != c.guard));
-                guard_before = Some(c.guard);
-                if let Some(problem) = problem {
-                    tally.wrong += 1;
-                    if tally.wrong <= 10 {
-                        println!("  WRONG {name}, batch {b}, step {step}, slot {slot}, row {}, depth {depth}, output {}, \
-                                  position {position:?}, guard \"{}\", shortlist {}: {problem}",
-                            c.row, row.output.len(), c.guard, c.by_shortlist);
-                    }
+                if draft {
+                    let count = if at.is_some() { &mut tally.accepted } else if offered { &mut tally.missed } else { &mut tally.after_drafts };
+                    *count += 1;
+                    tally.packed += usize::from(s > 0);
                 }
-                if !row.live() { continue; } // the rest of the step is past the end of this reply
+                let output = row.reply.tokens.len();
+                expected.push(Expected { decision: d, guards: Some(row.guards.clone()), params: row.params.after(output) });
+                places.push((slot, depth, output));
                 row.guards.commit_token(token, &e.tokenizer);
-                row.history.push(*row.output.last().unwrap());
-                row.output.push(token);
+                row.history.push(*row.reply.tokens.last().unwrap());
+                row.reply.tokens.push(token);
             }
+            ensure!(at.is_none(), "slot {slot} stops although its last token was drafted");
+            ensure!(accepted == drafted, "slot {slot}: {accepted} tokens were drafted, but the engine reports {drafted}");
         }
-        ensure!(checked.next().is_none(), "a recorded choice without a token");
+        ensure!(decisions.next().is_none(), "a recorded choice without a token");
+
+        let checked = e.check_decisions(&expected)?;
+        let mut guard_before = "";
+        for ((x, c), (slot, depth, output)) in expected.iter().zip(checked).zip(places) {
+            let (token, now) = (x.decision.token, &x.params);
+            let mut problem = c.problem;
+            if now.temperature > 0.0 && problem.is_none() {
+                if let Some(position) = now.ze_position {
+                    tally.raced += 1;
+                    let want = race_winner(&c.definition, now.seed, position);
+                    problem = (want != Some(token)).then(|| format!("token {token}, but {want:?} wins the race"));
+                } else if let Some(&(best, p)) = c.definition.first() {
+                    tally.draws += 1;
+                    tally.surplus += f64::from(u8::from(token == best)) - p;
+                    tally.variance += p * (1.0 - p);
+                    let at = c.definition.iter().position(|x| x.0 == token).context("checked above")?;
+                    let before: f64 = c.definition[..at].iter().map(|x| x.1).sum();
+                    // Anywhere within the token's own share, by numbers of its own.
+                    tally.rng = init_rng_state(tally.rng);
+                    let within = (tally.rng >> 11) as f64 / (1u64 << 53) as f64;
+                    tally.tenths[((before + within * c.definition[at].1) * 10.0).min(9.0) as usize] += 1;
+                }
+            }
+            tally.choices += 1;
+            tally.limited += usize::from(c.guard != "none");
+            tally.complete_rows += usize::from(!x.decision.by_shortlist && !now.want_logprobs && (1..=64).contains(&now.top_k));
+            tally.changed_mid_step += usize::from(depth > 0 && guard_before != c.guard);
+            guard_before = c.guard;
+            if let Some(problem) = problem {
+                tally.wrong += 1;
+                if tally.wrong <= 10 {
+                    println!("  WRONG {name}, batch {b}, step {step}, slot {slot}, row {}, depth {depth}, output {output}, \
+                              position {:?}, guard \"{}\", shortlist {}: {problem}",
+                        x.decision.row, now.ze_position, c.guard, x.decision.by_shortlist);
+                }
+            }
+            rows[slot].reply.best.push(c.best);
+        }
     }
-    Ok(rows.into_iter().map(|r| r.output).collect())
+    Ok(rows.into_iter().map(|r| r.reply).collect())
 }
 
 pub(super) fn run(e: &mut GlimmerEngine, args: &Args) -> Result<()> {
@@ -262,12 +361,12 @@ pub(super) fn run(e: &mut GlimmerEngine, args: &Args) -> Result<()> {
                 }
             }
             if ordinary || b != 3 { continue; }
-            // These depend on the scores alone, so any difference comes from how the kernels round them.
+            // These depend on the scores alone. So where the replies part, the two runs' scores must differ.
             let plain = write(e, args, name, sample, b, true, &mut tally)?;
             for (slot, (x, y)) in drafted.iter().zip(&plain).enumerate() {
                 replies += 1;
-                if let Some(at) = first_difference(x, y) {
-                    drifted.push(format!("{name}, batch {b}, slot {slot}, output {at}: {:?} and {:?}", x.get(at), y.get(at)));
+                if let Some(parting) = parting(x, y, ["drafted", "plain"], None) {
+                    drifted.push(format!("{name}, batch {b}, slot {slot}, {parting}"));
                 }
             }
         }
@@ -281,18 +380,71 @@ pub(super) fn run(e: &mut GlimmerEngine, args: &Args) -> Result<()> {
     println!("[{mode}] {} choices checked, {} wrong", t.choices, t.wrong);
     println!("  {} under a guard, {} decided from the complete row after a short list, {} after the guards changed within a step",
         t.limited, t.complete_rows, t.changed_mid_step);
-    println!("  {} drafts accepted, {} steps with a rejection, {} choices in later parts of a packed batch",
-        t.accepted, t.rejected, t.packed);
+    println!("  Drafts were offered for {} choices: {} times one was right, {} times none. {} choices came after the last draft",
+        t.accepted + t.missed, t.accepted, t.missed, t.after_drafts);
+    println!("  {} choices in later parts of a packed batch. {} more came after the end of a reply and were not checked",
+        t.packed, t.past_end);
     println!("  {} races, {} ordinary draws: most likely token {z:+.1} standard deviations off, chi-squared {chi2:.1} with 9 expected",
         t.raced, t.draws);
-    println!("  Drafted and plain replies that depend on the scores alone: {} of {replies} differ (rounding in the kernels)", drifted.len());
+    println!("  Drafted and plain replies that depend on the scores alone: {} of {replies} differ", drifted.len());
     drifted.iter().take(6).for_each(|d| println!("    {d}"));
-    let covered = [t.limited, t.complete_rows, t.changed_mid_step, t.accepted, t.rejected, t.packed, t.raced, t.draws];
+    let covered = [
+        t.limited, t.complete_rows, t.changed_mid_step, t.accepted, t.missed, t.after_drafts, t.packed, t.raced, t.draws,
+    ];
     ensure!(covered.iter().all(|&n| n > 0), "some of the cases above did not come up, so nothing is known about them");
     ensure!(t.wrong == 0, "{} choices do not follow the definition", t.wrong);
     // Each of these happens by chance about once in 15,000 runs.
     ensure!(z.abs() < 4.0, "the most likely token comes too often or too rarely");
     ensure!(chi2 < 35.0, "the draws are not spread like the probabilities: {:?}", t.tenths);
+    println!("  Not covered: first tokens, penalties, logit bias, pictures, pausing and restoring");
     println!("PASS decisions, {mode}");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rows_have_to_continue_their_replies() {
+        let row = |slot, position, token, parent| FedRow { slot, position, token, parent };
+        // Slot 2 comes first and has two branches, slot 0 has a chain.
+        let rows = [
+            row(2, 50, 7, None), row(2, 51, 8, Some(0)), row(2, 51, 9, Some(0)), row(2, 52, 8, Some(2)),
+            row(0, 10, 7, None), row(0, 11, 8, Some(4)),
+        ];
+        let replies = [(2, 50, 7), (0, 10, 7)];
+        assert_eq!(first_rows(&rows, &replies).unwrap(), [0, 4]);
+        let broken = |at: usize, r: FedRow| {
+            let mut rows = rows;
+            rows[at] = r;
+            first_rows(&rows, &replies).is_err()
+        };
+        assert!(broken(5, row(0, 11, 8, Some(3))), "continues the other reply");
+        assert!(broken(5, row(0, 12, 8, Some(4))), "skips a position");
+        assert!(broken(5, row(0, 10, 7, None)), "starts twice");
+        assert!(broken(2, row(2, 51, 8, Some(0))), "drafts the same token twice");
+        assert!(broken(4, row(0, 10, 6, None)), "starts after another token");
+        assert!(broken(4, row(1, 10, 7, None)), "starts in another slot");
+    }
+
+    #[test]
+    fn a_parting_shows_the_scores_of_both_tokens() {
+        let reply = |tokens: &[u32], best: &[&[(u32, f64)]]| Scored {
+            tokens: tokens.to_vec(), best: best.iter().map(|b| b.to_vec()).collect(),
+        };
+        let a = reply(&[1, 2, 3], &[&[], &[(2, 9.0), (5, 1.0)], &[(3, 7.5), (4, 7.25)]]);
+        let b = reply(&[1, 2, 4], &[&[], &[(2, 9.5), (6, 1.0)], &[(4, 7.5), (3, 7.0)]]);
+        assert_eq!(parting(&a, &a, ["a", "b"], None), None);
+        let text = "output 2: a Some(3), b Some(4). Scores a: 7.50000 and 7.25000. Scores b: 7.00000 and 7.50000. \
+            Before that, the 8 best scores differ by 0.50000 on average and 0.50000 at most.";
+        assert_eq!(parting(&a, &b, ["a", "b"], None).unwrap(), text);
+        // The control goes on like `a`, or leaves it earlier.
+        let c = reply(&[1, 2, 3], &[&[], &[(2, 9.25), (5, 1.25)], &[(3, 8.0), (4, 7.0)]]);
+        assert_eq!(parting(&a, &b, ["a", "b"], Some(("c", &c))).unwrap(),
+            format!("{text} c: scores 8.00000 and 7.00000, and before that 0.25000 on average and 0.25000 at most away from a."));
+        let c = reply(&[1, 9], &[&[], &[(9, 9.25)]]);
+        assert_eq!(parting(&a, &b, ["a", "b"], Some(("c", &c))).unwrap(),
+            format!("{text} c: another token at output 1, and before that 0.00000 on average and 0.00000 at most away from a."));
+    }
 }

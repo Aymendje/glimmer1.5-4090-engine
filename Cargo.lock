@@ -482,6 +482,7 @@ dependencies = [
  "clap",
  "glimmer-core",
  "glimmer-cuda",
+ "glimmer-runtime",
  "serde",
  "serde_json",
 ]

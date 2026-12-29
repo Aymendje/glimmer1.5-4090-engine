@@ -2,78 +2,142 @@
 //!
 //! The engine takes shortcuts: the GPU's 64 best tokens instead of all 202,048 scores, and guards that look
 //! at a few tokens only. With [`GlimmerEngine::trace_decisions`] it notes every choice, and
-//! [`GlimmerEngine::check_decisions`] works each one out again from the complete row, by the definition.
+//! [`GlimmerEngine::check_decisions`] works them out again from the complete row, by the definition, for the
+//! guards and settings that the caller expects at that point.
 
-use super::{GlimmerEngine, Limits, SampleParams, SamplingGuards};
-use anyhow::{ensure, Result};
-use glimmer_core::tokenizer::{GlimmerTokenizer, EOT_ID};
-use std::sync::Arc;
+use super::{dist_from_top64, target_dist_guarded, GlimmerEngine, JsonChannelGuard, Limits, SampleParams, SamplingGuards};
+use anyhow::{ensure, Context, Result};
+use glimmer_core::tokenizer::{GlimmerTokenizer, EOS_ID, EOT_ID, MESSAGE_ID};
+use glimmer_cuda::runtime::{rt_batch_top64, CudaStream, GpuBuf, VocabOrder};
+
+/// What one row of a step was given. Its scores are for the token after that.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FedRow {
+    pub slot: usize,
+    pub position: usize,
+    pub token: u32,
+    /// The row of the same step that holds the token before this one.
+    pub parent: Option<usize>,
+}
 
 /// One token chosen from row `row` of `logits_m16`.
-pub(super) struct Decision {
+pub struct Decision {
+    /// Row in the packed batch.
     pub row: usize,
     pub token: u32,
     /// What it was drawn from. Empty if the best token was taken.
-    pub dist: Vec<(u32, f32)>,
+    dist: Vec<(u32, f32)>,
+    /// The GPU's best tokens decided it, without the complete scores.
     pub by_shortlist: bool,
-    /// The guards before this token.
+}
+
+/// The rows of the last step, and the choices since the trace was last taken, in the order they were made.
+#[derive(Default)]
+pub struct Trace {
+    pub rows: Vec<FedRow>,
+    pub decisions: Vec<Decision>,
+}
+
+/// A choice, and what it should have been made with. The caller works that out by itself, so that a wrong
+/// state in the engine shows as well.
+pub struct Expected<'a> {
+    pub decision: &'a Decision,
     pub guards: Option<SamplingGuards>,
     pub params: SampleParams,
 }
 
 pub struct CheckedDecision {
-    /// Row in the packed batch.
-    pub row: usize,
-    pub token: u32,
     /// How much the guards ruled out here.
     pub guard: &'static str,
-    /// The GPU's best tokens decided it, without the complete scores.
-    pub by_shortlist: bool,
     /// What the token has to be drawn from, the most likely one first.
     pub definition: Vec<(u32, f64)>,
-    /// How the engine's own distribution or choice differs from that.
+    /// The 64 best legal tokens and their scores.
+    pub best: Vec<(u32, f64)>,
+    /// How the engine's own distribution or choice differs from the definition.
     pub problem: Option<String>,
+}
+
+/// The allowed tokens, ranked like on the GPU: the best score first, and equal numbers (also -0 and +0) by
+/// ID. Only the first `k` of them, unless `k` is 0.
+fn ranked(row: &[f32], k: usize, allowed: impl Fn(u32) -> bool) -> Vec<(u32, f64)> {
+    let mut all: Vec<(u32, f64)> =
+        (0u32..).zip(row).filter(|(id, _)| allowed(*id)).map(|(id, &v)| (id, f64::from(v))).collect();
+    let by_rank = |a: &(u32, f64), b: &(u32, f64)| {
+        b.1.partial_cmp(&a.1).expect("a score is not a number").then(a.0.cmp(&b.0))
+    };
+    if (1..all.len()).contains(&k) {
+        all.select_nth_unstable_by(k - 1, by_rank);
+        all.truncate(k);
+    }
+    all.sort_unstable_by(by_rank);
+    all
+}
+
+/// A sum without any rounding, after Shewchuk, like `fsum` in Python. It is kept as numbers that don't
+/// overlap, the largest one last, so that one has the sign of the whole sum.
+#[derive(Default)]
+struct Exact(Vec<f64>);
+
+impl Exact {
+    fn add(&mut self, mut x: f64) {
+        let mut kept = 0;
+        for i in 0..self.0.len() {
+            let y = self.0[i];
+            let (large, small) = if x.abs() < y.abs() { (y, x) } else { (x, y) };
+            x = large + small;
+            let lost = small - (x - large);
+            if lost != 0.0 {
+                self.0[kept] = lost;
+                kept += 1;
+            }
+        }
+        self.0.truncate(kept);
+        if x != 0.0 { self.0.push(x); }
+    }
+
+    fn add_product(&mut self, a: f64, b: f64) {
+        let product = a * b;
+        self.add(product);
+        self.add(a.mul_add(b, -product));
+    }
+
+    fn is_negative(&self) -> bool {
+        self.0.last().is_some_and(|&x| x < 0.0)
+    }
 }
 
 /// The definition of constrained sampling, written without the engine's shortcuts: tokens that aren't
 /// allowed do not exist, and only then come top-k, min-p and top-p. The most likely token comes first.
+///
+/// It must not share a weakness with the engine, so its sums are exact in another way.
 pub(super) fn definition(row: &[f32], p: &SampleParams, allowed: impl Fn(u32) -> bool) -> Vec<(u32, f64)> {
-    let mut all: Vec<(u32, f64)> =
-        (0u32..).zip(row).filter(|(id, _)| allowed(*id)).map(|(id, &v)| (id, f64::from(v))).collect();
-    // The rule of the ranking kernels: equal numbers, also -0 and +0, go by ID.
-    let by_rank = |a: &(u32, f64), b: &(u32, f64)| {
-        b.1.partial_cmp(&a.1).expect("a score is not a number").then(a.0.cmp(&b.0))
-    };
-    if (1..all.len()).contains(&p.top_k) {
-        all.select_nth_unstable_by(p.top_k - 1, by_rank);
-        all.truncate(p.top_k);
-    }
-    all.sort_unstable_by(by_rank);
+    let mut all = ranked(row, p.top_k, allowed);
     let Some(&(_, best)) = all.first() else { return all };
-    let normalize = |d: &mut Vec<(u32, f64)>| {
-        let sum: f64 = d.iter().map(|x| x.1).sum();
-        d.iter_mut().for_each(|x| x.1 /= sum);
-    };
-    all.iter_mut().for_each(|x| x.1 = ((x.1 - best) / f64::from(p.temperature)).exp());
-    normalize(&mut all);
-    let least = all[0].1 * f64::from(p.min_p);
-    all.retain(|x| x.1 >= least);
-    normalize(&mut all);
-    let mut before = 0.0;
-    all.retain(|x| {
-        let keep = p.top_p >= 1.0 || before < f64::from(p.top_p);
-        before += x.1;
-        keep
-    });
-    normalize(&mut all);
+    // Relative to the best token, which weighs 1. However small a weight gets, it is never nothing.
+    let weigh = |score: f64| ((score - best) / f64::from(p.temperature)).exp().max(f64::MIN_POSITIVE);
+    all.iter_mut().for_each(|x| x.1 = weigh(x.1));
+    all.retain(|x| x.1 >= f64::from(p.min_p.min(1.0)));
+    if p.top_p < 1.0 {
+        // A token counts as long as those before it hold less than `top_p` of everything.
+        let mut balance = Exact::default();
+        all.iter().for_each(|x| balance.add_product(-f64::from(p.top_p), x.1));
+        let mut first = true;
+        all.retain(|x| {
+            let keep = std::mem::take(&mut first) || balance.is_negative();
+            balance.add(x.1);
+            keep
+        });
+    }
+    let sum: f64 = all.iter().rev().map(|x| x.1).sum();
+    all.iter_mut().for_each(|x| x.1 /= sum);
     all
 }
 
 /// Ask the guards about every token of the vocabulary, one by one.
-fn allowed_tokens(vocab: usize, guards: Option<&SamplingGuards>, tok: &GlimmerTokenizer) -> Vec<bool> {
+fn allowed_tokens(vocab: usize, guards: Option<&SamplingGuards>, tok: &GlimmerTokenizer, threads: usize) -> Vec<bool> {
     let mut allowed = vec![true; vocab];
     let Some(guards) = guards else { return allowed };
-    let size = vocab.div_ceil(std::thread::available_parallelism().map_or(4, |n| n.get()));
+    let size = vocab.div_ceil(threads);
     std::thread::scope(|s| {
         for (part, slots) in allowed.chunks_mut(size).enumerate() {
             s.spawn(move || {
@@ -91,73 +155,225 @@ pub(super) fn difference(got: &[(u32, f32)], want: &[(u32, f64)]) -> Option<Stri
     if got.len() != want.len() {
         return Some(format!("{} tokens instead of {}", got.len(), want.len()));
     }
-    // Both are sorted, so equal sets are equal lists. An `f32` holds 7 digits.
-    let at = got.iter().zip(want).position(|(g, w)| g.0 != w.0 || (f64::from(g.1) - w.1).abs() > 1e-6 * w.1 + 1e-12)?;
+    // Both are sorted, so equal sets are equal lists. An `f32` holds 7 digits. Comparing with something
+    // that isn't a number is always false, so those are looked for first.
+    let differs = |(g, w): (&(u32, f32), &(u32, f64))| {
+        !g.1.is_finite() || !w.1.is_finite() || g.0 != w.0 || (f64::from(g.1) - w.1).abs() > 1e-6 * w.1 + 1e-12
+    };
+    let at = got.iter().zip(want).position(differs)?;
     Some(format!("place {at}: token {} with {} instead of {} with {}", got[at].0, got[at].1, want[at].0, want[at].1))
 }
 
 impl GlimmerEngine {
     /// Note every choice from now on, or stop doing so. Not for requests with penalties or a logit bias.
     pub fn trace_decisions(&mut self, on: bool) {
-        self.trace = on.then(Vec::new);
+        self.trace = on.then(Trace::default);
     }
 
-    pub(super) fn note(
-        &mut self,
-        row: usize,
-        token: u32,
-        dist: Vec<(u32, f32)>,
-        by_shortlist: bool,
-        guards: Option<&SamplingGuards>,
-        params: &SampleParams,
-    ) {
-        if let Some(trace) = &mut self.trace {
-            trace.push(Decision { row, token, dist, by_shortlist, guards: guards.cloned(), params: *params });
-        }
+    /// Note what the rows of the next step are given.
+    pub(super) fn note_rows(&mut self, rows: impl Iterator<Item = FedRow>) {
+        if let Some(trace) = &mut self.trace { trace.rows = rows.collect(); }
     }
 
-    /// Check the choices noted since the last call, in the order they were made. Call this right after the
-    /// step that made them, while its scores are still on the GPU.
-    pub fn check_decisions(&mut self) -> Result<Vec<CheckedDecision>> {
-        let noted = self.trace.as_mut().map(std::mem::take).unwrap_or_default();
-        noted.into_iter().map(|d| self.check_decision(d)).collect()
+    pub(super) fn note(&mut self, row: usize, token: u32, dist: Vec<(u32, f32)>, by_shortlist: bool) {
+        if let Some(trace) = &mut self.trace { trace.decisions.push(Decision { row, token, dist, by_shortlist }); }
     }
 
-    fn check_decision(&mut self, d: Decision) -> Result<CheckedDecision> {
-        ensure!(!d.params.has_penalties(), "choices with penalties can't be checked");
-        self.fetch_logits_m16_rows(d.row, 1)?;
+    /// Everything noted since the last call. Take it after every step, and check it before the next one:
+    /// the scores have to be on the GPU still.
+    pub fn take_trace(&mut self) -> Trace {
+        self.trace.as_mut().map(std::mem::take).unwrap_or_default()
+    }
+
+    /// Check choices of the last step, side by side.
+    pub fn check_decisions(&mut self, expected: &[Expected]) -> Result<Vec<CheckedDecision>> {
+        for x in expected { self.fetch_logits_m16_rows(x.decision.row, 1)?; }
         let vocab = self.weights.hparams.vocab_size;
-        let tok = Arc::clone(&self.tokenizer);
-        let row = &self.host_logits_m16_slice()[d.row * vocab..(d.row + 1) * vocab];
-        let allowed = allowed_tokens(vocab, d.guards.as_ref(), &tok);
-        let greedy = d.params.temperature <= 0.0;
-        let params = if greedy { SampleParams { temperature: 1.0, top_k: 1, ..d.params } } else { d.params };
-        let definition = definition(row, &params, |id| allowed[id as usize]);
+        let (rows, listed, tok) = (self.host_logits_m16_slice(), &self.host_top64_ids, &*self.tokenizer);
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).div_ceil(expected.len().max(1));
+        std::thread::scope(|s| {
+            let running: Vec<_> = expected.iter().map(|x| s.spawn(move || {
+                let r = x.decision.row;
+                check_decision(x, &rows[r * vocab..(r + 1) * vocab], &listed[r * 64..(r + 1) * 64], tok, threads)
+            })).collect();
+            running.into_iter().map(|t| t.join().expect("a check panicked")).collect()
+        })
+    }
+}
 
-        let mut problem = None;
-        if definition.is_empty() {
-            // Nothing is legal. The engine ends the reply, and the guard reports it.
-            problem = (d.token != EOT_ID).then(|| "a token although none is allowed".to_string());
-        } else if greedy {
-            problem = (d.token != definition[0].0).then(|| format!("token {} instead of {}", d.token, definition[0].0));
-        } else {
-            if d.by_shortlist {
-                let any = SampleParams { temperature: 1.0, top_k: 64, top_p: 1.0, min_p: 0.0, ..d.params };
-                let ranked = self::definition(row, &any, |_| true);
-                let listed = &self.host_top64_ids[d.row * 64..(d.row + 1) * 64];
-                let at = ranked.iter().zip(listed).position(|(want, got)| want.0 != *got);
-                problem = at.map(|at| format!("the GPU lists token {} at rank {at}, not {}", listed[at], ranked[at].0));
-            }
-            problem = problem.or_else(|| difference(&d.dist, &definition));
-            if !definition.iter().any(|x| x.0 == d.token) {
-                problem.get_or_insert_with(|| format!("token {} has no probability", d.token));
+/// Check one choice against the complete scores of its row. `listed` are the GPU's 64 best tokens.
+fn check_decision(x: &Expected, row: &[f32], listed: &[u32], tok: &GlimmerTokenizer, threads: usize) -> Result<CheckedDecision> {
+    let (d, guards, params) = (x.decision, x.guards.as_ref(), x.params);
+    ensure!(!params.has_penalties(), "choices with penalties can't be checked");
+    ensure!(row.iter().all(|v| v.is_finite()), "row {} has a score that is not a finite number", d.row);
+    let allowed = allowed_tokens(row.len(), guards, tok, threads);
+    let best = ranked(row, 64, |id| allowed[id as usize]);
+    let greedy = params.temperature <= 0.0;
+    let params = if greedy { SampleParams { temperature: 1.0, top_k: 1, ..params } } else { params };
+    let definition = definition(row, &params, |id| allowed[id as usize]);
+
+    let mut problem = None;
+    if definition.is_empty() {
+        // Nothing is legal. The engine ends the reply, and the guard reports it.
+        problem = (d.token != EOT_ID).then(|| "a token although none is allowed".to_string());
+    } else if greedy {
+        problem = (d.token != definition[0].0).then(|| format!("token {} instead of {}", d.token, definition[0].0));
+    } else {
+        if d.by_shortlist {
+            let ranked = ranked(row, 64, |_| true);
+            let at = ranked.iter().zip(listed).position(|(want, got)| want.0 != *got);
+            problem = at.map(|at| format!("the GPU lists token {} at rank {at}, not {}", listed[at], ranked[at].0));
+        }
+        problem = problem.or_else(|| difference(&d.dist, &definition));
+        if !definition.iter().any(|x| x.0 == d.token) {
+            problem.get_or_insert_with(|| format!("token {} has no probability", d.token));
+        }
+    }
+    let guard = match guards.map(SamplingGuards::limits) {
+        None | Some(Limits::Nothing) => "none",
+        Some(Limits::Ending) => "must not end",
+        Some(Limits::Matched) => "matched",
+    };
+    Ok(CheckedDecision { guard, definition, best, problem })
+}
+
+const CUTOFF_VOCAB: usize = 202_048;
+
+/// A list of scores where one token more or less hangs on very little: a few leaders, and the same score for
+/// everything else. The end tokens have the best scores of all, but a reply that owes JSON can't end yet.
+pub(super) struct Cutoff {
+    what: &'static str,
+    leaders: &'static [f32],
+    others: f32,
+    temperature: f32,
+    top_p: f32,
+    min_p: f32,
+    /// For a `top_k`, how many tokens remain. Worked out by hand.
+    kept: &'static [(usize, usize)],
+}
+
+pub(super) const CUTOFFS: [Cutoff; 12] = [
+    // The leaders weigh 1 and 0.1054, so the first has 90.46% of the two. The other 202,044 add 0.0084.
+    Cutoff { what: "a long tail", leaders: &[0.0, -2.25], others: -17.0, temperature: 1.0, top_p: 0.9, min_p: 0.0,
+             kept: &[(0, 2), (20, 1), (64, 1)] },
+    // The others weigh 8.5e-17 each. An `f64` that holds 2 can't resolve that, neither one of them nor, one
+    // at a time, all of them. But they leave each leader less than half.
+    Cutoff { what: "two equal leaders", leaders: &[0.0, 0.0], others: -4.625, temperature: 0.125, top_p: 0.5, min_p: 0.0,
+             kept: &[(0, 2), (64, 2), (20, 2), (3, 2), (2, 1), (1, 1)] },
+    // Without the others, the first leader has exactly half, and that is enough.
+    Cutoff { what: "two equal leaders alone", leaders: &[0.0, 0.0], others: -4.625, temperature: 0.125, top_p: 0.5,
+             min_p: 0.01, kept: &[(0, 1), (20, 1), (3, 1)] },
+    // The others weigh 4e-44, and in the next list 1e-348, which is less than the smallest `f64`.
+    Cutoff { what: "a very light tail", leaders: &[0.0, 0.0], others: -12.5, temperature: 0.125, top_p: 0.5, min_p: 0.0,
+             kept: &[(0, 2), (20, 2), (3, 2), (2, 1)] },
+    Cutoff { what: "a tail below every f64", leaders: &[0.0, 0.0], others: -100.0, temperature: 0.125, top_p: 0.5,
+             min_p: 0.0, kept: &[(0, 2), (20, 2), (3, 2), (2, 1)] },
+    // The largest `top_p` below a half leaves room for a tail of 1.19209297e-7. This one is 0.0125% more, and
+    // the next one 0.0174% less.
+    Cutoff { what: "a tail that just matters", leaders: &[0.0, 0.0], others: -28.1585, temperature: 1.0,
+             top_p: 0.5 - f32::EPSILON / 4.0, min_p: 0.0, kept: &[(0, 2), (20, 1), (2, 1)] },
+    Cutoff { what: "a tail that just does not", leaders: &[0.0, 0.0], others: -28.1588, temperature: 1.0,
+             top_p: 0.5 - f32::EPSILON / 4.0, min_p: 0.0, kept: &[(0, 1), (20, 1), (2, 1)] },
+    Cutoff { what: "four equal leaders", leaders: &[0.0; 4], others: -4.625, temperature: 0.125, top_p: 0.75, min_p: 0.0,
+             kept: &[(0, 4), (20, 4), (5, 4), (4, 3)] },
+    // Exactly half of 202,046 tokens, of 12 and of 64, and more than half of 13.
+    Cutoff { what: "all equal", leaders: &[0.0], others: 0.0, temperature: 1.0, top_p: 0.5, min_p: 0.0,
+             kept: &[(0, 101_023), (12, 6), (13, 7), (64, 32)] },
+    // The largest `top_p` below 1 leaves out 6e-8. The others weigh 1e-14 each, and in the next list 1.1e-7.
+    Cutoff { what: "one certain token", leaders: &[0.0], others: -4.0, temperature: 0.125, top_p: 1.0 - f32::EPSILON / 2.0,
+             min_p: 0.0, kept: &[(1, 1), (2, 1), (20, 1), (0, 1)] },
+    Cutoff { what: "nearly everything", leaders: &[0.0], others: -2.0, temperature: 0.125, top_p: 1.0 - f32::EPSILON / 2.0,
+             min_p: 0.0, kept: &[(1, 1), (2, 2), (20, 20), (0, 202_046)] },
+    Cutoff { what: "top-p of zero", leaders: &[0.0, 0.0], others: -1.0, temperature: 1.0, top_p: 0.0, min_p: 0.0,
+             kept: &[(0, 1), (20, 1)] },
+];
+
+impl Cutoff {
+    pub(super) fn row(&self) -> Vec<f32> {
+        let mut row = vec![self.others; CUTOFF_VOCAB];
+        row[..self.leaders.len()].copy_from_slice(self.leaders);
+        (row[EOS_ID as usize], row[EOT_ID as usize]) = (1.0, 0.5);
+        row
+    }
+
+    /// Compare the engine, from its shortlist and from the complete row, with the definition and with the
+    /// number worked out by hand. `ids` and `vals` are the 64 best tokens of `row`.
+    pub(super) fn check(&self, row: &[f32], ids: &[u32], vals: &[f32]) -> Result<()> {
+        let tok = GlimmerTokenizer::from_test_vocab(&[b"a", b"b", b" to=self"]);
+        let mut guards = SamplingGuards { json: Some(JsonChannelGuard::new(false, true)), tool: None };
+        for id in [2, MESSAGE_ID] { guards.commit_token(id, &tok); }
+        let best = ranked(row, 64, |_| true);
+        let same = |(want, (id, val)): (&(u32, f64), (&u32, &f32))| want.0 == *id && want.1 == f64::from(*val);
+        ensure!(best.iter().zip(ids.iter().zip(vals)).all(same), "{}: wrong ranking: {ids:?}", self.what);
+        for &(top_k, kept) in self.kept {
+            let p = SampleParams {
+                temperature: self.temperature, top_k, top_p: self.top_p, min_p: self.min_p, ..Default::default()
+            };
+            let what = format!("{}, top-k {top_k}", self.what);
+            let want = definition(row, &p, |id| guards.allows_token(id, &tok));
+            ensure!(want.len() == kept, "{what}: the definition keeps {} tokens instead of {kept}", want.len());
+            let full = target_dist_guarded(row, &p, &guards, &tok);
+            if let Some(problem) = difference(&full, &want) { anyhow::bail!("{what}, complete row: {problem}"); }
+            if (1..=62).contains(&top_k) {
+                let short = dist_from_top64(ids, vals, &p, Some(&guards), &tok)
+                    .with_context(|| format!("{what}: the shortlist has enough legal tokens"))?;
+                ensure!(short == full, "{what}: the shortlist gives another distribution");
             }
         }
-        let guard = match d.guards.as_ref().map(SamplingGuards::limits) {
-            None | Some(Limits::Nothing) => "none",
-            Some(Limits::Ending) => "must not end",
-            Some(Limits::Matched) => "matched",
+        Ok(())
+    }
+}
+
+/// Check the engine's sampler on the [`CUTOFFS`], ranked by the GPU. This needs no model.
+pub fn check_cutoffs(stream: &CudaStream) -> Result<usize> {
+    let (ids, vals, tmp) = (GpuBuf::alloc(256)?, GpuBuf::alloc(256)?, GpuBuf::alloc(16 * 64 * 8)?);
+    for case in &CUTOFFS {
+        let logits = GpuBuf::from_f32(&case.row(), stream)?;
+        rt_batch_top64(stream, &logits, 1, CUTOFF_VOCAB as i32, VocabOrder::plain(CUTOFF_VOCAB), &ids, &vals, &tmp)?;
+        let (mut raw, mut best, mut row) = ([0u8; 256], [0.0f32; 64], vec![0.0f32; CUTOFF_VOCAB]);
+        ids.copy_to_host(&mut raw, stream)?;
+        vals.copy_to_f32(&mut best, stream)?;
+        logits.copy_to_f32(&mut row, stream)?;
+        stream.sync()?;
+        let listed: Vec<u32> = raw.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        case.check(&row, &listed, &best)?;
+    }
+    Ok(CUTOFFS.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The checker itself: it accepts the engine's own choice and notices each way of getting it wrong.
+    #[test]
+    fn a_wrong_choice_is_noticed() {
+        let tok = GlimmerTokenizer::from_test_vocab(&[b"a", b"b", b" to=self"]);
+        let mut guards = SamplingGuards { json: Some(JsonChannelGuard::new(false, true)), tool: None };
+        for id in [2, MESSAGE_ID] { guards.commit_token(id, &tok); }
+        let row = CUTOFFS[0].row(); // both end tokens on top, then token 0 and 1
+        let listed: Vec<u32> = ranked(&row, 64, |_| true).iter().map(|x| x.0).collect();
+        let p = SampleParams { temperature: 1.0, top_k: 20, top_p: 1.0, ..Default::default() };
+        let right = target_dist_guarded(&row, &p, &guards, &tok);
+        let check = |token, dist: &[(u32, f32)], params, guards: Option<&SamplingGuards>, listed: &[u32]| {
+            let decision = Decision { row: 0, token, dist: dist.to_vec(), by_shortlist: true };
+            let x = Expected { decision: &decision, guards: guards.cloned(), params };
+            check_decision(&x, &row, listed, &tok, 2).unwrap().problem
         };
-        Ok(CheckedDecision { row: d.row, token: d.token, guard, by_shortlist: d.by_shortlist, definition, problem })
+        let g = Some(&guards);
+        assert_eq!(check(0, &right, p, g, &listed), None);
+        assert_eq!(check(19, &right, p, g, &listed), None);
+        assert!(check(20, &right, p, g, &listed).unwrap().contains("no probability"));
+        assert!(check(0, &right, p, None, &listed).is_some(), "drawn with a guard that should not be there");
+        assert!(check(0, &right[..19], p, g, &listed).unwrap().contains("19 tokens instead of 20"));
+        assert!(check(0, &right, SampleParams { temperature: 1.01, ..p }, g, &listed).is_some(), "another temperature");
+        let mut swapped = listed.clone();
+        swapped.swap(40, 41);
+        assert!(check(0, &right, p, g, &swapped).unwrap().contains("rank 40"));
+        let greedy = SampleParams { temperature: 0.0, ..p };
+        assert_eq!(check(0, &[], greedy, g, &listed), None);
+        assert!(check(1, &[], greedy, g, &listed).is_some());
+        assert!(check(EOS_ID, &[], greedy, g, &listed).is_some());
+        assert_eq!(check(EOS_ID, &[], greedy, None, &listed), None);
     }
 }

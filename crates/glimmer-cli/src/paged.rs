@@ -1,9 +1,9 @@
 //! GPU-only integration and throughput runner using the production paged runtime.
 //! Compares token IDs before parsing. No network, server, or on-disk slots involved.
-use super::{first_difference, user_message, Args};
+use super::{decisions::{parting, Scored}, first_difference, user_message, Args};
 use anyhow::{ensure, Context, Result};
 use glimmer_core::tokenizer::{EOS_ID, EOT_ID};
-use glimmer_runtime::{init_rng_state, zero_entropy, GlimmerEngine, PagedKvPool, SampleParams, PAGE_SIZE};
+use glimmer_runtime::{init_rng_state, zero_entropy, Expected, GlimmerEngine, PagedKvPool, SampleParams, PAGE_SIZE};
 use std::collections::HashMap;
 use std::time::Instant;
 
@@ -11,6 +11,8 @@ struct Row {
     history: Vec<u32>,
     table: Vec<i32>,
     output: Vec<u32>,
+    /// The best scores for each token, if they were asked for.
+    best: Vec<Vec<(u32, f64)>>,
     params: SampleParams,
     rng: u64,
 }
@@ -64,7 +66,7 @@ pub(super) fn prefill(e: &mut GlimmerEngine, slot: usize, table: &[i32], prompt:
 }
 
 struct Run {
-    outputs: Vec<Vec<u32>>,
+    outputs: Vec<Scored>,
     prefix: usize,
     prefill_ms: f64,
     decode_ms: f64,
@@ -73,10 +75,25 @@ struct Run {
     verify_rows: usize,
 }
 
+/// How to write the replies.
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    /// One token at a time, without CUDA graphs and with a private copy of every short prompt.
+    Plain,
+    /// As in production: drafts, graphs, shared prompts.
+    Production,
+    /// The same without the drafts.
+    NoDrafts,
+}
+
+/// With `scores`, also check every choice and keep the best scores behind it. That takes longer.
 fn execute(e: &mut GlimmerEngine, args: &Args, prompts: &[Vec<u32>], sample: SampleParams,
-           reference: bool) -> Result<Run> {
+           mode: Mode, scores: bool) -> Result<Run> {
+    e.trace_decisions(scores);
     let b = prompts.len();
-    let draft = !reference && !args.no_dflash && b <= 4;
+    let reference = mode == Mode::Plain;
+    let taps = !reference && !args.no_dflash && b <= 4;
+    let draft = taps && mode == Mode::Production;
     e.opts.use_cuda_graphs = !reference && !args.no_cuda_graph;
     e.set_decode_experiments(!reference);
     let mut pool = PagedKvPool::new(e.kv.max_ctx, b);
@@ -111,7 +128,7 @@ fn execute(e: &mut GlimmerEngine, args: &Args, prompts: &[Vec<u32>], sample: Sam
             (pos, pages)
         } else { (0, Vec::new()) };
         pool.ensure_pages(&mut table, prompt.len())?;
-        prefill(e, i, &table, prompt, offset, true, draft)?;
+        prefill(e, i, &table, prompt, offset, true, taps)?;
         let params = SampleParams {
             seed: sample.seed.wrapping_add(i as u64),
             // Unequal lengths force re-packing and switching back to the solo path.
@@ -120,7 +137,7 @@ fn execute(e: &mut GlimmerEngine, args: &Args, prompts: &[Vec<u32>], sample: Sam
         };
         let mut rng = init_rng_state(params.seed);
         let (first, _) = e.sample_from_prefill_logits(&params, &mut rng, &empty, None, None)?;
-        rows.push(Row { history: prompt.clone(), table, output: vec![first], params, rng });
+        rows.push(Row { history: prompt.clone(), table, output: vec![first], best: vec![Vec::new()], params, rng });
     }
     e.stream.sync()?;
     let prefill_ms = start.elapsed().as_secs_f64() * 1000.0;
@@ -167,6 +184,22 @@ fn execute(e: &mut GlimmerEngine, args: &Args, prompts: &[Vec<u32>], sample: Sam
                 &mut rng, &counts, &vec![None; n], &vec![None; n], false, None)?
                 .into_iter().map(|(id, _)| vec![id]).collect()
         };
+        if scores {
+            let trace = e.take_trace();
+            let tokens = slots.iter().zip(&outputs).zip(&params)
+                .flat_map(|((&i, output), p)| output.iter().enumerate().map(move |(depth, &token)| (i, token, p.after(depth))));
+            let (mut expected, mut places) = (Vec::new(), Vec::new());
+            for ((i, token, params), decision) in tokens.zip(&trace.decisions) {
+                ensure!(decision.token == token, "the recorded choices are out of order");
+                expected.push(Expected { decision, guards: None, params });
+                places.push(i);
+            }
+            ensure!(expected.len() == outputs.iter().map(Vec::len).sum::<usize>(), "a token without a recorded choice");
+            for (i, c) in places.into_iter().zip(e.check_decisions(&expected)?) {
+                if let Some(problem) = c.problem { anyhow::bail!("slot {i}, output {}: {problem}", rows[i].best.len()); }
+                rows[i].best.push(c.best);
+            }
+        }
         for ((i, state), output) in slots.into_iter().zip(rng).zip(outputs) {
             ensure!(!output.is_empty(), "empty decode step");
             rows[i].rng = state;
@@ -175,7 +208,8 @@ fn execute(e: &mut GlimmerEngine, args: &Args, prompts: &[Vec<u32>], sample: Sam
     }
     e.stream.sync()?;
     let decode_ms = start.elapsed().as_secs_f64() * 1000.0;
-    Ok(Run { outputs: rows.into_iter().map(|r| r.output).collect(),
+    e.trace_decisions(false);
+    Ok(Run { outputs: rows.into_iter().map(|r| Scored { tokens: r.output, best: r.best }).collect(),
         prefix: if share { prefix } else { 0 }, prefill_ms, decode_ms, steps, verify_ms, verify_rows })
 }
 
@@ -214,13 +248,17 @@ pub(super) fn run(e: &mut GlimmerEngine, args: &Args) -> Result<()> {
                     });
                 }
                 for mode in modes {
-                    let plain = execute(e, args, &prompts, mode, true)?;
-                    let test = execute(e, args, &prompts, mode, false)?;
+                    let plain = execute(e, args, &prompts, mode, Mode::Plain, false)?;
+                    let test = execute(e, args, &prompts, mode, Mode::Production, false)?;
                     ensure!(b > 4 || test.verify_rows > 0, "all rows stopped before verification");
                     for (i, (a, c)) in plain.outputs.iter().zip(&test.outputs).enumerate() {
-                        if let Some(pos) = first_difference(a, c) {
-                            anyhow::bail!("paged parity failed B={b} length={len} T={} slot={i} token={pos} plain={:?} candidate={:?}",
-                                mode.temperature, a.get(pos), c.get(pos));
+                        if let Some(pos) = first_difference(&a.tokens, &c.tokens) {
+                            // Once more, to see the scores behind it. The choices are checked on the way.
+                            let mut run = |how| Ok::<_, anyhow::Error>(execute(e, args, &prompts, mode, how, true)?.outputs.swap_remove(i));
+                            let (plain, test, control) = (run(Mode::Plain)?, run(Mode::Production)?, run(Mode::NoDrafts)?);
+                            let again = parting(&plain, &test, ["plain", "candidate"], Some(("Candidate without drafts", &control)));
+                            anyhow::bail!("paged parity failed B={b} length={len} T={} slot={i} token={pos} plain={:?} candidate={:?}\nOnce more: {}",
+                                mode.temperature, a.tokens.get(pos), c.tokens.get(pos), again.as_deref().unwrap_or("no difference"));
                         }
                     }
                     println!("PASS B={b} prompt={len} T={} prefix={} verification_rows={} steps={}",
@@ -229,9 +267,9 @@ pub(super) fn run(e: &mut GlimmerEngine, args: &Args) -> Result<()> {
             } else {
                 for trial in 0..=args.repeats {
                     let sample = SampleParams { seed: params.seed.wrapping_add(trial.saturating_sub(1) as u64), ..params };
-                    let run = execute(e, args, &prompts, sample, false)?;
+                    let run = execute(e, args, &prompts, sample, Mode::Production, false)?;
                     if trial == 0 { continue; } // Discard graph capture and initial warmup.
-                    let tokens: usize = run.outputs.iter().map(|o| o.len() - 1).sum();
+                    let tokens: usize = run.outputs.iter().map(|o| o.tokens.len() - 1).sum();
                     ensure!(tokens > 0 && run.steps > 0, "all rows stopped at prefill");
                     println!("{}", serde_json::json!({
                         "trial": trial, "seed": sample.seed, "batch": b, "temperature": sample.temperature,

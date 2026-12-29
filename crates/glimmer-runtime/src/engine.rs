@@ -1,5 +1,5 @@
 mod decision_check;
-pub use decision_check::CheckedDecision;
+pub use decision_check::{check_cutoffs, CheckedDecision, Decision, Expected, FedRow, Trace};
 
 use crate::abl::AblSwitch;
 use crate::zero_entropy::Race;
@@ -474,7 +474,7 @@ pub struct GlimmerEngine {
     split_prefill: bool,
     verify_timer: Option<(CudaEvent, CudaEvent)>,
     /// The choices made since the last check. `None` unless they are being checked.
-    trace: Option<Vec<decision_check::Decision>>,
+    trace: Option<Trace>,
     /// v2.13.0 (Perf #4a): Static device pointer tables for fused 2-launch 52-layer KV compaction (1 KiB VRAM!).
     d_swa_k_ptrs: Option<GpuBuf>,
     d_swa_v_ptrs: Option<GpuBuf>,
@@ -2292,6 +2292,14 @@ impl GlimmerEngine {
         ))
     }
 
+    /// The complete scores behind the last token of `generate`, if it decoded without drafts.
+    pub fn last_scores(&mut self) -> Result<&[f32]> {
+        self.ws.logits.copy_to_f32(&mut self.host_logits_buf, &self.stream)?;
+        self.stream.sync()?;
+        self.unpermute_host_logits_buf();
+        Ok(&self.host_logits_buf)
+    }
+
     pub fn sample_next(&mut self, params: &SampleParams, rng_state: &mut u64) -> Result<u32> {
         let empty = HashMap::new();
         self.sample_next_with_state(params, rng_state, &empty, None, None)
@@ -2645,6 +2653,9 @@ impl GlimmerEngine {
             let msk_bytes = unsafe { std::slice::from_raw_parts(tree.masks.as_ptr() as *const u8, 16 * 4) };
             self.ws.d_tree_depths.copy_from_host(dep_bytes, &self.stream)?;
             self.ws.d_tree_masks.copy_from_host(msk_bytes, &self.stream)?;
+            self.note_rows((0..m).map(|j| FedRow {
+                slot: swa_slot, position: pos + tree.depths[j] as usize, token: batch[j], parent: tree_parent(tree.masks[j], j),
+            }));
 
             if self.opts.use_cuda_graphs && m == 16 {
                 let pos_i32 = pos as i32;
@@ -2827,6 +2838,7 @@ impl GlimmerEngine {
 
         self.upload_embeddings(&batch, None, m)?;
         self.upload_solo_table(block_table)?;
+        self.note_rows((0..m).map(|j| FedRow { slot: swa_slot, position: pos + j, token: batch[j], parent: j.checked_sub(1) }));
 
         if self.opts.use_cuda_graphs && m == 16 {
             let pos_i32 = pos as i32;
@@ -3067,6 +3079,13 @@ impl GlimmerEngine {
             self.ws.d_tree_masks.copy_from_host(tmask_bytes, &self.stream)?;
             self.ws.d_tile_row_start.copy_from_host(tstart_bytes, &self.stream)?;
             self.ws.d_tile_row_count.copy_from_host(tcnt_bytes, &self.stream)?;
+            self.note_rows((0..total_rows).map(|r| {
+                let first = row_offsets.iter().copied().filter(|&first| first <= r).max().unwrap_or(0);
+                FedRow {
+                    slot: pad_slots[r] as usize, position: pad_rope_pos[r] as usize, token: row_tokens[r],
+                    parent: tree_parent(pad_tree_masks[r], r - first).map(|p| first + p),
+                }
+            }));
 
             if use_graph {
                 for (r, bt) in row_bts.iter().enumerate() {
@@ -3237,6 +3256,10 @@ impl GlimmerEngine {
         self.ws.d_batch_pos.copy_from_host(pos_bytes, &self.stream)?;
         self.ws.d_tile_row_start.copy_from_host(tstart_bytes, &self.stream)?;
         self.ws.d_tile_row_count.copy_from_host(tcnt_bytes, &self.stream)?;
+        self.note_rows((0..total_rows).map(|r| FedRow {
+            slot: pad_slots[r] as usize, position: pad_pos[r] as usize, token: row_tokens[r],
+            parent: (!row_offsets.contains(&r)).then(|| r - 1),
+        }));
 
         if use_graph {
             for (r, bt) in row_bts.iter().enumerate() {
@@ -3361,7 +3384,7 @@ impl GlimmerEngine {
             let row = &self.host_logits_m16_slice()[r * vocab..(r + 1) * vocab];
             id = pick_best_guarded_token(row, gd, &self.tokenizer);
         }
-        self.note(r, id, Vec::new(), rejected_by.is_none(), guard, &SampleParams::default());
+        self.note(r, id, Vec::new(), rejected_by.is_none());
         Ok(id)
     }
 
@@ -3412,11 +3435,9 @@ impl GlimmerEngine {
                 let r = row_off + cur;
                 self.fetch_logits_m16_rows(r, 1)?;
                 let row = &mut self.host_logits_m16_mut()[r * vocab..(r + 1) * vocab];
-                let before = tracing.then(|| (exact.guards.clone(), exact.drawn_from(row)));
+                let dist = tracing.then(|| exact.drawn_from(row));
                 let (tid, child) = exact.tree_step(row, tree, cur, rng_state);
-                if let Some((guards, dist)) = before {
-                    self.note(r, tid, dist, false, guards.as_ref(), params);
-                }
+                if let Some(dist) = dist { self.note(r, tid, dist, false); }
                 path.push(cur);
                 emitted.push(tid);
                 next = child;
@@ -3439,7 +3460,7 @@ impl GlimmerEngine {
             } else {
                 let (dist, by_shortlist) = self.row_dist(r, params, guard.as_ref())?;
                 let chosen = verify_tree_step_stochastic(&dist, tree, cur, params.race(), rng_state);
-                self.note(r, chosen.0, dist, by_shortlist, guard.as_ref(), params);
+                self.note(r, chosen.0, dist, by_shortlist);
                 chosen
             };
             emitted.push(tid);
@@ -3474,11 +3495,9 @@ impl GlimmerEngine {
                 let r = row_off + i;
                 self.fetch_logits_m16_rows(r, 1)?;
                 let row = &mut self.host_logits_m16_mut()[r * vocab..(r + 1) * vocab];
-                let before = tracing.then(|| (exact.guards.clone(), exact.drawn_from(row)));
+                let dist = tracing.then(|| exact.drawn_from(row));
                 let (tid, accepted) = exact.sequence_step(row, proposals.get(i), rng_state);
-                if let Some((guards, dist)) = before {
-                    self.note(r, tid, dist, false, guards.as_ref(), params);
-                }
+                if let Some(dist) = dist { self.note(r, tid, dist, false); }
                 if !accepted {
                     return Ok((i, tid));
                 }
@@ -3495,7 +3514,7 @@ impl GlimmerEngine {
             } else {
                 let (dist, by_shortlist) = self.row_dist(r, params, guard.as_ref())?;
                 let chosen = verify_proposal(&dist, proposals.get(i), params.race(), i, rng_state);
-                self.note(r, chosen.0, dist, by_shortlist, guard.as_ref(), params);
+                self.note(r, chosen.0, dist, by_shortlist);
                 chosen
             };
             if !accepted { return Ok((i, tid)); }
@@ -3709,6 +3728,9 @@ impl GlimmerEngine {
         let pos_bytes = unsafe { std::slice::from_raw_parts(pad_pos.as_ptr() as *const u8, launch_b * 4) };
         self.ws.d_batch_slots.copy_from_host(slot_bytes, &self.stream)?;
         self.ws.d_batch_pos.copy_from_host(pos_bytes, &self.stream)?;
+        self.note_rows((0..b).map(|r| FedRow {
+            slot: pad_slots[r] as usize, position: pad_pos[r] as usize, token: tokens[r], parent: None,
+        }));
 
         let bt_stride = if graph_bucket.is_some() { self.ws.graph_stride } else { max_bt_len };
         if graph_bucket.is_some() {
@@ -3810,16 +3832,14 @@ impl GlimmerEngine {
                 let tok_arc = Arc::clone(&self.tokenizer);
                 let tracing = self.trace.is_some();
                 let row = &mut self.host_logits_m16_mut()[i * vocab..(i + 1) * vocab];
-                let before = tracing.then(|| ExactVerifier::new(p, counts, gd, lb, &tok_arc).drawn_from(row));
+                let dist = tracing.then(|| ExactVerifier::new(p, counts, gd, lb, &tok_arc).drawn_from(row));
                 let tok = sample_host_logits_row(row, p, &mut rng_states[i], counts, gd, lb, &tok_arc);
                 let lp = if p.want_logprobs {
                     Some(compute_token_logprob(row, tok, p.top_logprobs, &tok_arc))
                 } else {
                     None
                 };
-                if let Some(dist) = before {
-                    self.note(i, tok, dist, false, gd, p);
-                }
+                if let Some(dist) = dist { self.note(i, tok, dist, false); }
                 out.push((tok, lp));
                 continue;
             }
@@ -3829,7 +3849,7 @@ impl GlimmerEngine {
             } else {
                 let (dist, by_shortlist) = self.row_dist(i, p, gd)?;
                 let tok = p.draw(&dist, &mut rng_states[i]);
-                self.note(i, tok, dist, by_shortlist, gd, p);
+                self.note(i, tok, dist, by_shortlist);
                 tok
             };
             out.push((tok, None));
@@ -4798,6 +4818,11 @@ fn verify_tree_step_stochastic(
     }
 }
 
+/// The node before node `j`, from the mask of its ancestors and itself: the last ancestor.
+fn tree_parent(mask: u32, j: usize) -> Option<usize> {
+    (mask & !(1 << j)).checked_ilog2().map(|p| p as usize)
+}
+
 /// Exact sampling from full host logits while walking the rows of one speculative step. Penalties and
 /// guards advance with every token, so each row sees the state the accepted path actually reached.
 struct ExactVerifier<'a> {
@@ -5045,11 +5070,35 @@ fn xorshift64(state: &mut u64) -> f64 {
     (x >> 11) as f64 / ((1u64 << 53) as f64)
 }
 
+/// How many tokens it takes to hold `top_p` of everything. `weights` starts with the largest one, which is 1.
+///
+/// One token more or less can hang on almost nothing: two equal leaders hold half each, but any third token
+/// leaves them less, and then `top_p: 0.5` takes both. Next to them an `f64` can't resolve a weight below
+/// 1e-16. So this counts in whole steps of 2^-80, where sums are exact in any order.
+fn nucleus_size(weights: &[f64], top_p: f32) -> usize {
+    // A lighter token still counts for one step. It is possible, after all.
+    let steps = |w: &f64| ((w * (1u128 << 80) as f64) as u128).max(1);
+    let total: u128 = weights.iter().map(steps).sum();
+    // An `f32` is a whole number below 2^24, halved a few times. Up to 2^24 tokens, the product fits.
+    let (mut share, mut halvings) = (f64::from(top_p.max(0.0)), 0);
+    while share.fract() != 0.0 {
+        share *= 2.0;
+        halvings += 1;
+    }
+    // Rounded up, because whole steps have to reach it.
+    let enough = (share as u128 * total).saturating_sub(1).checked_shr(halvings).unwrap_or(0) + 1;
+    let mut sum = 0;
+    let reached = |w: &f64| {
+        sum += steps(w);
+        sum >= enough
+    };
+    weights.iter().position(reached).map_or(weights.len(), |last| last + 1)
+}
+
 /// The distribution to draw from, given the scores of the best tokens, best first.
 ///
-/// All sums are `f64`. With `top_k: 0` they run over 200,000 tokens, and most of those weigh less than an
-/// `f32` near 1 can resolve. Added up one at a time, they would vanish, and the best token would seem more
-/// likely than it is.
+/// With `top_k: 0` the sums run over 200,000 tokens, and most of those weigh next to nothing. Added to the
+/// large weights one at a time they would vanish, so the smallest ones come first, in `f64`.
 fn build_target_dist_from_topk(
     ids: &[u32],
     vals: &[f32],
@@ -5071,16 +5120,9 @@ fn build_target_dist_from_topk(
         keep = weights.partition_point(|&w| w >= least).max(1);
     }
     if top_p < 1.0 {
-        // Of what min_p has left.
-        let enough = f64::from(top_p) * weights[..keep].iter().sum::<f64>();
-        let mut sum = 0.0;
-        let reached = |w: &f64| {
-            sum += w;
-            sum >= enough
-        };
-        keep = weights[..keep].iter().position(reached).map_or(keep, |last| last + 1);
+        keep = nucleus_size(&weights[..keep], top_p); // of what min_p has left
     }
-    let sum: f64 = weights[..keep].iter().sum();
+    let sum: f64 = weights[..keep].iter().rev().sum();
     ids.iter().zip(&weights[..keep]).map(|(&id, w)| (id, (w / sum) as f32)).collect()
 }
 
@@ -5835,6 +5877,96 @@ mod tests {
             let (id, accepted) = verify_proposal(&dist, Some(&sure), None, 0, &mut rng);
             assert!(!accepted && id != 0 && id != EOS_ID && id != EOT_ID, "{id}, accepted: {accepted}");
         }
+    }
+
+    /// One token more or less can hang on weights that vanish next to the others when they are added up.
+    #[test]
+    fn nothing_near_a_cutoff_is_rounded_away() {
+        for case in &decision_check::CUTOFFS {
+            let row = case.row();
+            let mut best: Vec<(u32, f32)> = (0..).zip(row.iter().copied()).collect();
+            best.sort_unstable_by(cmp_logit_desc_id_asc);
+            let (ids, vals): (Vec<u32>, Vec<f32>) = best[..64].iter().copied().unzip();
+            case.check(&row, &ids, &vals).unwrap();
+        }
+    }
+
+    /// The size of the top-p set, from groups of equal scores (score and number of tokens, best first).
+    /// Only the few tokens within one group are counted, so no sum has to hold large and tiny weights at once.
+    fn nucleus_by_groups(groups: &[(f32, usize)], temperature: f32, top_p: f32) -> usize {
+        let (t, share) = (f64::from(temperature), f64::from(top_p));
+        let mut taken = 0;
+        for (g, &(score, n)) in groups.iter().enumerate() {
+            // In units of one token of this group.
+            let mass = |part: &[(f32, usize)]| -> f64 {
+                part.iter().rev().map(|&(s, n)| n as f64 * ((f64::from(s) - f64::from(score)) / t).exp().max(f64::MIN_POSITIVE)).sum()
+            };
+            // It takes the smallest j with before + j >= share * (before + n + after). `share * n` is exact.
+            let whole = share * n as f64;
+            let rest = share * mass(&groups[g + 1..]) - (1.0 - share) * mass(&groups[..g]);
+            let j = whole.floor() + (whole.fract() + rest).ceil();
+            if j <= n as f64 { return taken + (j as usize).max(1); }
+            taken += n;
+        }
+        taken
+    }
+
+    #[test]
+    fn ties_at_the_cutoff_are_settled_exactly() {
+        let mut rng = init_rng_state(7);
+        let mut below = |n: usize| (xorshift64(&mut rng) * n as f64) as usize;
+        let (mut exact, mut hair) = (0, 0);
+        for round in 0..40_000 {
+            let mut score = [0.0f32, 3.5, -7.25][below(3)];
+            let temperature = [0.125f32, 0.6, 1.0][below(3)];
+            let mut groups = Vec::new();
+            for _ in 0..1 + below(4) {
+                groups.push((score, 1 + below(9)));
+                score -= [0.5f32, 2.0, 4.625, 12.5, 100.0][below(5)];
+            }
+            let mut row: Vec<f32> = groups.iter().flat_map(|&(s, n)| vec![s; n]).collect();
+            for i in (1..row.len()).rev() { row.swap(i, below(i + 1)); }
+            let top_k = [0, 1, 2, 3, 5, 12, 20][below(7)];
+            let min_p = [0.0f32, 0.0, 1e-30, 0.01][below(4)];
+            let parts = [2, 4, 8, 3, 10][below(5)];
+            let top_p = (1 + below(parts - 1)) as f32 / parts as f32;
+
+            let mut left = if top_k == 0 { row.len() } else { top_k };
+            let first = groups[0].0;
+            groups.retain_mut(|g| {
+                g.1 = g.1.min(left);
+                left -= g.1;
+                g.1 > 0 && ((g.0 - first) / temperature).exp() >= min_p
+            });
+            let want = nucleus_by_groups(&groups, temperature, top_p);
+            let half = f64::from(top_p) * groups[0].1 as f64;
+            if half.fract() == 0.0 { if groups.len() == 1 { exact += 1 } else { hair += 1 } }
+
+            let what = format!("round {round}: {groups:?}, T {temperature}, top-k {top_k}, top-p {top_p}, min-p {min_p}");
+            let p = SampleParams { temperature, top_k, top_p, min_p, ..Default::default() };
+            let definition = decision_check::definition(&row, &p, |_| true);
+            let got = build_target_dist(&row, temperature, top_k, min_p, top_p);
+            assert_eq!((got.len(), definition.len()), (want, want), "{what} (engine, checker)");
+            assert_eq!(decision_check::difference(&got, &definition), None, "{what}");
+        }
+        assert!(exact > 1000 && hair > 1000, "{exact} exact ties, {hair} that the tail decides");
+    }
+
+    #[test]
+    fn a_probability_that_is_no_number_is_a_difference() {
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(decision_check::difference(&[(0, bad)], &[(0, 1.0)]).is_some());
+            assert!(decision_check::difference(&[(0, 1.0)], &[(0, f64::from(bad))]).is_some());
+            assert!(decision_check::difference(&[(0, bad)], &[(0, f64::from(bad))]).is_some());
+        }
+        assert_eq!(decision_check::difference(&[(0, 1.0)], &[(0, 1.0)]), None);
+    }
+
+    #[test]
+    fn the_parent_of_a_node_comes_from_its_mask() {
+        // 0 - 1 - 3, and 2 as another child of 0.
+        let parents: Vec<_> = [0b1, 0b11, 0b101, 0b1011].iter().enumerate().map(|(j, &m)| tree_parent(m, j)).collect();
+        assert_eq!(parents, [None, Some(0), Some(0), Some(1)]);
     }
 
     /// The ranking kernels compare numbers, so -0 and +0 tie and the smaller ID wins. The complete row has to

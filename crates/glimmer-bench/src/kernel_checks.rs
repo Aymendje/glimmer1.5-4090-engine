@@ -27,6 +27,8 @@ impl Rng {
 pub fn run() -> Result<()> {
     let stream = CudaStream::new()?;
     ranking(&stream)?;
+    let lists = glimmer_runtime::check_cutoffs(&stream)?;
+    println!("PASS sampler: {lists} score lists whose top-p cutoff hangs on very little");
     vision_rope(&stream)
 }
 

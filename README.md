@@ -169,8 +169,8 @@ docker run --rm -v "$PWD:/src" -w /src rust:1.100.1-slim-bookworm scripts/test-n
 
 On the RTX 4090:
 
-- `glimmer-bench --check-kernels` compares the ranking and vision kernels with the CPU on difficult inputs. It takes a few seconds and needs no model.
-- `glimmer-cli --model-dir /models --check-decisions` writes short constrained replies and works out every token choice again from the same scores, by the definition of the sampler. It takes a few minutes. `GLIMMER_DFLASH_TREE=0` and `--no-cuda-graph` check the other decoding paths.
+- `glimmer-bench --check-kernels` compares the ranking and vision kernels with the CPU on difficult inputs, and the sampler with results worked out by hand where one token more or less hangs on very little. It takes a few seconds and needs no model.
+- `glimmer-cli --model-dir /models --check-decisions` writes short constrained replies and works out every token choice again from the same scores, by the definition of the sampler. It takes about two minutes. `GLIMMER_DFLASH_TREE=0` and `--no-cuda-graph` check the other decoding paths. Where drafted and plain replies part, it prints both runs' scores. It does not cover the first token of a reply, penalties, logit bias, pictures, or pausing and restoring.
 - `glimmer-cli --model-dir /models --parity-suite` compares drafted and plain decoding token by token. They can differ where two tokens are almost tied; add `--allow-parity-drift` to go on after such a difference.
 
 ### Push Vision Streaming CLI

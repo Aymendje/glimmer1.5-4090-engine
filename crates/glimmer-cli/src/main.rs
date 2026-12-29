@@ -3,7 +3,7 @@ mod paged;
 
 use anyhow::{ensure, Result};
 use clap::Parser;
-use glimmer_core::tokenizer::{ChatMessage, GlimmerStreamParser, ParsedGlimmerReply, StreamDelta};
+use glimmer_core::tokenizer::{ChatMessage, GlimmerStreamParser, ParsedGlimmerReply, StreamDelta, EOT_ID};
 use glimmer_runtime::{DecodedImage, EngineOptions, GenerationStats, GlimmerEngine, SampleParams};
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -169,6 +169,25 @@ fn run_chat(
     Ok(ChatRun { reply: parser.finalize(), tokens, stats })
 }
 
+/// How the plain model scores two tokens after a prompt and the start of its reply, decoding token by token and
+/// reading the same text at once. Almost equal scores are a tie that rounding decides.
+fn print_scores(engine: &mut GlimmerEngine, messages: &[ChatMessage], start: &[u32], ids: [u32; 2]) -> Result<()> {
+    let (prompt, _) = engine.tokenizer.encode_glimmer_chat_prompt(messages, None, Some("low"), None, false)?;
+    let drafting = std::mem::replace(&mut engine.opts.use_dflash, false);
+    for (how, prompt, max_tokens) in
+        [("decoding", prompt.clone(), start.len() + 1), ("reading", [&prompt[..], start].concat(), 1)] {
+        engine.kv.clear_active();
+        let params = SampleParams { temperature: 0.0, max_tokens, ..Default::default() };
+        let (reply, _) = engine.generate("scores", &prompt, &params, |_| true)?;
+        let same = max_tokens == 1 || reply.get(..start.len()) == Some(start);
+        let scores = engine.last_scores()?;
+        println!("  Plain scores after the common start, {how}: {} has {:.5}, {} has {:.5}{}", ids[0], scores[ids[0] as usize],
+            ids[1], scores[ids[1] as usize], if same { "" } else { " (after another start)" });
+    }
+    engine.opts.use_dflash = drafting;
+    Ok(())
+}
+
 /// Position of the first token where two replies differ, or `None` if they are the same.
 fn first_difference(a: &[u32], b: &[u32]) -> Option<usize> {
     let common = a.iter().zip(b).take_while(|(x, y)| x == y).count();
@@ -316,6 +335,8 @@ fn main() -> Result<()> {
                         r_df.content,
                         r_pl.content
                     );
+                    let ids = [t_df.get(at), t_pl.get(at)].map(|id| id.copied().unwrap_or(EOT_ID));
+                    print_scores(&mut engine, &code_msg, &t_pl[..at], ids)?;
                     ensure!(args.allow_parity_drift, "DFLASH 2 PARITY FAIL: {report}");
                     println!("  -> WARNING (--allow-parity-drift): {report}");
                 }
