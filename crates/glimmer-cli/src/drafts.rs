@@ -13,9 +13,12 @@ use std::ops::Range;
 
 type Scores = Vec<Vec<f32>>;
 
+/// Stands for a wrong token in the shape of a draft tree.
+const WRONG: usize = usize::MAX;
+
 const MISTAKES: [&str; 5] = [
     "Mistake: drafts one position too far", "Mistake: drafts see a wrong branch", "Mistake: drafts miss the first one",
-    "Mistake: plain decoding after a tree whose path was not moved", "Mistake: the same for three replies",
+    "Mistake: plain decoding after a tree whose path was not moved", "Mistake: the same for several replies",
 ];
 
 fn tree(nodes: &[(u32, Option<usize>)]) -> DraftTree {
@@ -148,11 +151,16 @@ pub(super) fn run(e: &mut GlimmerEngine, args: &Args) -> Result<()> {
         "Explain in three paragraphs why the sky is blue and sunsets are red.",
         "List ten French cities with their population as a JSON array.",
         "Translate into German: the library closes at nine, but the reading room stays open.",
+        // Only used to have eight replies at once.
+        "Name three uses of copper.",
+        "Write a limerick about a tired robot.",
+        "What is the difference between weather and climate?",
+        "Give me a packing list for a weekend at the sea.",
     ];
     let mut wrong_bits: Vec<String> = Vec::new();
     let mut exact = 0;
     let mut check = |ok: bool, what: String| { exact += 1; if !ok { wrong_bits.push(what); } };
-    let mut by_depth = [[Gap::default(); 5]; 16]; // chain, tree, reading, chain against reading, three replies
+    let mut by_depth = [[Gap::default(); 5]; 16]; // chain, tree, reading, chain against reading, several replies
     let mut kinds: Vec<(&str, Gap)> = Vec::new();
     let mut note = |name: &'static str, gap: Gap| match kinds.iter_mut().find(|k| k.0 == name) {
         Some(k) => k.1.add(gap),
@@ -161,9 +169,10 @@ pub(super) fn run(e: &mut GlimmerEngine, args: &Args) -> Result<()> {
     let mut flips = [0usize; 4];
     // Short, longer than the sliding window, and past the point where plain decoding changes its kernel.
     for len in [0, 2050, 40_000] {
-        let mut pool = PagedKvPool::new(e.kv.max_ctx, 4);
+        let replies = if len == 0 { 8 } else { 4 };
+        let mut pool = PagedKvPool::new(e.kv.max_ctx, replies);
         let (mut tables, mut prompts, mut fed, mut truth) = (vec![], vec![], vec![], vec![]);
-        for (slot, text) in texts.iter().enumerate() {
+        for (slot, text) in texts.iter().take(replies).enumerate() {
             let p = prompt(e, text, len)?;
             let mut table = Vec::new();
             pool.ensure_pages(&mut table, p.len() + 16)?;
@@ -249,49 +258,65 @@ pub(super) fn run(e: &mut GlimmerEngine, args: &Args) -> Result<()> {
             }
             prefill(e, s, table, &prompts[s], 0, true, false)?;
         }
-        // Three replies in one pass, 5 rows each: a chain of four and a wrong draft.
-        for order in [[0, 1, 2], [3, 2, 0]] {
+        // Several replies in one pass: three with a chain of four and a wrong draft, five with a wrong draft
+        // before the right one, and eight with one draft each.
+        let three = [(0, None), (1, Some(0)), (WRONG, Some(0)), (2, Some(1)), (3, Some(3))];
+        let five = [(0, None), (WRONG, Some(0)), (1, Some(0))];
+        let eight = [(0, None), (1, Some(0))];
+        let mut groups: Vec<(Vec<usize>, &[(usize, Option<usize>)], Vec<usize>)> =
+            vec![(vec![0, 1, 2], &three, vec![0, 1, 3, 4]), (vec![3, 2, 0], &three, vec![0, 1, 3, 4])];
+        if replies == 8 {
+            groups.extend([(vec![4, 1, 3, 0, 2], &five[..], vec![0, 2]), ((0..8).rev().collect(), &eight[..], vec![0, 1])]);
+        }
+        for (order, shape, rows) in groups {
+            let (n, kept) = (order.len(), rows.len());
             let trees = |wrong: u32, others: bool| -> Vec<DraftTree> {
                 order.iter().enumerate().map(|(k, &s)| {
-                    let t = if others && k > 0 { [7000, 7100, 7200, 7300].map(|t| t + 7 * k as u32) } else { fed[s][..4].try_into().unwrap() };
-                    tree(&[(t[0], None), (t[1], Some(0)), (wrong, Some(0)), (t[2], Some(1)), (t[3], Some(3))])
+                    let token = |i: usize| match i {
+                        WRONG => wrong,
+                        i if others && k > 0 => 7000 + 100 * i as u32 + 7 * k as u32,
+                        i => fed[s][i],
+                    };
+                    tree(&shape.iter().map(|&(i, parent)| (token(i), parent)).collect::<Vec<_>>())
                 }).collect()
             };
-            let (slots, positions) = (order.to_vec(), order.map(|s| prompts[s].len()));
+            let positions: Vec<usize> = order.iter().map(|&s| prompts[s].len()).collect();
             let bts: Vec<&[i32]> = order.iter().map(|&s| tables[s].as_slice()).collect();
-            let one = e.score_drafts(&slots, &bts, &positions, &trees(3000, false))?.0;
-            let two = e.score_drafts(&slots, &bts, &positions, &trees(90_000, true))?.0;
-            let rows = [0, 1, 3, 4];
-            let pick = |x: &Scores| rows.map(|r| x[r].clone());
+            let one = e.score_drafts(&order, &bts, &positions, &trees(3000, false))?.0;
+            let two = e.score_drafts(&order, &bts, &positions, &trees(90_000, true))?.0;
+            let pick = |x: &Scores| rows.iter().map(|&r| x[r].clone()).collect::<Scores>();
             check(same(&pick(&one[0]), &pick(&two[0])), format!("other replies, {order:?}, {len}"));
             for (k, &s) in order.iter().enumerate() {
                 for (j, &r) in rows.iter().enumerate() { by_depth[j][4].add(Gap::of(&truth[s][j], &one[k][r])); }
             }
             // Accept the path of each reply, and go on without drafts. The later replies start further down.
-            let junk = vec![chain(&[7000, 7100, 7200, 7300, 7400]); 3];
-            let chains: Vec<DraftTree> = order.iter().map(|&s| chain(&fed[s][..4])).collect();
+            // With eight replies there is nothing to move, so that group ends here.
+            if rows.iter().enumerate().all(|(j, &r)| j == r) { continue; }
+            let junk = vec![chain(&[7000, 7100, 7200, 7300, 7400][..shape.len()]); n];
+            let chains: Vec<DraftTree> = order.iter().map(|&s| chain(&fed[s][..kept])).collect();
             let mut after = Vec::new();
             for (drafts, move_path) in [(trees(3000, false), true), (chains, false), (trees(3000, false), false)] {
-                e.score_drafts(&slots, &bts, &positions, &junk)?;
-                let table_at = e.score_drafts(&slots, &bts, &positions, &drafts)?.1;
+                e.score_drafts(&order, &bts, &positions, &junk)?;
+                let table_at = e.score_drafts(&order, &bts, &positions, &drafts)?.1;
                 if move_path {
-                    for k in 0..3 { e.keep_drafts(slots[k], table_at[k], positions[k], &rows)?; }
+                    for k in 0..n { e.keep_drafts(order[k], table_at[k], positions[k], &rows)?; }
                 }
-                let gaps = order.iter().map(|&s| go_on_plain(e, s, &tables[s], prompts[s].len(), &fed[s], &truth[s], 4..7));
+                let next = kept..kept + 3;
+                let gaps = order.iter().map(|&s| go_on_plain(e, s, &tables[s], prompts[s].len(), &fed[s], &truth[s], next.clone()));
                 after.push(gaps.collect::<Result<Vec<_>>>()?);
             }
-            for k in 0..3 {
+            for k in 0..n {
                 let [moved, straight, unmoved] = [after[0][k], after[1][k], after[2][k]];
                 check_moved(&format!("reply {k} of {order:?}, {} tokens", positions[k]), &moved, &straight, &unmoved)?;
-                note("The same for three replies: path moved together", moved);
-                note("The same for three replies: after a chain", straight);
+                note("The same for several replies: path moved together", moved);
+                note("The same for several replies: after a chain", straight);
                 note(MISTAKES[4], unmoved);
             }
         }
     }
 
     println!("Average and largest difference of the 8 best scores, and how often a draw would come out differently");
-    println!("  draft | chain to plain | tree to plain | reading to plain | chain to reading | three replies to plain");
+    println!("  draft | chain to plain | tree to plain | reading to plain | chain to reading | several replies to plain");
     for (j, g) in by_depth.iter().enumerate() {
         let cell = |g: &Gap| if g.rows > 0.0 { g.show() } else { "-".into() };
         println!("  {j:>2} | {}", g.iter().map(cell).collect::<Vec<_>>().join(" | "));

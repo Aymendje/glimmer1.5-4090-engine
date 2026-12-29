@@ -14,7 +14,7 @@ use glimmer_core::json_schema::CompiledSchema;
 use glimmer_core::tokenizer::{EOS_ID, EOT_ID};
 use glimmer_runtime::{
     init_rng_state, Expected, FedRow, GlimmerEngine, JsonChannelGuard, PagedKvPool, SampleParams, SamplingGuards,
-    ToolCallChannelGuard,
+    ToolCallChannelGuard, MAX_DFLASH_SLOTS,
 };
 use serde_json::json;
 use std::collections::HashMap;
@@ -190,7 +190,7 @@ fn write(e: &mut GlimmerEngine, args: &Args, name: &str, sample: SampleParams, b
     -> Result<Vec<Scored>> {
     e.opts.use_cuda_graphs = !plain && !args.no_cuda_graph;
     e.set_decode_experiments(false);
-    let draft = !plain && b <= 4;
+    let draft = !plain && b <= MAX_DFLASH_SLOTS;
     let mut pool = PagedKvPool::new(e.kv.max_ctx, b);
     let empty = HashMap::new();
     let cases = cases(e)?;
@@ -353,7 +353,7 @@ pub(super) fn run(e: &mut GlimmerEngine, args: &Args) -> Result<()> {
     let (mut replies, mut drifted) = (0, Vec::new());
     for (name, sample) in settings {
         let ordinary = sample.temperature > 0.0 && sample.ze_position.is_none();
-        for b in [1, 3, 4, 6] {
+        for b in [1, 3, 5, 8, 9] {
             let drafted = write(e, args, name, sample, b, false, &mut tally)?;
             if ordinary {
                 for more in 1..args.repeats as u64 {

@@ -2925,7 +2925,7 @@ __global__ void rt_global_decode_q4_paged_batched_v2_tc_kernel(
 }
 
 // v2.13.0 (Perf #3): Shared Q-Tiled Split-K Batched Global Q4 Attention for Batched Mini-DDTree!
-// Groups rows of the same sequence into tiles of <= BR=8 rows (<= 6 tiles total for sum <= 16 across B<=4).
+// Groups rows of the same sequence into tiles of <= BR=8 rows (<= 9 tiles total for sum <= 16 across B<=8).
 // Each tile scans Global Q4_0 KV ONCE with Q held in registers and T_TILE=32 (all 256 threads dequant!),
 // pinned to <=128 regs/thread via __launch_bounds__(256, 2) so B=2,3,4 (128/192/256 CTAs) ALL run in 1 wave!
 template <int SPLITS>

@@ -1470,7 +1470,7 @@ __global__ void df_attn_merge_kernel(
     O[(static_cast<size_t>(qt) * 32 + qh) * 128 + d] = (l_sum > 0.0f) ? (acc / l_sum) : 0.0f;
 }
 
-// v2.7.0 Q-Tiled Tensor Core Split-K Non-Causal Batched DFlash 2 Attention (B_seqs = 2..4, seq_len <= 8!)
+// v2.7.0 Q-Tiled Tensor Core Split-K Non-Causal Batched DFlash 2 Attention (B_seqs = 2..8, seq_len <= 8!)
 // Grid: dim3(SPLITS=8, n_seqs, 8 KV heads) -> 128-256 CTAs, Block: 128 threads (all 4 warps load KV, warps 0..1 compute Q!)
 __global__ void df_attn_noncausal_batched_tc_splitk_kernel(
     const float* __restrict__ Q,

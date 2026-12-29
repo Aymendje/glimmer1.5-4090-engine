@@ -7,7 +7,7 @@ use glimmer_core::tokenizer::{
 };
 use glimmer_runtime::external::{run_tool, Limits};
 use glimmer_runtime::{
-    extract_and_transcribe_video_audio, extract_office_document_text, extract_video_frames_cpu,
+    draft_depth, extract_and_transcribe_video_audio, extract_office_document_text, extract_video_frames_cpu,
     hash_bytes_128, init_rng_state, transcribe_audio_bytes, DecodedImage, EncodedMediaChunk,
     ExtractedVideoFrames, GenerationStats, GlimmerEngine, GlimmerVisionEncoder, JsonChannelGuard,
     MediaControl, MediaSpanIdentity, OffloadedBuf, PagedKvPool, PdfPageContent, PdfPageRaw,
@@ -2786,8 +2786,8 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
 
                 // 6. Decode Step:
                 //    - 6a. Solo Unified Paged DFlash 2 (`B == 1`, offer <= 15)
-                //    - 6b. Batched DFlash 2 (`B ∈ 2..=4`, offer = 7/4/3 each, ONE M=16 CUDA Graph verify pass!)
-                //    - 6c. Bucketed Batched Decode CUDA Graphs (`B ∈ 5..=16`, or when prefills/pending active)
+                //    - 6b. Batched DFlash 2 (`B ∈ 2..=8`, offer = `draft_depth`, ONE M=16 CUDA Graph verify pass!)
+                //    - 6c. Bucketed Batched Decode CUDA Graphs (`B ∈ 9..=16`, or when prefills/pending active)
                 if !active_decode.is_empty() {
                     // Remove cancelled / max_ctx jobs first
                     let mut i = 0;
@@ -2848,7 +2848,7 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                         continue;
                     }
                     if hold && active_decode.iter().any(|j| j.req.priority > 0) {
-                        // A short answer alone gets all 16 rows of a step, and the drafter even if five or
+                        // A short answer alone gets all 16 rows of a step, and the drafter even if nine or
                         // more replies are running.
                         let (now, later) = active_decode.drain(..).partition(|j: &ActiveJob| j.req.priority > 0);
                         active_decode = now;
@@ -2874,7 +2874,7 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                         && engine.dflash.is_some();
 
                     if dflash_eligible {
-                        // Ensure every active job (B <= 4) owns a dedicated DFlash 2 drafter slot (0..4)
+                        // Ensure every active job (B <= 8) owns a dedicated DFlash 2 drafter slot
                         // Ordinary replies choose first, because the fast lane can use the reserved ring too.
                         let mut order: Vec<&mut ActiveJob> = active_decode.iter_mut().collect();
                         order.sort_by_key(|j| j.req.priority);
@@ -2887,7 +2887,7 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                                 }
                             }
                         }
-                        // If any active job isn't DFlash-synced yet (e.g. just resumed from pause or dropped from B > 4),
+                        // If any active job isn't DFlash-synced yet (e.g. just resumed from pause or dropped from B > 8),
                         // run a 1-token tap-recording sync step for each unsynced job so next tick hits full DFlash 2!
                         let unsynced_idx = active_decode
                             .iter()
@@ -2973,7 +2973,7 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                         && active_decode[0].dflash_synced
                         && !solo_cooldown_skip;
 
-                    // 6b. Batched DFlash 2 Fast Path (`B ∈ 2..=4`, ONE captured M=16 CUDA Graph verify pass!)
+                    // 6b. Batched DFlash 2 Fast Path (`B ∈ 2..=8`, ONE captured M=16 CUDA Graph verify pass!)
                     // Only batch together when all active jobs share the same `abl_on` state (zero cross-request ABL leakage!),
                     // and at least one job has non-zero draft budget (skipping drafter when all jobs are near-EOS or in cooldown!).
                     let batch_abl_homogeneous = active_decode.len() >= 2
@@ -3077,15 +3077,11 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                             }
                         }
                     } else if can_batched_dflash {
-                        // Batched DFlash 2 (`B ∈ 2..=4`, Perf #1 Dynamic 16-Row Joint Frontier!):
+                        // Batched DFlash 2 (`B ∈ 2..=8`, Perf #1 Dynamic 16-Row Joint Frontier!):
                         // Sequences in `spec_cooldown` or near-EOS get offer=0 (root only) and donate
                         // all their remaining rows in the 16-row target batch to active peers!
                         let b = active_decode.len();
-                        let per_seq_cap = match b {
-                            2 => 7usize,
-                            3 => 4usize,
-                            _ => 3usize,
-                        };
+                        let per_seq_cap = draft_depth(b);
                         let mut max_offers = Vec::with_capacity(b);
                         for idx in 0..b {
                             let room_ctx = cfg.max_ctx.saturating_sub(active_decode[idx].seq_len + 1);
@@ -3209,7 +3205,7 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                             pool.invalidate_live_gpu_slot(job.swa_slot);
                         }
                         // Bug 3 fix: Feed DFlash 2 residual taps for every job that ALREADY holds a synced
-                        // drafter slot so normal steps (B > 4 or cooldown) NEVER wipe its 2,048-token context!
+                        // drafter slot so normal steps (B > 8 or cooldown) NEVER wipe its 2,048-token context!
                         for j in &mut active_decode {
                             if j.spec_cooldown > 0 {
                                 j.spec_cooldown -= 1;
@@ -4116,7 +4112,7 @@ mod tests {
     fn one_drafter_ring_is_kept_for_the_fast_lane() {
         let mut free: VecDeque<usize> = (0..DFLASH_RING_SLOTS).collect();
         let normal: Vec<usize> = std::iter::from_fn(|| take_ring(&mut free, false)).collect();
-        assert_eq!(normal, [0, 1, 2, 3]);
+        assert_eq!(normal, (0..MAX_DFLASH_SLOTS).collect::<Vec<_>>());
         assert_eq!((free_rings(&free, false), free_rings(&free, true)), (0, 1));
         assert_eq!(take_ring(&mut free, true), Some(FAST_RING_SLOT));
         assert_eq!(take_ring(&mut free, true), None);

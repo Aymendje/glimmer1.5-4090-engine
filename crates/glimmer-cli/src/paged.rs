@@ -3,7 +3,7 @@
 use super::{decisions::{parting, Scored}, first_difference, user_message, Args};
 use anyhow::{ensure, Context, Result};
 use glimmer_core::tokenizer::{EOS_ID, EOT_ID};
-use glimmer_runtime::{init_rng_state, zero_entropy, Expected, GlimmerEngine, PagedKvPool, SampleParams, PAGE_SIZE};
+use glimmer_runtime::{init_rng_state, zero_entropy, Expected, GlimmerEngine, PagedKvPool, SampleParams, MAX_DFLASH_SLOTS, PAGE_SIZE};
 use std::collections::HashMap;
 use std::time::Instant;
 
@@ -92,7 +92,7 @@ fn execute(e: &mut GlimmerEngine, args: &Args, prompts: &[Vec<u32>], sample: Sam
     e.trace_decisions(scores);
     let b = prompts.len();
     let reference = mode == Mode::Plain;
-    let taps = !reference && !args.no_dflash && b <= 4;
+    let taps = !reference && !args.no_dflash && b <= MAX_DFLASH_SLOTS;
     let draft = taps && mode == Mode::Production;
     e.opts.use_cuda_graphs = !reference && !args.no_cuda_graph;
     e.set_decode_experiments(!reference);
@@ -214,13 +214,13 @@ fn execute(e: &mut GlimmerEngine, args: &Args, prompts: &[Vec<u32>], sample: Sam
 }
 
 pub(super) fn run(e: &mut GlimmerEngine, args: &Args) -> Result<()> {
-    ensure!(matches!(args.paged_batch, 0 | 1 | 2 | 3 | 4 | 16), "batch must be 1, 2, 3, 4 or 16");
+    ensure!(args.paged_batch <= 16, "batch must be 1 to 16");
     ensure!(args.max_tokens >= 2 && args.repeats >= 1, "set max-tokens >= 2 and repeats >= 1");
     ensure!(args.temperature.is_finite() && args.temperature >= 0.0 && args.top_p > 0.0 && args.top_p <= 1.0,
             "invalid temperature or top-p");
     let ze = zero_entropy::enabled();
     let batches = match args.paged_batch {
-        0 if args.paged_parity => vec![1, 2, 3, 4, 16],
+        0 if args.paged_parity => vec![1, 2, 3, 4, 8, 16],
         n => vec![n.max(1)],
     };
     for b in batches {
@@ -250,7 +250,7 @@ pub(super) fn run(e: &mut GlimmerEngine, args: &Args) -> Result<()> {
                 for mode in modes {
                     let plain = execute(e, args, &prompts, mode, Mode::Plain, false)?;
                     let test = execute(e, args, &prompts, mode, Mode::Production, false)?;
-                    ensure!(b > 4 || test.verify_rows > 0, "all rows stopped before verification");
+                    ensure!(b > MAX_DFLASH_SLOTS || test.verify_rows > 0, "all rows stopped before verification");
                     for (i, (a, c)) in plain.outputs.iter().zip(&test.outputs).enumerate() {
                         if let Some(pos) = first_difference(&a.tokens, &c.tokens) {
                             // Once more, to see the scores behind it. The choices are checked on the way.
@@ -274,7 +274,7 @@ pub(super) fn run(e: &mut GlimmerEngine, args: &Args) -> Result<()> {
                     println!("{}", serde_json::json!({
                         "trial": trial, "seed": sample.seed, "batch": b, "temperature": sample.temperature,
                         "top_k": sample.top_k, "top_p": sample.top_p, "ze": ze && sample.temperature > 0.0,
-                        "graphs": e.opts.use_cuda_graphs, "dflash": b <= 4 && !args.no_dflash,
+                        "graphs": e.opts.use_cuda_graphs, "dflash": b <= MAX_DFLASH_SLOTS && !args.no_dflash,
                         "prompt_tokens": prompts[0].len(), "shared_prefix": run.prefix, "prefill_ms": run.prefill_ms,
                         "decode_tokens": tokens, "decode_ms": run.decode_ms, "steps": run.steps,
                         "verify_ms": run.verify_ms, "verify_rows": run.verify_rows,

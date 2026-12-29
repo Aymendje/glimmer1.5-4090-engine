@@ -389,9 +389,9 @@ impl Workspace {
     }
 }
 
-/// Max Q-tiles of <= 8 rows needed to cover ANY partition of <= 16 rows across B <= 4 sequences.
-/// (Worst case B=4: [13, 1, 1, 1] -> ceil(13/8)+1+1+1 = 5 <= 6!)
-const MAX_BATCH_QTILES: usize = 6;
+/// Tiles of at most 8 rows of one reply that any split of 16 rows over 2 to 8 replies needs: with 8 replies,
+/// 9 rows of one make two tiles, and the others one each.
+const MAX_BATCH_QTILES: usize = 9;
 
 /// The GPU trusts the block table completely: a row past its end would be written to whatever page
 /// number happens to follow it in memory. So every step checks its rows before upload.
@@ -415,11 +415,11 @@ fn pack_batch_qtiles(seq_lens: &[usize]) -> ([i32; MAX_BATCH_QTILES], [i32; MAX_
         let mut off = 0usize;
         while rem > 0 {
             let take = rem.min(8);
-            if t < MAX_BATCH_QTILES {
-                starts[t] = (row + off) as i32;
-                counts[t] = take as i32;
-                t += 1;
-            }
+            // A tile left out would silently leave its rows without global attention.
+            assert!(t < MAX_BATCH_QTILES, "too many attention tiles for {seq_lens:?}");
+            starts[t] = (row + off) as i32;
+            counts[t] = take as i32;
+            t += 1;
             off += take;
             rem -= take;
         }
@@ -2356,7 +2356,7 @@ impl GlimmerEngine {
 
     /// Prefill one chunk (`1..=ubatch` tokens) of a single sequence into its assigned `swa_slot`
     /// and Paged Global KV `block_table` starting at `start_pos`!
-    /// When `record_taps = true`, taps the 5 DFlash 2 layers and injects them into `df_slot` (0..4)!
+    /// When `record_taps = true`, taps the 5 DFlash 2 layers and injects them into `df_slot`!
     #[allow(clippy::too_many_arguments)]
     pub fn prefill_chunk_paged(
         &mut self,
@@ -3056,11 +3056,11 @@ impl GlimmerEngine {
         })
     }
 
-    /// Batched DFlash 2 Speculative Decoding for `B = 2..=4` concurrent sequences (`total_rows <= 16`)!
+    /// Batched DFlash 2 Speculative Decoding for `B = 2..=8` concurrent sequences (`total_rows <= 16`)!
     /// Packs all `B` sequences' `[next_tok, drafts...]` into ONE captured `M = 16` target forward pass
     /// (with causal batched SWA + Paged Global attention + residual tap recording!), verifies each
     /// sequence losslessly & independently, and injects each sequence's accepted taps into its own
-    /// dedicated DFlash 2 drafter ring slot (`df_slots[s] ∈ 0..4`)!
+    /// dedicated DFlash 2 drafter ring slot (`df_slots[s]`)!
     #[allow(clippy::too_many_arguments)]
     pub fn dflash_batched_step_paged(
         &mut self,
@@ -3078,7 +3078,7 @@ impl GlimmerEngine {
         abl_on: bool,
     ) -> Result<Vec<DFlashStepOutcome>> {
         let b = swa_slots.len();
-        ensure!(b >= 2 && b <= crate::dflash::MAX_DFLASH_SLOTS, "batched dflash requires 2..=4 seqs, got {b}");
+        ensure!((2..=crate::dflash::MAX_DFLASH_SLOTS).contains(&b), "cannot draft for {b} replies at once");
         ensure!(self.dflash.is_some(), "dflash_batched_step_paged called without DFlash 2 drafter");
         let vocab = self.weights.hparams.vocab_size;
         let use_tree = self.opts.dflash_tree && !self.kv.swa_q8;
@@ -5590,16 +5590,16 @@ mod tests {
     }
 
     #[test]
-    fn pack_batch_qtiles_covers_all_dynamic_b2_b4_partitions_within_max_tiles() {
-        for seq_lens in [
-            vec![8, 8],
-            vec![11, 5],
-            vec![15, 1],
-            vec![6, 5, 5],
-            vec![8, 7, 1],
-            vec![4, 4, 4, 4],
-            vec![13, 1, 1, 1],
-        ] {
+    fn every_row_gets_an_attention_tile() {
+        // Every way to split up to 16 rows over 2 to 8 replies.
+        fn splits(replies: usize, rows: usize, start: Vec<usize>, out: &mut Vec<Vec<usize>>) {
+            if replies == 0 { return out.push(start); }
+            for n in 1..=rows + 1 - replies { splits(replies - 1, rows - n, [&start[..], &[n]].concat(), out); }
+        }
+        let mut all = Vec::new();
+        for replies in 2..=crate::dflash::MAX_DFLASH_SLOTS { splits(replies, 16, vec![], &mut all); }
+        assert!(all.len() > 10_000 && all.contains(&vec![9, 1, 1, 1, 1, 1, 1, 1]));
+        for seq_lens in all {
             let total: usize = seq_lens.iter().sum();
             let (starts, counts, n_tiles) = pack_batch_qtiles(&seq_lens);
             assert!(n_tiles <= MAX_BATCH_QTILES);

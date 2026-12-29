@@ -17,13 +17,24 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-pub const MAX_DFLASH_SLOTS: usize = 4;
+/// Replies that can be drafted for in one step.
+pub const MAX_DFLASH_SLOTS: usize = 8;
 /// Candidates the selector weighs per draft position, and the size of its buffers on the stack.
 const SELECTOR_MAX_RANK: usize = 256;
 /// Rings kept on the GPU (50 MiB each). The last one belongs to the fast lane, so that a short question
-/// is drafted at full speed even while four other requests hold the rest.
+/// is drafted at full speed even while other requests hold the rest.
 pub const DFLASH_RING_SLOTS: usize = MAX_DFLASH_SLOTS + 1;
 pub const FAST_RING_SLOT: usize = MAX_DFLASH_SLOTS;
+
+/// How far ahead the drafter looks for each of `n` replies. Together with the last token of each, their
+/// drafts fill the 16 rows of one pass.
+pub fn draft_depth(n: usize) -> usize {
+    match n {
+        0..=2 => 7,
+        3 => 4,
+        n => (16 / n).saturating_sub(1),
+    }
+}
 
 /// One node in a DFlash 2 DDTree (<=16 nodes in topological order: `parent < node_idx` always!).
 #[derive(Debug, Clone)]
@@ -234,20 +245,20 @@ pub struct DFlash2Drafter {
     d_base_pos: GpuBuf,      // 1 x i32 (for draft CUDA Graph dynamic position!)
     d_min_pos: GpuBuf,       // 1 x i32 (earliest valid tap position for solo slot — prevents stale ring reads!)
     d_inj_pos: GpuBuf,       // 1 x i32 (for inject_taps CUDA Graph dynamic position!)
-    d_batch_row_pos: GpuBuf,      // 16 x i32 per-row RoPE/append positions for single-pass B=2..4!
-    d_batch_row_df_slots: GpuBuf, // 16 x i32 per-row drafter ring slot for single-pass B=2..4 inject!
-    d_batch_seq_df_slots: GpuBuf, // 4 x i32 per-seq drafter ring slot for single-pass B=2..4 draft!
-    d_batch_seq_base_pos: GpuBuf, // 4 x i32 per-seq base_pos for single-pass B=2..4 draft!
-    d_batch_seq_min_pos: GpuBuf,  // 4 x i32 per-seq earliest valid tap position for single-pass B=2..4 draft!
+    d_batch_row_pos: GpuBuf,      // 16 x i32 per-row RoPE/append positions for single-pass B=2..8!
+    d_batch_row_df_slots: GpuBuf, // 16 x i32 per-row drafter ring slot for single-pass B=2..8 inject!
+    d_batch_seq_df_slots: GpuBuf, // 8 x i32 per-seq drafter ring slot for single-pass B=2..8 draft!
+    d_batch_seq_base_pos: GpuBuf, // 8 x i32 per-seq base_pos for single-pass B=2..8 draft!
+    d_batch_seq_min_pos: GpuBuf,  // 8 x i32 per-seq earliest valid tap position for single-pass B=2..8 draft!
     slot_valid_start: [usize; DFLASH_RING_SLOTS],
     /// What slot 0's ring holds when it is filled through `inject_taps`.
     solo_taps: RingSpan,
-    ws_taps_stage: GpuBuf,   // [16, 5 * d_model] f32 staging for per-sequence slice inject in B=2..4!
+    ws_taps_stage: GpuBuf,   // [16, 5 * d_model] f32 staging for per-sequence slice inject in B=2..8!
     draft_graphs: HashMap<(usize, usize), CudaGraphExec>,         // (df_slot, offer)
     inject_graphs: HashMap<(usize, usize), CudaGraphExec>,        // (df_slot, seq_len)
     inject_slice_graphs: HashMap<(usize, usize), CudaGraphExec>,  // (df_slot, seq_len) from ws_taps_stage
-    draft_batched_graphs: HashMap<(usize, usize), CudaGraphExec>, // (n_seqs, seq_len) single-pass B=2..4 draft!
-    inject_batched_graph: Option<CudaGraphExec>,                  // single-pass M=16 B=2..4 tap inject!
+    draft_batched_graphs: HashMap<(usize, usize), CudaGraphExec>, // (n_seqs, seq_len) single-pass B=2..8 draft!
+    inject_batched_graph: Option<CudaGraphExec>,                  // single-pass M=16 B=2..8 tap inject!
     aux_streams: [CudaStream; 2],
     ev_fork: CudaEvent,
     ev_j1: CudaEvent,
@@ -954,7 +965,7 @@ impl DFlash2Drafter {
         self.solo_taps
     }
 
-    /// Fuse tapped residual streams `[seq_len, 33280]` and inject into drafter slot `df_slot` (0..4)!
+    /// Fuse tapped residual streams `[seq_len, 33280]` and inject into drafter slot `df_slot`!
     pub fn inject_taps_slot(
         &mut self,
         df_slot: usize,
@@ -1008,7 +1019,7 @@ impl DFlash2Drafter {
     }
 
     /// Inject a slice `[tap_row_offset .. tap_row_offset + seq_len]` from `ws_taps` into drafter slot `df_slot`
-    /// (used for `B = 2..4` Batched Speculative Decoding where all `B` sequences share one verify pass!).
+    /// (used for `B = 2..8` Batched Speculative Decoding where all `B` sequences share one verify pass!).
     #[allow(clippy::too_many_arguments)]
     pub fn inject_taps_slice_slot(
         &mut self,
@@ -1244,7 +1255,7 @@ impl DFlash2Drafter {
         )
     }
 
-    /// Run one full DFlash 2 block on drafter slot `df_slot` (0..4) with CUDA Graph support for
+    /// Run one full DFlash 2 block on drafter slot `df_slot` with CUDA Graph support for
     /// `offer ∈ {3, 4, 7, 15}` (enabling fast `B = 1..4` Batched Speculative Decoding!).
     #[allow(clippy::too_many_arguments)]
     pub fn draft_block_slot(
@@ -1650,7 +1661,7 @@ impl DFlash2Drafter {
         )
     }
 
-    /// True Single-Pass Batched DFlash 2 Drafting for `B = 2..=4` concurrent sequences (`v2.4.0`)!
+    /// True Single-Pass Batched DFlash 2 Drafting for `B = 2..=8` concurrent sequences (`v2.4.0`)!
     /// Runs the 5-layer drafter ONCE (`total_rows <= 16`) and the 1.06 GiB Q6_K `lm_head` ONCE
     /// (`total_offers <= 14`) inside a single captured CUDA Graph — eliminating B-1 redundant weight reads!
     #[allow(clippy::too_many_arguments)]
@@ -1675,13 +1686,9 @@ impl DFlash2Drafter {
         rng_states: &mut [u64],
     ) -> Result<Vec<Vec<DraftProposal>>> {
         let n_seqs = df_slots.len();
-        ensure!(n_seqs >= 2 && n_seqs <= MAX_DFLASH_SLOTS, "draft_block_batched expects 2..=4 seqs, got {n_seqs}");
-        let seq_len = match n_seqs {
-            2 => 8usize, // 2 x 8 = 16 rows, 7 offers/seq (14 total)
-            3 => 5usize, // 3 x 5 = 15 rows, 4 offers/seq (12 total)
-            _ => 4usize, // 4 x 4 = 16 rows, 3 offers/seq (12 total)
-        };
-        let offer_per_seq = seq_len - 1;
+        ensure!((2..=MAX_DFLASH_SLOTS).contains(&n_seqs), "draft_block_batched expects 2..={MAX_DFLASH_SLOTS} seqs, got {n_seqs}");
+        let offer_per_seq = draft_depth(n_seqs);
+        let seq_len = offer_per_seq + 1;
         let total_rows = n_seqs * seq_len;
         let total_offers = n_seqs * offer_per_seq;
         let d_model = self.d_model;
@@ -1965,8 +1972,8 @@ impl DFlash2Drafter {
         Ok(all_out)
     }
 
-    /// True Single-Pass Batched DFlash 2 Mini-DDTree Drafting for `B = 2..=4` concurrent sequences!
-    /// v2.13.0 (Perf #1): Dynamic 16-row joint-frontier tree allocation across `B = 2..=4`!
+    /// True Single-Pass Batched DFlash 2 Mini-DDTree Drafting for `B = 2..=8` concurrent sequences!
+    /// v2.13.0 (Perf #1): Dynamic 16-row joint-frontier tree allocation across `B = 2..=8`!
     /// Reclaims the wasted 16th row at `B=3`, donates unused rows from near-EOS or `spec_cooldown`
     /// sequences (`max_offers[s] == 0`) to active sequences, and allocates remaining budget by
     /// calibrated cumulative probability across all sequences — zero drafter CUDA Graph changes!
@@ -1993,13 +2000,9 @@ impl DFlash2Drafter {
         races: &[Option<Race>],
     ) -> Result<Vec<DraftTree>> {
         let n_seqs = df_slots.len();
-        ensure!(n_seqs >= 2 && n_seqs <= MAX_DFLASH_SLOTS, "draft_trees_batched expects 2..=4 seqs, got {n_seqs}");
-        let seq_len = match n_seqs {
-            2 => 8usize,
-            3 => 5usize,
-            _ => 4usize,
-        };
-        let offer_per_seq = seq_len - 1;
+        ensure!((2..=MAX_DFLASH_SLOTS).contains(&n_seqs), "draft_trees_batched expects 2..={MAX_DFLASH_SLOTS} seqs, got {n_seqs}");
+        let offer_per_seq = draft_depth(n_seqs);
+        let seq_len = offer_per_seq + 1;
         let total_rows = n_seqs * seq_len;
         let total_offers = n_seqs * offer_per_seq;
         let d_model = self.d_model;
@@ -2276,7 +2279,7 @@ impl DFlash2Drafter {
         )
     }
 
-    /// True Single-Pass Batched Tap Injection for `B = 2..=4` (`v2.4.0`)!
+    /// True Single-Pass Batched Tap Injection for `B = 2..=8` (`v2.4.0`)!
     /// Reads `ws_taps[0..16]` directly (ZERO staging copy!) and runs `fc` + 5x `wk/wv` + batched ring append
     /// ONCE inside ONE captured `M=16` CUDA Graph (`row_df_slots[r] < 0` rows are skipped!).
     pub fn inject_taps_batched(
@@ -2837,6 +2840,12 @@ mod tests {
                 (name.clone(), GgufTensorInfo { name, dims, dtype: GgmlType::F16, offset: 0 })
             })
             .collect()
+    }
+
+    #[test]
+    fn drafts_for_any_number_of_replies_fit_into_one_pass() {
+        assert_eq!((2..=MAX_DFLASH_SLOTS).map(draft_depth).collect::<Vec<_>>(), [7, 4, 3, 2, 1, 1, 1]);
+        assert!((2..=MAX_DFLASH_SLOTS).all(|n| n * (draft_depth(n) + 1) <= 16));
     }
 
     #[test]
