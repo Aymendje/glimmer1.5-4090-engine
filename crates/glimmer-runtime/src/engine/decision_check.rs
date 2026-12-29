@@ -7,6 +7,7 @@
 
 use super::{dist_from_top64, target_dist_guarded, GlimmerEngine, JsonChannelGuard, Limits, SampleParams, SamplingGuards};
 use anyhow::{ensure, Context, Result};
+use crate::dflash::DraftTree;
 use glimmer_core::tokenizer::{GlimmerTokenizer, EOS_ID, EOT_ID, MESSAGE_ID};
 use glimmer_cuda::runtime::{rt_batch_top64, CudaStream, GpuBuf, VocabOrder};
 
@@ -183,6 +184,31 @@ impl GlimmerEngine {
     /// the scores have to be on the GPU still.
     pub fn take_trace(&mut self) -> Trace {
         self.trace.as_mut().map(std::mem::take).unwrap_or_default()
+    }
+
+    /// Run draft trees like a real step does, and return the complete scores of every node, for each reply.
+    /// Nothing is accepted. The cache keeps what the rows wrote after `positions`.
+    pub fn score_drafts(&mut self, slots: &[usize], tables: &[&[i32]], positions: &[usize], trees: &[DraftTree])
+        -> Result<Vec<Vec<Vec<f32>>>> {
+        let first = if trees.len() == 1 {
+            self.run_draft_tree(slots[0], tables[0], positions[0], &trees[0], false)?;
+            vec![0]
+        } else {
+            self.run_draft_trees(slots, tables, positions, trees, false)?.0
+        };
+        first.into_iter().zip(trees).map(|(r, tree)| self.row_scores(r, tree.nodes.len())).collect()
+    }
+
+    /// The complete scores of some rows of the last step.
+    pub fn row_scores(&mut self, first: usize, n: usize) -> Result<Vec<Vec<f32>>> {
+        self.fetch_logits_m16_rows(first, n)?;
+        let vocab = self.weights.hparams.vocab_size;
+        Ok(self.host_logits_m16_slice()[first * vocab..(first + n) * vocab].chunks(vocab).map(<[f32]>::to_vec).collect())
+    }
+
+    /// Move the cache entries of an accepted path together, like a real step does after `score_drafts`.
+    pub fn keep_drafts(&mut self, slot: usize, position: usize, path: &[usize]) -> Result<()> {
+        self.compact_kv_slot_path(slot, 0, position, path)
     }
 
     /// Check choices of the last step, side by side.

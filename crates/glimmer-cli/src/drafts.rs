@@ -1,0 +1,283 @@
+//! GPU check of the drafting step: runs drafts that are known to be right and compares their scores with those
+//! of plain decoding, from the same cache.
+//!
+//! The kernels round differently, so the scores differ. What must not change them by a single bit is anything
+//! a draft may not see: later drafts, other branches, other replies, and leftovers in the cache. And a wrong
+//! position or mask, put in on purpose, shows how far off a real mistake would be.
+
+use super::{paged::prefill, user_message, Args};
+use anyhow::{ensure, Result};
+use glimmer_runtime::{DraftTree, DraftTreeNode, GlimmerEngine, PagedKvPool, SampleParams};
+use std::collections::HashMap;
+
+type Scores = Vec<Vec<f32>>;
+
+const MISTAKES: [&str; 4] = [
+    "Mistake: drafts one position too far", "Mistake: drafts see a wrong branch", "Mistake: drafts miss the first one",
+    "Mistake: plain decoding after a tree whose path was not moved",
+];
+
+fn tree(nodes: &[(u32, Option<usize>)]) -> DraftTree {
+    let mut out: Vec<DraftTreeNode> = Vec::new();
+    for (j, &(token, parent)) in nodes.iter().enumerate() {
+        let (depth, mask) = parent.map_or((0, 0), |p| (out[p].depth + 1, out[p].anc_mask));
+        if let Some(p) = parent { out[p].children.push(j); }
+        out.push(DraftTreeNode {
+            token, parent: parent.map_or(-1, |p| p as i32), depth, anc_mask: mask | 1 << j, children: vec![], score: 1.0,
+        });
+    }
+    let (mut depths, mut masks) = ([0; 16], [0; 16]);
+    for (j, n) in out.iter().enumerate() { (depths[j], masks[j]) = (n.depth as i32, n.anc_mask); }
+    DraftTree { nodes: out, depths, masks }
+}
+
+fn chain(tokens: &[u32]) -> DraftTree {
+    tree(&tokens.iter().enumerate().map(|(j, &t)| (t, j.checked_sub(1))).collect::<Vec<_>>())
+}
+
+/// The right path in rows 0, 1, 3, 5 ... 15, and next to it a wrong branch of its own in the rows between.
+fn branches(right: &[u32], wrong: u32) -> (DraftTree, Vec<usize>) {
+    let (mut nodes, mut path) = (vec![(right[0], None)], vec![0]);
+    for j in 1..8 {
+        let before = path[j - 1];
+        path.push(nodes.len());
+        nodes.push((right[j], Some(before)));
+        nodes.push((wrong + 13 * j as u32, Some(if j == 1 { 0 } else { nodes.len() - 2 })));
+    }
+    path.push(nodes.len());
+    nodes.push((right[8], Some(path[7])));
+    (tree(&nodes), path)
+}
+
+/// How far two rows of scores are apart.
+#[derive(Default, Clone, Copy)]
+struct Gap { rows: f64, mean: f64, most: f64, moved: f64 }
+
+impl Gap {
+    fn of(a: &[f32], b: &[f32]) -> Self {
+        let mut best: Vec<usize> = (0..a.len()).collect();
+        best.select_nth_unstable_by(8, |&x, &y| a[y].total_cmp(&a[x]));
+        let gaps: Vec<f64> = best[..8].iter().map(|&i| f64::from((a[i] - b[i]).abs())).collect();
+        let shares = |r: &[f32]| {
+            let top = r.iter().copied().fold(f32::MIN, f32::max);
+            let w: Vec<f64> = r.iter().map(|&v| f64::from(v - top).exp()).collect();
+            let sum: f64 = w.iter().sum();
+            w.into_iter().map(move |x| x / sum).collect::<Vec<_>>()
+        };
+        // Total variation: how often a draw at temperature 1 would come out differently.
+        let moved = shares(a).iter().zip(shares(b)).map(|(p, q)| (p - q).abs()).sum::<f64>() / 2.0;
+        Gap { rows: 1.0, mean: gaps.iter().sum::<f64>() / 8.0, most: gaps.iter().copied().fold(0.0, f64::max), moved }
+    }
+
+    fn add(&mut self, o: Gap) {
+        self.rows += o.rows;
+        self.mean += o.mean;
+        self.most = self.most.max(o.most);
+        self.moved += o.moved;
+    }
+
+    fn show(&self) -> String {
+        format!("{:.4} avg {:.3} max {:.2}%", self.mean / self.rows, self.most, 100.0 * self.moved / self.rows)
+    }
+}
+
+fn same(a: &[Vec<f32>], b: &[Vec<f32>]) -> bool {
+    a.iter().zip(b).all(|(x, y)| x.iter().zip(y).all(|(p, q)| p.to_bits() == q.to_bits()))
+}
+
+fn prompt(e: &GlimmerEngine, text: &str, len: usize) -> Result<Vec<u32>> {
+    let chat = e.tokenizer.encode_glimmer_chat_prompt(&[user_message(text)], None, Some("low"), None, false)?.0;
+    let filler = e.tokenizer.encode_plain("The harbour master wrote down every ship, its cargo and the weather. fn step(x: u8) -> u8 { x ^ 3 }\n")?;
+    let mut out: Vec<u32> = filler.iter().copied().cycle().take(len.saturating_sub(chat.len())).collect();
+    out.extend(chat);
+    Ok(out)
+}
+
+/// Feed `tokens` one at a time, or the best token each time if there are none. Returns what was fed and the scores.
+fn plain(e: &mut GlimmerEngine, slot: usize, table: &[i32], start: usize, first: u32, tokens: Option<&[u32]>, n: usize)
+    -> Result<(Vec<u32>, Scores)> {
+    let (greedy, empty) = (SampleParams { temperature: 0.0, ..Default::default() }, HashMap::new());
+    let (mut fed, mut scores, mut next) = (Vec::new(), Vec::new(), first);
+    for j in 0..n {
+        let token = tokens.map_or(next, |t| t[j]);
+        next = e.decode_batched_paged(&[slot as i32], &[(start + j) as i32], &[table], &[token], &[greedy], &mut [1],
+            &[&empty], &[None], &[None], false, None)?[0].0;
+        fed.push(token);
+        scores.extend(e.row_scores(0, 1)?);
+    }
+    Ok((fed, scores))
+}
+
+fn best(row: &[f32]) -> u32 {
+    (0..row.len()).max_by(|&a, &b| row[a].total_cmp(&row[b]).then(b.cmp(&a))).unwrap() as u32
+}
+
+pub(super) fn run(e: &mut GlimmerEngine, args: &Args) -> Result<()> {
+    ensure!(e.dflash.is_some(), "this check needs the drafter");
+    e.opts.use_cuda_graphs = !args.no_cuda_graph;
+    let texts = [
+        "Write a Rust function to merge two sorted arrays. Include unit tests.",
+        "Explain in three paragraphs why the sky is blue and sunsets are red.",
+        "List ten French cities with their population as a JSON array.",
+        "Translate into German: the library closes at nine, but the reading room stays open.",
+    ];
+    let mut wrong_bits: Vec<String> = Vec::new();
+    let mut exact = 0;
+    let mut check = |ok: bool, what: String| { exact += 1; if !ok { wrong_bits.push(what); } };
+    let mut by_depth = [[Gap::default(); 5]; 16]; // chain, tree, reading, chain against reading, three replies
+    let mut kinds: Vec<(&str, Gap)> = Vec::new();
+    let mut note = |name: &'static str, gap: Gap| match kinds.iter_mut().find(|k| k.0 == name) {
+        Some(k) => k.1.add(gap),
+        None => kinds.push((name, gap)),
+    };
+    let mut flips = [0usize; 4];
+    // Short, longer than the sliding window, and past the point where plain decoding changes its kernel.
+    for len in [0, 2050, 40_000] {
+        let mut pool = PagedKvPool::new(e.kv.max_ctx, 4);
+        let (mut tables, mut prompts, mut fed, mut truth) = (vec![], vec![], vec![], vec![]);
+        for (slot, text) in texts.iter().enumerate() {
+            let p = prompt(e, text, len)?;
+            let mut table = Vec::new();
+            pool.ensure_pages(&mut table, p.len() + 16)?;
+            prefill(e, slot, &table, &p, 0, true, false)?;
+            let first = best(e.last_scores()?);
+            let (tokens, scores) = plain(e, slot, &table, p.len(), first, None, 16)?;
+            tables.push(table);
+            prompts.push(p);
+            fed.push(tokens);
+            truth.push(scores);
+        }
+        for s in 0..4 {
+            let (table, pos, right, a) = (&tables[s], prompts[s].len(), &fed[s], &truth[s]);
+            let what = |w: &str| format!("{w}, prompt {s}, {pos} tokens");
+            let score = |e: &mut GlimmerEngine, t: &DraftTree| -> Result<Scores> {
+                Ok(e.score_drafts(&[s], &[table], &[pos], std::slice::from_ref(t))?.remove(0))
+            };
+            let junk = |k: u32| chain(&(0..16).map(|j| 1000 + 777 * k + 31 * j).collect::<Vec<_>>());
+
+            // Leftovers in the cache.
+            score(e, &junk(1))?;
+            let b = score(e, &chain(right))?;
+            score(e, &junk(2))?;
+            check(same(&b, &score(e, &chain(right))?), what("leftovers"));
+            // Later drafts.
+            for keep in [1, 8, 13] {
+                let mut other = right.clone();
+                other[keep..].iter_mut().enumerate().for_each(|(j, t)| *t = 5000 + 97 * j as u32);
+                check(same(&b[..keep], &score(e, &chain(&other))?), what("later drafts"));
+            }
+            // Other branches.
+            let (t, path) = branches(right, 3000);
+            let on_path = |rows: Scores| path.iter().map(|&r| rows[r].clone()).collect::<Scores>();
+            let c = on_path(score(e, &t)?);
+            let other = on_path(score(e, &branches(right, 90_000).0)?);
+            check(same(&c, &other), what("other branches"));
+
+            // Mistakes on purpose. The tree with its masks and depths as they are came just before.
+            let mut late = branches(right, 3000).0;
+            late.depths[1..].iter_mut().for_each(|d| *d += 1);
+            let mut sees = branches(right, 3000).0;
+            path[1..].iter().for_each(|&r| sees.masks[r] |= 1 << (r + 1).min(15) | 1 << 2);
+            let mut blind = branches(right, 3000).0;
+            path[2..].iter().for_each(|&r| blind.masks[r] &= !(1 << path[1]));
+            for (name, t) in [(MISTAKES[0], late), (MISTAKES[1], sees), (MISTAKES[2], blind)] {
+                for (j, row) in on_path(score(e, &t)?).iter().enumerate().skip(2) { note(name, Gap::of(&a[j], row)); }
+            }
+
+            // Moving the accepted path together, then going on without drafts.
+            score(e, &junk(3))?;
+            score(e, &t)?;
+            e.keep_drafts(s, pos, &path)?;
+            let after = plain(e, s, table, pos + 9, 0, Some(&right[9..12]), 3)?.1;
+            score(e, &junk(3))?;
+            score(e, &chain(right))?;
+            let straight = plain(e, s, table, pos + 9, 0, Some(&right[9..12]), 3)?.1;
+            score(e, &junk(3))?;
+            score(e, &t)?;
+            let unmoved = plain(e, s, table, pos + 9, 0, Some(&right[9..12]), 3)?.1;
+            for j in 0..3 {
+                note("Plain decoding after a tree whose path was moved together", Gap::of(&a[9 + j], &after[j]));
+                note("Plain decoding after a chain", Gap::of(&a[9 + j], &straight[j]));
+                note(MISTAKES[3], Gap::of(&a[9 + j], &unmoved[j]));
+            }
+
+            for j in 0..16 {
+                by_depth[j][0].add(Gap::of(&a[j], &b[j]));
+                flips[0] += 1;
+                flips[1] += usize::from(best(&a[j]) != best(&b[j]));
+                if j < c.len() { by_depth[j][1].add(Gap::of(&a[j], &c[j])); }
+            }
+            if len > 10_000 { continue; }
+            // The same text, read at once. This writes the whole slot again, so it comes last.
+            for j in [0, 1, 3, 7, 15] {
+                let text = [&prompts[s][..], &right[..=j]].concat();
+                prefill(e, s, table, &text, 0, true, false)?;
+                let r = e.last_scores()?.to_vec();
+                by_depth[j][2].add(Gap::of(&a[j], &r));
+                by_depth[j][3].add(Gap::of(&r, &b[j]));
+                flips[2] += 1;
+                flips[3] += usize::from(best(&a[j]) != best(&r));
+            }
+            prefill(e, s, table, &prompts[s], 0, true, false)?;
+        }
+        // Three replies in one pass, 5 rows each: a chain of four and a wrong draft.
+        for order in [[0, 1, 2], [3, 2, 0]] {
+            let trees = |wrong: u32, others: bool| -> Vec<DraftTree> {
+                order.iter().enumerate().map(|(k, &s)| {
+                    let t = if others && k > 0 { [7000, 7100, 7200, 7300].map(|t| t + 7 * k as u32) } else { fed[s][..4].try_into().unwrap() };
+                    tree(&[(t[0], None), (t[1], Some(0)), (wrong, Some(0)), (t[2], Some(1)), (t[3], Some(3))])
+                }).collect()
+            };
+            let (slots, positions) = (order.to_vec(), order.map(|s| prompts[s].len()));
+            let bts: Vec<&[i32]> = order.iter().map(|&s| tables[s].as_slice()).collect();
+            let one = e.score_drafts(&slots, &bts, &positions, &trees(3000, false))?;
+            let two = e.score_drafts(&slots, &bts, &positions, &trees(90_000, true))?;
+            let rows = [0, 1, 3, 4];
+            let pick = |x: &Scores| rows.map(|r| x[r].clone());
+            check(same(&pick(&one[0]), &pick(&two[0])), format!("other replies, {order:?}, {len}"));
+            for (k, &s) in order.iter().enumerate() {
+                for (j, &r) in rows.iter().enumerate() { by_depth[j][4].add(Gap::of(&truth[s][j], &one[k][r])); }
+            }
+        }
+    }
+
+    println!("Average and largest difference of the 8 best scores, and how often a draw would come out differently");
+    println!("  draft | chain to plain | tree to plain | reading to plain | chain to reading | three replies to plain");
+    for (j, g) in by_depth.iter().enumerate() {
+        let cell = |g: &Gap| if g.rows > 0.0 { g.show() } else { "-".into() };
+        println!("  {j:>2} | {}", g.iter().map(cell).collect::<Vec<_>>().join(" | "));
+    }
+    for (name, g) in &kinds { println!("  {name}: {}", g.show()); }
+    println!("  Another best token than plain: chain {} of {}, reading {} of {}", flips[1], flips[0], flips[3], flips[2]);
+    println!("  {} exact comparisons, {} with a difference", exact, wrong_bits.len());
+    wrong_bits.iter().for_each(|w| println!("    {w}"));
+    ensure!(wrong_bits.is_empty(), "something a draft must not see changes its scores");
+    // The smallest of the mistakes is about four times as far off as the right drafts.
+    let mut right = Gap::default();
+    by_depth.iter().for_each(|g| { right.add(g[0]); right.add(g[1]); right.add(g[4]); });
+    let average = |g: &Gap| g.mean / g.rows;
+    let mistake = kinds.iter().filter(|k| MISTAKES.contains(&k.0)).map(|k| average(&k.1)).fold(f64::MAX, f64::min);
+    println!("  All right drafts: {}", right.show());
+    ensure!(2.0 * average(&right) < mistake, "right drafts are as far from plain decoding as a mistake would be");
+    println!("PASS drafts");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_wrong_branch_grows_next_to_the_right_path() {
+        let right: Vec<u32> = (100..109).collect();
+        let (t, path) = branches(&right, 3000);
+        assert_eq!((t.nodes.len(), &path[..]), (16, &[0, 1, 3, 5, 7, 9, 11, 13, 15][..]));
+        for (j, &r) in path.iter().enumerate() {
+            let own = path[..=j].iter().fold(0, |m, &p| m | 1 << p);
+            assert_eq!((t.nodes[r].token, t.depths[r], t.masks[r]), (right[j], j as i32, own));
+        }
+        // The other rows are one branch, from the same start.
+        assert_eq!(t.masks[14], 0b101_0101_0101_0101);
+        assert_eq!(t.nodes[0].children, [1, 2]);
+    }
+}

@@ -2587,6 +2587,133 @@ impl GlimmerEngine {
         Ok(())
     }
 
+    /// Run the model over the draft tree of one reply. Node `j` gets row `j` and is stored at `pos + j`.
+    fn run_draft_tree(&mut self, swa_slot: usize, block_table: &[i32], pos: usize, tree: &DraftTree, abl_on: bool) -> Result<()> {
+        let m = tree.nodes.len();
+        ensure_reserved(block_table, pos, m, self.kv.max_ctx)?;
+        let batch: Vec<u32> = tree.nodes.iter().map(|n| n.token).collect();
+        self.upload_embeddings(&batch, None, m)?;
+        self.upload_solo_table(block_table)?;
+        let dep_bytes = unsafe { std::slice::from_raw_parts(tree.depths.as_ptr() as *const u8, 16 * 4) };
+        let msk_bytes = unsafe { std::slice::from_raw_parts(tree.masks.as_ptr() as *const u8, 16 * 4) };
+        self.ws.d_tree_depths.copy_from_host(dep_bytes, &self.stream)?;
+        self.ws.d_tree_masks.copy_from_host(msk_bytes, &self.stream)?;
+        self.note_rows((0..m).map(|j| FedRow {
+            slot: swa_slot, position: pos + tree.depths[j] as usize, token: batch[j], parent: tree_parent(tree.masks[j], j),
+        }));
+
+        if self.opts.use_cuda_graphs && m == 16 {
+            let pos_i32 = pos as i32;
+            let slot_i32 = swa_slot as i32;
+            self.ws.d_pos.copy_from_host(&pos_i32.to_le_bytes(), &self.stream)?;
+            self.ws.d_batch_slots.copy_from_host(&slot_i32.to_le_bytes(), &self.stream)?;
+            let key = (0usize, abl_on, true);
+            if !self.verify_paged_graphs.contains_key(&key) {
+                self.stream.sync()?;
+                let exec = CudaGraphExec::capture(&self.stream, || {
+                    self.record_verify_paged(swa_slot, 16, 0, true, abl_on, true)
+                })?;
+                self.verify_paged_graphs.insert(key, exec);
+            }
+            self.verify_paged_graphs.get(&key).unwrap().launch(&self.stream)?;
+        } else {
+            self.record_verify_paged(swa_slot, m, pos, false, abl_on, true)?;
+        }
+        Ok(())
+    }
+
+    /// The same for several replies in one pass. Returns the first row of each, the number of rows, and the
+    /// length of a block table on the GPU.
+    fn run_draft_trees(&mut self, swa_slots: &[usize], block_tables: &[&[i32]], positions: &[usize], trees: &[DraftTree], abl_on: bool)
+        -> Result<(Vec<usize>, usize, usize)> {
+        let b = trees.len();
+        let mut row_offsets = Vec::with_capacity(b);
+        let mut seq_lens = Vec::with_capacity(b);
+        let mut pad_slots = [-1i32; 16];
+        let mut pad_pos = [-1i32; 16];
+        let mut pad_rope_pos = [-1i32; 16];
+        let mut pad_tree_base = [0i32; 16];
+        let mut pad_tree_masks = [1u32; 16];
+        let mut row_bts: Vec<&[i32]> = Vec::with_capacity(16);
+        let mut row_tokens = Vec::with_capacity(16);
+        let mut total_rows = 0usize;
+        let mut max_bt_len = 1usize;
+
+        for s in 0..b {
+            let start_r = total_rows;
+            let len_s = trees[s].nodes.len();
+            ensure!(total_rows + len_s <= 16, "batched dflash tree total rows > 16");
+            ensure_reserved(block_tables[s], positions[s], len_s, self.kv.max_ctx)?;
+            row_offsets.push(start_r);
+            seq_lens.push(len_s);
+            max_bt_len = max_bt_len.max(block_tables[s].len());
+            for (j, node) in trees[s].nodes.iter().enumerate() {
+                let r = start_r + j;
+                row_tokens.push(node.token);
+                pad_slots[r] = swa_slots[s] as i32;
+                let p = (positions[s] + j) as i32;
+                pad_pos[r] = p;
+                pad_rope_pos[r] = (positions[s] + node.depth as usize) as i32;
+                pad_tree_base[r] = positions[s] as i32;
+                pad_tree_masks[r] = node.anc_mask;
+                row_bts.push(block_tables[s]);
+            }
+            total_rows += len_s;
+        }
+
+        let (tile_starts, tile_counts, _) = pack_batch_qtiles(&seq_lens);
+        let use_graph = self.opts.use_cuda_graphs && max_bt_len <= self.ws.graph_stride;
+        let launch_b = if use_graph { 16 } else { total_rows };
+        let bt_stride = if use_graph { self.ws.graph_stride } else { max_bt_len };
+        self.upload_embeddings(&row_tokens, None, launch_b)?;
+        let slot_bytes = unsafe { std::slice::from_raw_parts(pad_slots.as_ptr() as *const u8, launch_b * 4) };
+        let pos_bytes = unsafe { std::slice::from_raw_parts(pad_pos.as_ptr() as *const u8, launch_b * 4) };
+        let rpos_bytes = unsafe { std::slice::from_raw_parts(pad_rope_pos.as_ptr() as *const u8, launch_b * 4) };
+        let tbase_bytes = unsafe { std::slice::from_raw_parts(pad_tree_base.as_ptr() as *const u8, launch_b * 4) };
+        let tmask_bytes = unsafe { std::slice::from_raw_parts(pad_tree_masks.as_ptr() as *const u8, launch_b * 4) };
+        let tstart_bytes = unsafe { std::slice::from_raw_parts(tile_starts.as_ptr() as *const u8, MAX_BATCH_QTILES * 4) };
+        let tcnt_bytes = unsafe { std::slice::from_raw_parts(tile_counts.as_ptr() as *const u8, MAX_BATCH_QTILES * 4) };
+        self.ws.d_batch_slots.copy_from_host(slot_bytes, &self.stream)?;
+        self.ws.d_batch_pos.copy_from_host(pos_bytes, &self.stream)?;
+        self.ws.d_batch_rope_pos.copy_from_host(rpos_bytes, &self.stream)?;
+        self.ws.d_batch_tree_base.copy_from_host(tbase_bytes, &self.stream)?;
+        self.ws.d_tree_masks.copy_from_host(tmask_bytes, &self.stream)?;
+        self.ws.d_tile_row_start.copy_from_host(tstart_bytes, &self.stream)?;
+        self.ws.d_tile_row_count.copy_from_host(tcnt_bytes, &self.stream)?;
+        self.note_rows((0..total_rows).map(|r| {
+            let first = row_offsets.iter().copied().filter(|&first| first <= r).max().unwrap_or(0);
+            FedRow {
+                slot: pad_slots[r] as usize, position: pad_rope_pos[r] as usize, token: row_tokens[r],
+                parent: tree_parent(pad_tree_masks[r], r - first).map(|p| first + p),
+            }
+        }));
+
+        if use_graph {
+            for (r, bt) in row_bts.iter().enumerate() {
+                self.upload_resident_table(r, bt)?;
+            }
+            let key = (16, abl_on, false, true, true, true, false);
+            if !self.batched_graphs.contains_key(&key) {
+                self.stream.sync()?;
+                let exec = CudaGraphExec::capture(&self.stream, || {
+                    self.record_batched_decode_forward(16, self.ws.graph_stride, abl_on, false, true, true, true, false)
+                })?;
+                self.batched_graphs.insert(key, exec);
+            }
+            self.batched_graphs.get(&key).unwrap().launch(&self.stream)?;
+        } else {
+            self.resident_bt_valid = false;
+            let mut flat_bt = vec![0i32; total_rows * max_bt_len];
+            for (r, bt) in row_bts.iter().enumerate() {
+                flat_bt[r * max_bt_len..r * max_bt_len + bt.len()].copy_from_slice(bt);
+            }
+            let bt_bytes = unsafe { std::slice::from_raw_parts(flat_bt.as_ptr() as *const u8, flat_bt.len() * 4) };
+            self.ws.d_batch_bt.copy_from_host(bt_bytes, &self.stream)?;
+            self.record_batched_decode_forward(total_rows, max_bt_len, abl_on, false, true, true, true, false)?;
+        }
+        Ok((row_offsets, total_rows, bt_stride))
+    }
+
     /// Execute one Unified Paged DFlash 2 step (`draft -> verify -> lossless check -> compact -> inject_taps`)!
     /// Supports both DDTree 16-row tree verification (default) and linear chain (`GLIMMER_DFLASH_TREE=0`)!
     #[allow(clippy::too_many_arguments)]
@@ -2645,35 +2772,7 @@ impl GlimmerEngine {
 
             let t_vf = self.start_verify()?;
             let m = tree.nodes.len();
-            ensure_reserved(block_table, pos, m, self.kv.max_ctx)?;
-            let batch: Vec<u32> = tree.nodes.iter().map(|n| n.token).collect();
-            self.upload_embeddings(&batch, None, m)?;
-            self.upload_solo_table(block_table)?;
-            let dep_bytes = unsafe { std::slice::from_raw_parts(tree.depths.as_ptr() as *const u8, 16 * 4) };
-            let msk_bytes = unsafe { std::slice::from_raw_parts(tree.masks.as_ptr() as *const u8, 16 * 4) };
-            self.ws.d_tree_depths.copy_from_host(dep_bytes, &self.stream)?;
-            self.ws.d_tree_masks.copy_from_host(msk_bytes, &self.stream)?;
-            self.note_rows((0..m).map(|j| FedRow {
-                slot: swa_slot, position: pos + tree.depths[j] as usize, token: batch[j], parent: tree_parent(tree.masks[j], j),
-            }));
-
-            if self.opts.use_cuda_graphs && m == 16 {
-                let pos_i32 = pos as i32;
-                let slot_i32 = swa_slot as i32;
-                self.ws.d_pos.copy_from_host(&pos_i32.to_le_bytes(), &self.stream)?;
-                self.ws.d_batch_slots.copy_from_host(&slot_i32.to_le_bytes(), &self.stream)?;
-                let key = (0usize, abl_on, true);
-                if !self.verify_paged_graphs.contains_key(&key) {
-                    self.stream.sync()?;
-                    let exec = CudaGraphExec::capture(&self.stream, || {
-                        self.record_verify_paged(swa_slot, 16, 0, true, abl_on, true)
-                    })?;
-                    self.verify_paged_graphs.insert(key, exec);
-                }
-                self.verify_paged_graphs.get(&key).unwrap().launch(&self.stream)?;
-            } else {
-                self.record_verify_paged(swa_slot, m, pos, false, abl_on, true)?;
-            }
+            self.run_draft_tree(swa_slot, block_table, pos, &tree, abl_on)?;
 
             let need_full_host = needs_full_host_logits_multi(params, logit_bias);
 
@@ -3026,90 +3125,7 @@ impl GlimmerEngine {
             let draft_ms_per = (t_dr.elapsed().as_secs_f64() * 1000.0) / (b as f64);
 
             let t_vf = self.start_verify()?;
-            let mut row_offsets = Vec::with_capacity(b);
-            let mut seq_lens = Vec::with_capacity(b);
-            let mut pad_slots = [-1i32; 16];
-            let mut pad_pos = [-1i32; 16];
-            let mut pad_rope_pos = [-1i32; 16];
-            let mut pad_tree_base = [0i32; 16];
-            let mut pad_tree_masks = [1u32; 16];
-            let mut row_bts: Vec<&[i32]> = Vec::with_capacity(16);
-            let mut row_tokens = Vec::with_capacity(16);
-            let mut total_rows = 0usize;
-            let mut max_bt_len = 1usize;
-
-            for s in 0..b {
-                let start_r = total_rows;
-                let len_s = trees[s].nodes.len();
-                ensure!(total_rows + len_s <= 16, "batched dflash tree total rows > 16");
-                ensure_reserved(block_tables[s], positions[s], len_s, self.kv.max_ctx)?;
-                row_offsets.push(start_r);
-                seq_lens.push(len_s);
-                max_bt_len = max_bt_len.max(block_tables[s].len());
-                for (j, node) in trees[s].nodes.iter().enumerate() {
-                    let r = start_r + j;
-                    row_tokens.push(node.token);
-                    pad_slots[r] = swa_slots[s] as i32;
-                    let p = (positions[s] + j) as i32;
-                    pad_pos[r] = p;
-                    pad_rope_pos[r] = (positions[s] + node.depth as usize) as i32;
-                    pad_tree_base[r] = positions[s] as i32;
-                    pad_tree_masks[r] = node.anc_mask;
-                    row_bts.push(block_tables[s]);
-                }
-                total_rows += len_s;
-            }
-
-            let (tile_starts, tile_counts, _) = pack_batch_qtiles(&seq_lens);
-            let use_graph = self.opts.use_cuda_graphs && max_bt_len <= self.ws.graph_stride;
-            let launch_b = if use_graph { 16 } else { total_rows };
-            let bt_stride = if use_graph { self.ws.graph_stride } else { max_bt_len };
-            self.upload_embeddings(&row_tokens, None, launch_b)?;
-            let slot_bytes = unsafe { std::slice::from_raw_parts(pad_slots.as_ptr() as *const u8, launch_b * 4) };
-            let pos_bytes = unsafe { std::slice::from_raw_parts(pad_pos.as_ptr() as *const u8, launch_b * 4) };
-            let rpos_bytes = unsafe { std::slice::from_raw_parts(pad_rope_pos.as_ptr() as *const u8, launch_b * 4) };
-            let tbase_bytes = unsafe { std::slice::from_raw_parts(pad_tree_base.as_ptr() as *const u8, launch_b * 4) };
-            let tmask_bytes = unsafe { std::slice::from_raw_parts(pad_tree_masks.as_ptr() as *const u8, launch_b * 4) };
-            let tstart_bytes = unsafe { std::slice::from_raw_parts(tile_starts.as_ptr() as *const u8, MAX_BATCH_QTILES * 4) };
-            let tcnt_bytes = unsafe { std::slice::from_raw_parts(tile_counts.as_ptr() as *const u8, MAX_BATCH_QTILES * 4) };
-            self.ws.d_batch_slots.copy_from_host(slot_bytes, &self.stream)?;
-            self.ws.d_batch_pos.copy_from_host(pos_bytes, &self.stream)?;
-            self.ws.d_batch_rope_pos.copy_from_host(rpos_bytes, &self.stream)?;
-            self.ws.d_batch_tree_base.copy_from_host(tbase_bytes, &self.stream)?;
-            self.ws.d_tree_masks.copy_from_host(tmask_bytes, &self.stream)?;
-            self.ws.d_tile_row_start.copy_from_host(tstart_bytes, &self.stream)?;
-            self.ws.d_tile_row_count.copy_from_host(tcnt_bytes, &self.stream)?;
-            self.note_rows((0..total_rows).map(|r| {
-                let first = row_offsets.iter().copied().filter(|&first| first <= r).max().unwrap_or(0);
-                FedRow {
-                    slot: pad_slots[r] as usize, position: pad_rope_pos[r] as usize, token: row_tokens[r],
-                    parent: tree_parent(pad_tree_masks[r], r - first).map(|p| first + p),
-                }
-            }));
-
-            if use_graph {
-                for (r, bt) in row_bts.iter().enumerate() {
-                    self.upload_resident_table(r, bt)?;
-                }
-                let key = (16, abl_on, false, true, true, true, false);
-                if !self.batched_graphs.contains_key(&key) {
-                    self.stream.sync()?;
-                    let exec = CudaGraphExec::capture(&self.stream, || {
-                        self.record_batched_decode_forward(16, self.ws.graph_stride, abl_on, false, true, true, true, false)
-                    })?;
-                    self.batched_graphs.insert(key, exec);
-                }
-                self.batched_graphs.get(&key).unwrap().launch(&self.stream)?;
-            } else {
-                self.resident_bt_valid = false;
-                let mut flat_bt = vec![0i32; total_rows * max_bt_len];
-                for (r, bt) in row_bts.iter().enumerate() {
-                    flat_bt[r * max_bt_len..r * max_bt_len + bt.len()].copy_from_slice(bt);
-                }
-                let bt_bytes = unsafe { std::slice::from_raw_parts(flat_bt.as_ptr() as *const u8, flat_bt.len() * 4) };
-                self.ws.d_batch_bt.copy_from_host(bt_bytes, &self.stream)?;
-                self.record_batched_decode_forward(total_rows, max_bt_len, abl_on, false, true, true, true, false)?;
-            }
+            let (row_offsets, total_rows, bt_stride) = self.run_draft_trees(swa_slots, block_tables, positions, &trees, abl_on)?;
 
             // Copy lightweight GPU Top-64 (<= 8 KiB) for all rows, and ONLY copy full pinned logits for
             // individual sequences that actually need them (so 1 logprobs/masked seq NEVER slows its neighbors!).
