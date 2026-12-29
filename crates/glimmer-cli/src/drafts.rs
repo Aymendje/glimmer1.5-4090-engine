@@ -15,9 +15,14 @@ type Scores = Vec<Vec<f32>>;
 
 /// Limits for each single row of right scores, on the card with the model of 2026-12: right drafts stay within 0.38 and
 /// 1.4 %, reading the same text at once within 0.53 and 3.0 %. The worst row of the smallest mistake has 1.10 and 4.7 %.
-/// Two tokens can change places only if they are less than twice `MOST` apart.
 const MOST: f64 = 0.8;
 const WORST: f64 = 0.04;
+/// They fit the texts below. On other texts, scores of unlikely tokens were up to 3.4 apart, with hardly any effect.
+///
+/// `LEAD` is the limit for the lead of a best token that is not the best on the other side, in either row. In 476 rows
+/// of undecided texts (random numbers, coin tosses), the lead of the best token over the second shifted by 0.12 at
+/// most, and the clearest of 11 changes had a lead of 0.03. With and without graphs alike.
+const LEAD: f64 = 0.25;
 
 /// Stands for a wrong token in the shape of a draft tree.
 const WRONG: usize = usize::MAX;
@@ -59,10 +64,20 @@ fn branches(right: &[u32], wrong: u32) -> (DraftTree, Vec<usize>) {
     (tree(&nodes), path)
 }
 
-/// How far rows of scores are apart: `mean` over the best scores and `moved` are sums over the rows, `most` and
-/// `worst` belong to the worst single row, which an average would hide.
+/// The best token changed: `was` led `now` by `before`, and trails it by `after`.
 #[derive(Default, Clone, Copy)]
-struct Gap { rows: f64, mean: f64, most: f64, moved: f64, worst: f64 }
+struct Turn { row: usize, was: usize, now: usize, before: f64, after: f64 }
+
+impl Turn {
+    fn lead(&self) -> f64 {
+        self.before.max(self.after)
+    }
+}
+
+/// How far rows of scores are apart: `mean` over the best scores and `moved` are sums over the rows, `most`, `worst`
+/// and `turn` belong to the worst single row, which an average would hide.
+#[derive(Default, Clone, Copy)]
+struct Gap { rows: f64, mean: f64, most: f64, moved: f64, worst: f64, turns: usize, turn: Turn }
 
 impl Gap {
     /// Compares the 8 best scores of either row, so a token that only one of them ranks high counts too.
@@ -70,7 +85,7 @@ impl Gap {
     fn of(a: &[f32], b: &[f32]) -> Self {
         if a.is_empty() || a.len() != b.len() || a.iter().chain(b).any(|v| !v.is_finite()) {
             let far = f64::INFINITY;
-            return Gap { rows: 1.0, mean: far, most: far, moved: far, worst: far };
+            return Gap { rows: 1.0, mean: far, most: far, moved: far, worst: far, ..Default::default() };
         }
         let top = |r: &[f32]| {
             let mut ids: Vec<usize> = (0..r.len()).collect();
@@ -80,10 +95,10 @@ impl Gap {
             }
             ids
         };
-        let mut best = [top(a), top(b)].concat();
-        best.sort_unstable();
-        best.dedup();
-        let gaps: Vec<f64> = best.iter().map(|&i| (f64::from(a[i]) - f64::from(b[i])).abs()).collect();
+        let mut ids = [top(a), top(b)].concat();
+        ids.sort_unstable();
+        ids.dedup();
+        let gaps: Vec<f64> = ids.iter().map(|&i| (f64::from(a[i]) - f64::from(b[i])).abs()).collect();
         let shares = |r: &[f32]| {
             let top = r.iter().copied().fold(f32::MIN, f32::max);
             let w: Vec<f64> = r.iter().map(|&v| (f64::from(v) - f64::from(top)).exp()).collect();
@@ -93,10 +108,20 @@ impl Gap {
         // Total variation: how often a draw at temperature 1 would come out differently.
         let moved = shares(a).iter().zip(shares(b)).map(|(p, q)| (p - q).abs()).sum::<f64>() / 2.0;
         let mean = gaps.iter().sum::<f64>() / gaps.len() as f64;
-        Gap { rows: 1.0, mean, most: gaps.iter().copied().fold(0.0, f64::max), moved, worst: moved }
+        let (was, now) = (best(a) as usize, best(b) as usize);
+        let lead = |r: &[f32], x: usize, y: usize| f64::from(r[x]) - f64::from(r[y]);
+        let turn = Turn { row: 0, was, now, before: lead(a, was, now), after: lead(b, now, was) };
+        Gap {
+            rows: 1.0, mean, most: gaps.iter().copied().fold(0.0, f64::max), moved, worst: moved,
+            turns: usize::from(was != now), turn,
+        }
     }
 
     fn add(&mut self, o: Gap) {
+        if o.turns > 0 && (self.turns == 0 || o.turn.lead() > self.turn.lead()) {
+            self.turn = Turn { row: self.rows as usize + o.turn.row, ..o.turn };
+        }
+        self.turns += o.turns;
         self.rows += o.rows;
         self.mean += o.mean;
         self.most = self.most.max(o.most);
@@ -114,11 +139,19 @@ impl Gap {
 
     /// Whether every single row is as close as rounding leaves it.
     fn all_close(&self) -> bool {
-        self.is_finite() && self.most < MOST && self.worst < WORST
+        self.is_finite() && self.most < MOST && self.worst < WORST && (self.turns == 0 || self.turn.lead() < LEAD)
     }
 
     fn show(&self) -> String {
         format!("{:.4} avg {:.3} max {:.2}% ({:.2}%)", self.average(), self.most, 100.0 * self.moved / self.rows, 100.0 * self.worst)
+    }
+
+    /// Like `show`, and with the clearest change of the best token.
+    fn explain(&self) -> String {
+        if self.turns == 0 { return self.show(); }
+        let t = &self.turn;
+        format!("{}, another best token in {} of {} rows. The clearest is row {}: {} led {} by {:.3} and now trails by {:.3}",
+            self.show(), self.turns, self.rows, t.row, t.was, t.now, t.before, t.after)
     }
 }
 
@@ -172,7 +205,7 @@ fn check_moved(what: &str, moved: &Gap, straight: &Gap, unmoved: &Gap) -> Result
     );
     // An average can hide one bad row. The chain has to keep to the same limits, as it is what the path is measured by.
     for (path, g) in [("a moved path", moved), ("a chain", straight)] {
-        ensure!(g.all_close(), "one row is wrong after {path} ({what}): {}", g.show());
+        ensure!(g.all_close(), "one row is wrong after {path} ({what}): {}", g.explain());
     }
     Ok(())
 }
@@ -204,7 +237,6 @@ pub(super) fn run(e: &mut GlimmerEngine, args: &Args) -> Result<()> {
         Some(k) => k.1.add(gap),
         None => kinds.push((name, gap)),
     };
-    let mut flips = [0usize; 4];
     // Short, longer than the sliding window, and past the point where plain decoding changes its kernel.
     for len in [0, 2050, 40_000] {
         let replies = if len == 0 { 8 } else { 4 };
@@ -279,8 +311,6 @@ pub(super) fn run(e: &mut GlimmerEngine, args: &Args) -> Result<()> {
 
             for j in 0..16 {
                 by_depth[j][0].add(Gap::of(&a[j], &b[j]));
-                flips[0] += 1;
-                flips[1] += usize::from(best(&a[j]) != best(&b[j]));
                 if j < c.len() { by_depth[j][1].add(Gap::of(&a[j], &c[j])); }
             }
             if len > 10_000 { continue; }
@@ -291,8 +321,6 @@ pub(super) fn run(e: &mut GlimmerEngine, args: &Args) -> Result<()> {
                 let r = e.last_scores()?.to_vec();
                 by_depth[j][2].add(Gap::of(&a[j], &r));
                 by_depth[j][3].add(Gap::of(&r, &b[j]));
-                flips[2] += 1;
-                flips[3] += usize::from(best(&a[j]) != best(&r));
             }
             prefill(e, s, table, &prompts[s], 0, true, false)?;
         }
@@ -360,19 +388,20 @@ pub(super) fn run(e: &mut GlimmerEngine, args: &Args) -> Result<()> {
         let cell = |g: &Gap| if g.rows > 0.0 { g.show() } else { "-".into() };
         println!("  {j:>2} | {}", g.iter().map(cell).collect::<Vec<_>>().join(" | "));
     }
-    for (name, g) in &kinds { println!("  {name}: {}", g.show()); }
-    println!("  Another best token than plain: chain {} of {}, reading {} of {}", flips[1], flips[0], flips[3], flips[2]);
+    for (name, g) in &kinds { println!("  {name}: {}", g.explain()); }
+    let column = |c: usize| by_depth.iter().fold(Gap::default(), |mut sum, g| { sum.add(g[c]); sum });
+    println!("  Reading at once: {}", column(2).explain());
     println!("  {} exact comparisons, {} with a difference", exact, wrong_bits.len());
     wrong_bits.iter().for_each(|w| println!("    {w}"));
     ensure!(wrong_bits.is_empty(), "something a draft must not see changes its scores");
     let all = || by_depth.iter().flatten().filter(|g| g.rows > 0.0).chain(kinds.iter().map(|k| &k.1));
     ensure!(all().all(Gap::is_finite), "some scores are missing or not finite");
     // The smallest of the mistakes is about four times as far off as the right drafts.
-    let mut right = Gap::default();
-    by_depth.iter().for_each(|g| { right.add(g[0]); right.add(g[1]); right.add(g[4]); });
+    let mut right = column(0);
+    [1, 4].into_iter().for_each(|c| right.add(column(c)));
     let mistake = kinds.iter().filter(|k| MISTAKES.contains(&k.0)).map(|k| k.1.average()).fold(f64::MAX, f64::min);
-    println!("  All right drafts: {}", right.show());
-    ensure!(right.all_close(), "one row of right drafts is too far from plain decoding");
+    println!("  All right drafts: {}", right.explain());
+    ensure!(right.all_close(), "one row of right drafts is too far from plain decoding: {}", right.explain());
     ensure!(2.0 * right.average() < mistake, "right drafts are as far from plain decoding as a mistake would be");
     println!("PASS drafts");
     Ok(())
@@ -384,7 +413,7 @@ mod tests {
 
     #[test]
     fn a_path_that_was_not_moved_does_not_pass() {
-        let gap = |mean: f64| Gap { rows: 3.0, mean: 3.0 * mean, most: mean, moved: 0.0, worst: 0.0 };
+        let gap = |mean: f64| Gap { rows: 3.0, mean: 3.0 * mean, most: mean, ..Default::default() };
         let check = |m, s, u| check_moved("test", &gap(m), &gap(s), &gap(u)).is_ok();
         assert!(check(0.0257, 0.0273, 4.775));
         assert!(!check(4.775, 0.0273, 4.775), "nothing was moved at all");
@@ -429,6 +458,36 @@ mod tests {
         assert!(check_moved("test", &rows(&[fine; 2]), &rows(&[fine; 3]), &unmoved).is_err());
         // Rows of different width are not the same, whichever is wider.
         assert!(!same(&[plain.clone()], &[plain[..19].to_vec()]) && !same(&[plain[..19].to_vec()], &[plain.clone()]));
+    }
+
+    #[test]
+    fn a_clear_favourite_must_not_lose() {
+        // Two leading tokens among many others, so that hardly any probability moves when they change places.
+        let row = |a: f32, b: f32| { let mut r = vec![-1.5; 128]; (r[0], r[1]) = (a, b); r };
+        let of = |(a, b), (c, d)| Gap::of(&row(a, b), &row(c, d));
+        let near = of((0.0, -0.02), (-0.02, 0.0));
+        assert!(near.all_close() && near.turns == 1);
+        assert!(of((0.0, -0.5), (0.0, -0.4)).turns == 0);
+        // Either lead alone is enough, the one it had and the one it lost by.
+        for (before, after) in [(0.75, 0.75), (0.5, 0.01), (0.01, 0.5), (1.25, 0.25)] {
+            let g = of((0.0, -before), (-(before + after) / 2.0, (after - before) / 2.0));
+            assert!(g.most < MOST && g.worst < WORST && !g.all_close(), "{}", g.explain());
+            assert!((g.turn.before - f64::from(before)).abs() < 1e-6 && (g.turn.after - f64::from(after)).abs() < 1e-6);
+        }
+        // The clearest change is kept with its place among all rows, in whatever order they are added.
+        let (same, clear) = (of((0.0, -1.0), (0.0, -1.0)), of((0.0, -0.5), (-0.5, 0.0)));
+        let mut first = Gap::default();
+        [same, near].into_iter().for_each(|g| first.add(g));
+        let mut all = first;
+        [clear, near].into_iter().for_each(|g| all.add(g));
+        assert_eq!((all.turns, all.turn.row, all.turn.was, all.turn.now), (3, 2, 0, 1));
+        let mut later = first;
+        later.add(all);
+        assert_eq!((later.turns, later.turn.row), (4, 4));
+        assert!(first.all_close() && !all.all_close() && !later.all_close());
+        // Of equal scores the lower token counts as the best, as in the engine.
+        assert_eq!(of((0.0, -0.1), (0.0, 0.0)).turns, 0);
+        assert_eq!(of((0.0, 0.0), (0.0, 0.1)).turns, 1);
     }
 
     #[test]
