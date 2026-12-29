@@ -320,7 +320,7 @@ Recording dead ends and subtle hardware findings saves contributors from re-runn
 
 ---
 
-## 10. Evolution Timeline (`v1.0` → `v2.19.1`)
+## 10. Evolution Timeline (`v1.0` → `v2.20.0`)
 
 | Version | Major Milestone | Key Measurable Result |
 |---|---|---|
@@ -342,6 +342,7 @@ Recording dead ends and subtle hardware findings saves contributors from re-runn
 | `v2.18.0` | Fast-lane latency and cache policy: other work waits for the fast lane (at most 3 s at a time), 512-token prompt chunks, a drafter ring of its own, protected prefixes, eviction by re-reading cost, drafter state in every kind of cache entry and in saved ones, cache memory allocated while idle. Fixes: text prompts waiting behind downloads, cut-off tool calls that looked complete, JSON replies ending before they began, leftover cache files. Voice-style reply while a 21K prompt is read: **`6.1 s → 0.50 s`**. |
 | `v2.19.0` | Audit fixes: only declared tools can be called, forbidden tokens leave the distribution before top-k, weights are counted in whole steps at the `top_p` cutoff, so that a long tail keeps its share with `top_k: 0`, exact integer literals in schemas, `finish_reason` for vision streams, `length` for every reply that was cut off, no success without a required call, `tool_choice: "none"` in vision streams, `parallel_tool_calls: false`, logprobs that match the visible text, checked shapes for model and drafter, checksummed caches, ring bookkeeping for the CLI's slots, 65,536-patch pictures, a cache that is saved file by file, questions that overtake waiting pictures and pause ordinary replies when pages run out, API keys checked before the body is read. Constrained rows are decided from the GPU's Top-64 where that is enough. |
 | `v2.19.1` | Corrections to `v2.19.0`: the `top_p` cutoff no longer rounds very light tokens up, ordinary pictures get a turn every 3 s even if fast-lane pictures keep coming, requests that wait for their pictures count as queued, seeds beyond 64 bits are refused, temperatures below 0.00001 are used as they are. |
+| `v2.20.0` | Drafting for 5 to 8 replies at once, before only up to 4: about 57% more tokens per second with 5, 34% with 6 and 28% with 8, for about 200 MB more VRAM. `--check-drafts` has a limit for every single row and for a best token that changes, and `--paged-parity` runs every case. |
 
 ---
 
