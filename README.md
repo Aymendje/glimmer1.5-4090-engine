@@ -13,11 +13,11 @@ For a complete technical blueprint of every kernel, memory layout, speculative d
 ## Key Capabilities
 
 - **Native 1M Context in 24 GiB VRAM**:
-  - 39 Sliding-Window Attention layers in **exact FP16** (`swa_q8=0`, 2,560-token ring per slot) + 13 Global NoPE layers in 128B-aligned **Planar `uint4` (`Q4_0`)** paged blocks (`22,946 / 24,564 MiB` idle VRAM with `max_ctx=1,048,576` and `max_batch=16`).
-- **Lossless DFlash 2 + Joint-Frontier DDTree + SWA-Aware Suffix Grafting**:
-  - Branching tree drafting (`K=4`, 16-token parallel verification) with TVD=0 max-coupling sampling (greedy replies can differ from plain decoding where two tokens are almost tied), **dynamic 16-row joint-frontier allocation** across `B=2..8`, **SWA-aware Suffix-Retrieval Grafting** (`GLIMMER_SUFFIX_DRAFT=1`, recovering `+31–36%` decode speed on 8K+ code edits & RAG quotes beyond DFlash 2's 2,048-token SWA window with zero short-JSON/prose regression), **batched DFlash tap recording** so concurrent prefills never starve speculation (`6.3×` faster streaming during 26K cold prefill), **shared Q-tiled Split-K Global Q4 batched attention** (`128 regs`, `0 spill`, 1-wave SM occupancy), and **2-launch fused all-layer KV compaction**.
+  - 39 Sliding-Window Attention layers in **exact FP16** (`swa_q8=0`, 2,560-token ring per slot) + 13 Global NoPE layers in 128B-aligned **Planar `uint4` (`Q4_0`)** paged blocks (about `23,300 / 24,564 MiB` idle VRAM with `max_ctx=1,048,576` and `max_batch=16`).
+- **DFlash 2 + Joint-Frontier DDTree + SWA-Aware Suffix Grafting**:
+  - Branching tree drafting (`K=4`, 16-token parallel verification) with TVD=0 max-coupling sampling (greedy replies can differ from plain decoding where two tokens have close scores), **dynamic 16-row joint-frontier allocation** across `B=2..8`, **SWA-aware Suffix-Retrieval Grafting** (`GLIMMER_SUFFIX_DRAFT=1`, recovering `+31–36%` decode speed on 8K+ code edits & RAG quotes beyond DFlash 2's 2,048-token SWA window with zero short-JSON/prose regression), **batched DFlash tap recording** so concurrent prefills never starve speculation (`6.3×` faster streaming during 26K cold prefill), **shared Q-tiled Split-K Global Q4 batched attention** (`128 regs`, `0 spill`, 1-wave SM occupancy), and **2-launch fused all-layer KV compaction**.
 - **Continuous Batching, Reasoning-Safe Prefix Caching & Paged Radix Sharing (`B=1..16`)**:
-  - Unified paged global KV pool with **system+tools boundary + prompt-end pooled SWA snapshots** (`97%–99%` cache reuse across multi-turn reasoning chats even when OpenAI clients drop `reasoning_content`, and `13×` faster cold-chat TTFT with shared system prompts), 128-bit `MediaSpanIdentity` + `abl_on` prefix hashing, checksummed atomic snapshots (`GKP9`/`GKPA`) tied to a full content hash of the weights, tokenizer and ABL sidecar, and separately to the drafter, non-blocking fast-finish pooled SWA snapshotting (`0.04 ms` median SSE finish tail), and priority preemption with pinned DDR4 + optional NVMe pause/resume.
+  - Unified paged global KV pool with **system+tools boundary + prompt-end pooled SWA snapshots** (`97%–99%` cache reuse across multi-turn reasoning chats even when OpenAI clients drop `reasoning_content`, and `13×` faster cold-chat TTFT with shared system prompts), 128-bit `MediaSpanIdentity` + `abl_on` prefix hashing, checksummed atomic snapshots (`GKPB`/`GKPC`) tied to a full content hash of the weights, tokenizer and ABL sidecar, and separately to the drafter, non-blocking fast-finish pooled SWA snapshotting (`0.04 ms` median SSE finish tail), and priority preemption with pinned DDR4 + optional NVMe pause/resume.
 - **Zero-Extra-VRAM Non-Blocking Multimodal & Document Pipeline**:
   - GPU-streamed 50-layer ViT (`0.00 GiB` permanent VRAM) with **async bounded CPU ingest workers** (`Semaphore(4)` + `spawn_blocking` covering HTTP fetches, PDF rasterization, video `ffmpeg` extraction, Office extraction, and audio STT, with separate workers for tokenizing long text) supporting images (`data:` & URLs), video (`ffmpeg` + Lanczos + `temporal_pair` 2×2 pooling + scene detection), **Hybrid Digital + Scanned PDF OCR** (up to 128 pages @ 185 DPI with `pdfinfo` count validation and zero-copy `Arc` DDR4 LRU caching), Office documents (`.docx`, `.xlsx`, `.pptx`, read in memory with 16 MiB/entry + 32 MiB archive caps), and optional OpenAI-compatible Speech-to-Text (`GLIMMER_STT_URL`).
 - **Real-Time Push Vision Streaming (`WS /v1/stream/vision` + Companion HTTP API)**:
@@ -37,14 +37,14 @@ Measured on an RTX 4090 (`24 GiB` GDDR6X, PCIe 4.0 x16) + DDR4 host running **Mu
 | Workload | Measured Throughput / Latency | Notes |
 |---|---:|---|
 | **Cold startup** | **~2.5 s** | `token_embd`, selector & `mmproj` remain in host RAM |
-| **Idle VRAM (`1M` ctx, `B=16`)** | **22,946 / 24,564 MiB** | Exact FP16 SWA + Planar Q4_0 Global + `0 GiB` permanent ViT |
-| **Solo `B=1` Greedy Code (256 tok)** | **187.6–376.7 tok/s** | Lossless DDTree (`K=4`) + zero-overhead lazy tool-guard check |
+| **Idle VRAM (`1M` ctx, `B=16`)** | **about 23,300 / 24,564 MiB** | Exact FP16 SWA + Planar Q4_0 Global + `0 GiB` permanent ViT |
+| **Solo `B=1` Greedy Code (256 tok)** | **187.6–376.7 tok/s** | DDTree (`K=4`) + zero-overhead lazy tool-guard check |
 | **8.3K Long-Context Code-Edit (793 tok)** | **580.6–601.6 tok/s** (`14.4–15.0 tok/st`) | **`+31%–+36%`** via SWA-aware Suffix-Retrieval Grafting (`443.5 tok/s` off) |
 | **Strict JSON Schema (10 complex items)** | **360.5 tok/s** (`9.44 tok/step`) | O(1) first-byte FSM prefilter + multi-branch `anyOf` + `$ref` DAG |
 | **15K Reasoning Chat Turn 2 / New Chat** | **97.4% / 99.1% cached** (`4.8 s` / `0.44 s`) | **`2.2–2.5×`** Turn 2/3 & **`13–15.6×`** shared-sys NewChat (`0%` before) |
 | **Stream Decode During 26K Cold Prefill** | **13.2–18.7 tok/s** | **`6.3×`** faster via concurrent prefill DFlash + batched tap recording |
 | **Solo `B=1` Sampled Code (`temp=0.6`)** | **173.3 tok/s** (`4.05+ tok/step`) | Exact TVD=0 max-coupling DDTree |
-| **Solo `B=1` Greedy Prose (256 tok)** | **117.5 tok/s** (`2.92 tok/step`) | Lossless DDTree (`K=4`) |
+| **Solo `B=1` Greedy Prose (256 tok)** | **117.5 tok/s** (`2.92 tok/step`) | DDTree (`K=4`) |
 | **Solo `B=1` @ 3.9K Full SWA** | **235.3 tok/s** (`5.80 tok/step`) | Full SWA window active |
 | **Batched Decode (`B=2 / B=4 / B=16` short)** | **179.9 / 287.3 / 598.9–607.3 tok/s** | Continuous batching + joint-frontier DDTree + fast-finish pooled SWA |
 | **Asymmetric `B=3` (2×200 Rust + 1×16 prose)** | **300.9–304.9 tok/s** (`+7.5–9.0%`) | Dynamic 16-row frontier + near-EOS row donation |
@@ -197,7 +197,7 @@ python3 scripts/glimmer_stream_client.py \
 |---|---:|---|
 | `GLIMMER_MODEL_NAME` / `--model-name` | `muse-glimmer-1.5` | Advertised model ID in `/v1/models` and `/health` |
 | `GLIMMER_SWA_Q8` / `--swa-q8` | `0` (FP16) | Keep `0` for full FP16 SWA quality; `1` enables Q8_0 SWA rings |
-| `GLIMMER_EXACT_PREFILL` / `--exact-prefill` | `1` (FP16) | Exact FP16 FFN prefill (set `0` for INT8 prefill) |
+| `GLIMMER_EXACT_PREFILL` | `1` (FP16) | Exact FP16 FFN prefill. `0`, or the flag `--int8-ffn-prefill`, selects INT8 |
 | `GLIMMER_PAUSED_DDR4_MAX_MB` / `--paused-ddr4-max-mb` | `49152` | Pinned DDR4 budget (MiB) for paused jobs before NVMe Tier-2 spill |
 | `GLIMMER_DFLASH_TREE` | `1` | Enable DDTree branching speculative decoding |
 | `GLIMMER_DFLASH_TREE_BRANCH` | `4` | DDTree branch factor (`1..=16`) |
@@ -215,6 +215,8 @@ python3 scripts/glimmer_stream_client.py \
 | `GLIMMER_STREAM_MAX_SESSIONS` | `16` | Maximum concurrent active `/v1/stream/vision` sessions (`1..=64`) |
 | `GLIMMER_STREAM_API_KEY` | *(unset)* | Optional dedicated Bearer auth token for `/v1/stream/vision` endpoints |
 | `GLIMMER_STT_URL` / `GLIMMER_STT_API_KEY` | *(unset)* | Optional OpenAI-compatible Whisper/STT endpoint for audio tracks |
+| `GLIMMER_STT_MODEL` / `GLIMMER_STT_LANGUAGE` | `whisper-1` / `en` | Model and language sent to that endpoint |
+| `GLIMMER_ZE`, `GLIMMER_GREEDY_ARGMAX`, `GLIMMER_LONG_GRAPHS`, `GLIMMER_SOLO_RESIDENT`, `GLIMMER_SPLIT_PREFILL`, `GLIMMER_UNSORTED_SAMPLE`, `GLIMMER_PROFILE_VERIFY` | `0` | Experiments that were not faster in general, and a timer. See [OPTIMIZATION_AND_LITERATURE.md](OPTIMIZATION_AND_LITERATURE.md) |
 | `GLIMMER_UID` / `GLIMMER_GID` | `1000` / `1000` | User the container runs the server as (`GLIMMER_UID=0` keeps root) |
 
 ### Fast Lane

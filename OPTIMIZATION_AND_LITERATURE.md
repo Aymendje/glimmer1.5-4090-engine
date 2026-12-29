@@ -1,6 +1,6 @@
 # `glimmer1.5-4090-engine` — Optimization Ledger, Research Literature & Audit Tracker
 
-> **Version**: `v2.16.0`  
+> **Version**: `v2.20.1`  
 > **Companion Documents**: [README.md](README.md) (quickstart & flags) · [ARCHITECTURE.md](ARCHITECTURE.md) (kernels, memory layout & invariants)  
 > **Purpose**: Complete, auditable record of every optimization cycle (`v2.5.0 → v2.16.0`), rejected/refined experiments, research literature evaluation, and bug/security/optimization audit resolution status.
 
@@ -13,9 +13,9 @@ All measurements were recorded on a single **NVIDIA RTX 4090 (AD102, `sm_89`, 12
 ### Locked Quality & Safety Invariants
 1. **`GLIMMER_SWA_Q8=0`**: Exact FP16 SWA rings (`39L`, `swa_ring=2560`).
 2. **`GLIMMER_EXACT_PREFILL=1`**: Exact FP16 inputs + FP32 accumulation on all prefill GEMMs.
-3. **Mathematically Lossless Speculation**: Exact greedy parity (`temp == 0`) and proven **TVD = 0** multi-child max-coupling rejection sampling (`temp > 0`).
+3. **Speculation that keeps the model's choices**: The target's own best token (`temp == 0`; rounding can decide between close scores) and proven **TVD = 0** multi-child max-coupling rejection sampling (`temp > 0`).
 4. **Cold-DRAM Benchmarking**: Because AD102 has a 72 MiB L2 cache, microbenchmarks require `>= 96 MiB` L2 flushes or a `320 MiB` rotating weight pool, followed by live end-to-end A/B tests on the server.
-5. **Hard VRAM Envelope**: Idle VRAM locked around **`22,946–22,950 / 24,564 MiB`** (`~1.6 GiB` headroom for 185 DPI 4,032-token ViT activations and CUDA runtime overhead).
+5. **Hard VRAM Envelope**: Idle VRAM is about **`23,300 / 24,564 MiB`** (`~0.9 GiB` headroom for 185 DPI 4,032-token ViT activations and CUDA runtime overhead).
 
 ---
 

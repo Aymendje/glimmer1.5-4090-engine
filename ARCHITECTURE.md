@@ -1,6 +1,6 @@
 # `glimmer1.5-4090-engine` — Technical Architecture & Engineering Reference
 
-> **Version**: `v2.16.0`  
+> **Version**: `v2.20.1`  
 > **Scope**: Complete technical blueprint of every kernel, memory layout, speculative decoding algorithm, KV cache invariant, streaming subsystem, security model, benchmark methodology, and lessons learned from Cycles 0–5 + `v2.11.x`–`v2.16.0`. See **[OPTIMIZATION_AND_LITERATURE.md](OPTIMIZATION_AND_LITERATURE.md)** for the full chronological A/B ledger, research literature survey, and audit resolution matrix.
 
 ---
@@ -14,9 +14,9 @@ Every architectural decision obeys four non-negotiable invariants:
 1. **Zero Precision Degradation by Default**:
    - `GLIMMER_SWA_Q8=0`: All 39 Sliding-Window Attention layers store KV rings in **exact FP16**.
    - `GLIMMER_EXACT_PREFILL=1`: All prefill matmuls accumulate in **FP32** over exact FP16 activations (no lossy INT8 FFN prefill unless explicitly opted in).
-   - **Mathematically lossless speculation**: DFlash 2 + DDTree uses exact greedy verification when `temp == 0` and proven **TVD = 0** multi-child max-coupling rejection sampling when `temp > 0`.
+   - **Speculation that keeps the model's choices**: DFlash 2 + DDTree takes the target's own best token when `temp == 0` (its scores are rounded differently than in plain decoding, see Next Steps), and uses proven **TVD = 0** multi-child max-coupling rejection sampling when `temp > 0`.
 2. **Hard 24 GiB VRAM Ceiling with Headroom for 185 DPI ViT**:
-   - Idle VRAM at `max_ctx=1,048,576`, `max_batch=16`, `ubatch=1024`, `swa_ring=2560`, `swa_q8=0` is locked at **`22,948–22,950 / 24,564 MiB`**, leaving **`~1,450–1,600 MiB`** free headroom for CUDA runtime overhead and 4,032-token (185 DPI full-page OCR) ViT activations.
+   - Idle VRAM at `max_ctx=1,048,576`, `max_batch=16`, `ubatch=1024`, `swa_ring=2560`, `swa_q8=0` is about **`23,300 / 24,564 MiB`**, leaving **`~850–930 MiB`** of usable headroom once the CUDA graphs exist, for CUDA runtime overhead and 4,032-token (185 DPI full-page OCR) ViT activations.
    - Zero permanent VRAM is ever allocated for `token_embd`, the 197 MiB DFlash bilinear selector, or the 3.6 GiB 50-layer ViT (`mmproj`).
 3. **Zero Heap/GPU Allocations on the Decode Hot Path**:
    - All activation buffers, linear scratch (`ws_wtmp`), Split-K partial accumulators, and reusable pinned DDR4 SWA buffers (`swa_pinned_pool`) are pre-allocated at startup.
@@ -46,10 +46,10 @@ Every architectural decision obeys four non-negotiable invariants:
 | Target `lm_head` (`202,048 × 6,656`, `Q6_K`) | **VRAM** | `~1.05 GiB` | Load-time repacked `[nb, N/8, 8]` in-place (`+0 MiB`) |
 | 13L Global NoPE KV (`Planar uint4 Q4_0`, `1M` ctx) | **VRAM** | `3.656 GiB` | `13 × 2(K/V) × 2(kv_h) × 72 B = 3,744 B/tok`; `16,384` × 64-tok pages |
 | 39L SWA KV (`FP16`, `swa_ring=2560`, `B=16`) | **VRAM** | `~1.52 GiB` | `97.5 MiB/slot` (`51.8 MiB/slot` if `swa_q8=1`) |
-| 5L DFlash 2 drafter weights + `9` tap/KV slots | **VRAM** | `~0.85 GiB` | `Q2_K`/`Q3_K`/`Q4_K`/`Q6_K` repacked; `50 MiB` tap ring/slot |
+| 5L DFlash 2 drafter weights + `9` tap/KV slots | **VRAM** | `1.65 GiB` | `Q2_K`/`Q3_K`/`Q4_K`/`Q6_K` repacked; `50 MiB` tap ring/slot |
 | Pre-allocated scratch (`Workspace`, `ws_wtmp`, `logits_m16`) | **VRAM** | `~2.3 GiB` | Shared across prefill, verify, and streamed ViT layers |
 | CUDA context + shared CUDA Graphs | **VRAM** | `~0.5 GiB` | Single shared `verify_paged_graphs` eliminates graph creep |
-| **Total Idle VRAM / Free Headroom** | **VRAM** | **`22,946 MiB` / `~1,618 MiB` free** | Post-101K+PDF+B16 stress stays `<= 23,132 MiB` |
+| **Total Idle VRAM / Free Headroom** | **VRAM** | **about `23,300 MiB` / `~850–930 MiB` usable** | A photo needs up to `695 MiB`, however many pixels it has |
 | `token_embd` (`202,048 × 6,656`) | **Host DDR4** | `~1.05 GiB` | 4-thread zero-HashMap async pinned H2D lookup |
 | DFlash 2 bilinear selector | **Host DDR4** | `~197 MiB` | CPU top-16 selection overlapped with GPU `lm_head` |
 | 50L ViT (`mmproj` FP16) | **Host DDR4** | `~3.6 GiB` | Double-buffered PCIe H2D into `ws_wtmp` (`0 GiB` VRAM) |
@@ -164,7 +164,7 @@ Instead of drafting only a single linear 15-token chain, DDTree builds a **topol
 
 1. **Logit-scale calibration**: Raw drafter scores are calibrated to target sharpness (`logit_scale / temperature`) with `GLIMMER_TREE_GREEDY_SCALE=0.50` (greedy) and `GLIMMER_TREE_SAMPLE_MULT=1.0` (sampled).
 2. **Single-pass target verification**: All 16 tree nodes are verified in **one** captured `M=16` target CUDA Graph execution using `depths[16]` (passed to `rt_qk_norm_rope_tree` so RoPE positions match tree depth) and `anc_mask[16]` (16-bit ancestor mask inside SWA & Global verify kernels so every node attends strictly to its ancestors + KV history).
-3. **Exact Lossless Verification**:
+3. **Verification against the target**:
    - **Greedy (`temp == 0`)**: Walks the tree matching exact target `argmax` at each depth; appends 1 exact bonus token from the final matched node.
    - **Sampled (`temp > 0`)**: Performs proven **TVD = 0 multi-child max-coupling** across distinct sibling branches at each tree node — accepting each distinct child $x_j$ with exact target probability $p(x_j)$ and, on a miss, drawing from the target distribution restricted to the complement $V \setminus C$ — guaranteeing the exact same output distribution as plain target sampling.
 4. **Dynamic 16-Row Joint-Frontier Batched Mini-DDTree (`B=2..8`, `allocate_joint_trees`)**: Active concurrent slots run a joint-frontier allocator across all `16` verification rows: 1 root per sequence + 1-child fairness floor + global best-first calibrated cumulative probability expansion up to 16 rows. Reclaims the previously wasted 16th row at `B=3`, donates unused rows from near-EOS or `spec_cooldown` requests to active neighbors, dynamically sizes KV pages (`16 - (b - 1)`), and skips the drafter entirely when no active request can draft. Drafting for 5 to 8 replies, `par5` in two passes: 5 replies `233 / 244 → 356 / 393 tok/s`, 6 `275 → 368` (one pass), 8 `355 / 382 → 437 / 506`; 1 to 4 and 12 to 16 unchanged.
@@ -193,7 +193,7 @@ Furthermore, every Radix page hash chains both token IDs, 128-bit `MediaSpanIden
 Standard OpenAI clients drop `reasoning_content` (`to=self`) on subsequent turns, causing reply-end SWA snapshots to miss whenever reasoning + reply length pushes `earliest_valid_pos` past the next turn's prompt boundary. To eliminate cache thrashing:
 - **System+Tools Boundary (`sys_snap_pos`)**: During prefill, once `prefill_pos` crosses the page-aligned boundary right after the system prompt and tool declarations (`sys_snap_pos >= 256`), the scheduler captures a pooled SWA snapshot (skipping if `has_exact_swa_snapshot` already holds it), yielding **`99.1%` cache reuse (`15.6×` faster)** on brand-new chats sharing a system prompt.
 - **Prompt-End Boundary (`prompt_tokens.len()`)**: Right as prefill completes (before any reasoning tokens are generated), the scheduler captures a second pooled SWA snapshot so Turn `N+1` hits **`97.1%–97.4%` cached tokens (`2.2–2.5×` faster)** even when Turn `N`'s reasoning is dropped.
-- **Bounded Pool & Orphan Pruning**: `max_swa_snapshots = 48` (`<= 4.6 GiB` pinned DDR4), `prune_orphaned_swa_snapshots` drops snapshots whose radix pages were evicted, `serde_json/preserve_order` prevents tool-schema key reordering from breaking prefix hashes, and NVMe paused-job spill deletes temp files on write error.
+- **Bounded Pool & Orphan Pruning**: `max_swa_snapshots = 48` (`<= 7 GiB` pinned DDR4 with the drafter's rings), `prune_orphaned_swa_snapshots` drops snapshots whose radix pages were evicted, `serde_json/preserve_order` prevents tool-schema key reordering from breaking prefix hashes, and NVMe paused-job spill deletes temp files on write error.
 
 ### Hardened Sampling, Verification & Persistence (`v2.12.0`–`v2.15.0`)
 - **Unified Exact Sampler, SplitMix64 RNG & Fast Guarded Decoding**:
@@ -228,7 +228,7 @@ Standard OpenAI clients drop `reasoning_content` (`to=self`) on subsequent turns
 - **Single Shared `verify_paged_graphs` via GPU `d_slot`**:
   - Earlier versions captured one 52-layer verify graph per SWA slot (`16` graphs × ~25–30 MiB = `~450 MiB` VRAM creep over uptime).
   - `v2.9.0` introduced verify kernels that read the active SWA slot index from a tiny GPU device scalar (`d_slot`), collapsing all 16 slots into **1 shared graph** and reclaiming `150–450 MiB` of permanent VRAM headroom.
-- **Graph Families**: Solo `M=1` decode, `M=16` linear/DDTree verify, `B=2..16` batched decode (keyed by 6-tuple `(b, abl_on, use_qtiled_global, record_taps, ...)` so batched decode records DFlash residual taps cleanly when `dflash_tap_slots` are active), and DFlash 2 solo/batched draft graphs.
+- **Graph Families**: Solo `M=1` decode, `M=16` linear/DDTree verify, `B=2..16` batched decode (keyed by `(b, abl_on, use_qtiled_global, record_taps, ...)` so batched decode records DFlash residual taps cleanly when `dflash_tap_slots` are active), and DFlash 2 solo/batched draft graphs.
 
 ---
 
@@ -343,6 +343,7 @@ Recording dead ends and subtle hardware findings saves contributors from re-runn
 | `v2.19.0` | Audit fixes: only declared tools can be called, forbidden tokens leave the distribution before top-k, weights are counted in whole steps at the `top_p` cutoff, so that a long tail keeps its share with `top_k: 0`, exact integer literals in schemas, `finish_reason` for vision streams, `length` for every reply that was cut off, no success without a required call, `tool_choice: "none"` in vision streams, `parallel_tool_calls: false`, logprobs that match the visible text, checked shapes for model and drafter, checksummed caches, ring bookkeeping for the CLI's slots, 65,536-patch pictures, a cache that is saved file by file, questions that overtake waiting pictures and pause ordinary replies when pages run out, API keys checked before the body is read. Constrained rows are decided from the GPU's Top-64 where that is enough. |
 | `v2.19.1` | Corrections to `v2.19.0`: the `top_p` cutoff no longer rounds very light tokens up, ordinary pictures get a turn every 3 s even if fast-lane pictures keep coming, requests that wait for their pictures count as queued, seeds beyond 64 bits are refused, temperatures below 0.00001 are used as they are. |
 | `v2.20.0` | Drafting for 5 to 8 replies at once, before only up to 4: about 57% more tokens per second with 5, 34% with 6 and 28% with 8, for about 200 MB more VRAM. `--check-drafts` has a limit for every single row and for a best token that changes, and `--paged-parity` runs every case. |
+| `v2.20.1` | Fixes: photos above about 24 megapixels were refused in `v2.20.0`, because the check for free memory counted their pixels twice and at the wrong moment. Password-protected and damaged Office files are refused, spreadsheets with prefixed tags are read, number limits in a schema never lead into a dead end, a damaged `radix.current` no longer stops the cache from being saved, a cancelled request stops its PDF and audio tools, and the job that resumes next is the last to leave the GPU. `--paged-parity` lists every reply that differs. |
 
 ---
 
@@ -350,7 +351,7 @@ Recording dead ends and subtle hardware findings saves contributors from re-runn
 
 Since single-step RTX 4090 weight-read kernels are near physical GDDR6X peak (`7.55%` above idealized floor), highest-leverage future work is architectural/algorithmic (see [OPTIMIZATION_AND_LITERATURE.md](OPTIMIZATION_AND_LITERATURE.md) for paper evaluations and priority criteria):
 
-1. **Token-Exact Drafting**: Drafted and plain greedy replies differ on about 1 prompt in 8, in `v2.15.0` and `v2.16.0` alike. The known cases are at tokens whose scores are close (up to 0.3 apart), and the 1-row and 16-row kernels round differently. Which layer the difference starts in has not been traced, so rounding is the likely cause and not a proven one. With prompts of 2,049 tokens and more, most differences in `--paged-parity` have another source: the plain run reads the whole prompt, and the other one reuses a shared beginning. In 11 of 14 such replies (4 and 8 at once), plain decoding from the same shared beginning wrote the drafted reply. Which of the two ways to read a prompt is closer to exact arithmetic is not known. Matching their arithmetic would make drafting reproduce plain decoding exactly.
+1. **Token-Exact Drafting**: Drafted and plain greedy replies differ on about 1 prompt in 8, in `v2.15.0` and `v2.16.0` alike. The known cases are at tokens whose scores are close (up to 0.3 apart), and the 1-row and 16-row kernels round differently. Which layer the difference starts in has not been traced, so rounding is the likely cause and not a proven one. With prompts of 2,049 tokens and more, most differences in `--paged-parity` have another source: the plain run reads the whole prompt, and the other one reuses a shared beginning. In 11 of 14 such replies (4 and 8 at once), plain decoding from the same shared beginning wrote the drafted reply. The test's prompts of 2,049 and 2,561 tokens leave a single token for the last chunk of the plain run, and a single row goes through other kernels (FP32 instead of FP16 inputs). With 2,080 and 2,112 tokens and 8 replies, the shared beginning changed none. Matching their arithmetic would make drafting reproduce plain decoding exactly.
 2. **Long-Context & Batched Speculation Studies (`Opt 5.6`, `Research 6.1`, `6.3`, `6.4`)**:
    - **32-row small-batch A/B (`Opt 5.6` / BASTION `6.4`)**: Benchmark `M=32` verify (`~28.4 ms` vs `~21 ms` for `M=16`) on identical `B=2..3` prompts to verify whether `>30%` extra accepted tokens clear the latency cost.
    - **SAW-INT4 Global KV Rotation (`Research 6.3`)**: Measure `100K+` recall with and without Hadamard-128 rotation on the 13 NoPE Global Q4_0 layers (zero VRAM cost, reusing existing Hadamard-128 kernels).
