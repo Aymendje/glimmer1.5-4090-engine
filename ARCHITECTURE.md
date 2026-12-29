@@ -310,14 +310,14 @@ Recording dead ends and subtle hardware findings saves contributors from re-runn
 18. **Rotary phase in single precision (`v2.16.0`)**: Reduce `position × step` in double precision (`rope_angle`), or angles are off by up to 0.05 rad near 1M tokens.
 19. **`__shared__` arrays accessed as `uint2`/`uint4` (`v2.16.0`)**: Declare them `__align__(16)`.
 20. **Throttled health reports (`v2.16.0`)**: Always report a changed load. A lone long prefill passes the report only once, so a skipped one leaves `/health` at 0 for its whole length.
-21. **Calls to tools nobody declared (after `v2.18.0`)**: Without tools, the model still tries to call some: 7 of 10 home-control questions with `tool_choice: "none"` came back as calls to invented tools. Restrict message headers in every request, not only in those with tools.
-22. **Rewinding does not restore overwritten rows (after `v2.18.0`)**: What a ring holds depends on the furthest row ever written, not on the current token count. Use `RingSpan`.
-23. **Grid sizes on `y` and `z` end at 65,535 (after `v2.18.0`)**: Put tokens or patches on `x`. A failed launch only shows at the next sync.
-24. **Whole numbers above 2^53 (after `v2.18.0`)**: Compare schema limits and literals as integers (`compare_numbers`), never as `f64`.
+21. **Calls to tools nobody declared (`v2.19.0`)**: Without tools, the model still tries to call some: 7 of 10 home-control questions with `tool_choice: "none"` came back as calls to invented tools. Restrict message headers in every request, not only in those with tools.
+22. **Rewinding does not restore overwritten rows (`v2.19.0`)**: What a ring holds depends on the furthest row ever written, not on the current token count. Use `RingSpan`.
+23. **Grid sizes on `y` and `z` end at 65,535 (`v2.19.0`)**: Put tokens or patches on `x`. A failed launch only shows at the next sync.
+24. **Whole numbers above 2^53 (`v2.19.0`)**: Compare schema limits and literals as integers (`compare_numbers`), never as `f64`.
 
 ---
 
-## 10. Evolution Timeline (`v1.0` → `v2.18.0`)
+## 10. Evolution Timeline (`v1.0` → `v2.19.0`)
 
 | Version | Major Milestone | Key Measurable Result |
 |---|---|---|
@@ -337,7 +337,7 @@ Recording dead ends and subtle hardware findings saves contributors from re-runn
 | `v2.16.0` | Audit Release 3: exact-or-refused JSON Schema compiler and rewritten matcher, single reply parser, page reservation for all speculative rows, pause instead of fail when pages run out, one-pass page eviction, chunked prewarm, full-content snapshot fingerprint, in-process Office extraction, limits on every external tool, `Origin` check and cancellation for vision streams, bounded shutdown, double-precision rotary phase, heap BPE tokenizer, non-root container, `Cargo.lock` and CI | Verified on an RTX 4090: 14 functional checks, page pressure, restart during a reply, weight swap, and two needles in 97.7K tokens. Speed equal to `v2.15.0` within 2%; plain decoding **`+4–5%`** (`46.6 → 48.9 tok/s`) from replaying a graph |
 | `v2.17.0` | Constrained output checked on every visible channel, exact integer bounds, complete snapshot generations, page-by-page PDFs, opt-in speed experiments. |
 | `v2.18.0` | Fast-lane latency and cache policy: other work waits for the fast lane (at most 3 s at a time), 512-token prompt chunks, a drafter ring of its own, protected prefixes, eviction by re-reading cost, drafter state in every kind of cache entry and in saved ones, cache memory allocated while idle. Fixes: text prompts waiting behind downloads, cut-off tool calls that looked complete, JSON replies ending before they began, leftover cache files. Voice-style reply while a 21K prompt is read: **`6.1 s → 0.50 s`**. |
-| Unreleased | Audit fixes: only declared tools can be called, forbidden tokens leave the distribution before top-k, probabilities are added up in `f64` so that a long tail keeps its share with `top_k: 0`, exact integer literals in schemas, `finish_reason` for vision streams, `length` for every reply that was cut off, no success without a required call, `tool_choice: "none"` in vision streams, `parallel_tool_calls: false`, logprobs that match the visible text, checked shapes for model and drafter, checksummed caches, ring bookkeeping for the CLI's slots, 65,536-patch pictures, a cache that is saved file by file, questions that overtake waiting pictures and pause ordinary replies when pages run out, API keys checked before the body is read. Constrained rows are decided from the GPU's Top-64 where that is enough. |
+| `v2.19.0` | Audit fixes: only declared tools can be called, forbidden tokens leave the distribution before top-k, probabilities are added up in `f64` so that a long tail keeps its share with `top_k: 0`, exact integer literals in schemas, `finish_reason` for vision streams, `length` for every reply that was cut off, no success without a required call, `tool_choice: "none"` in vision streams, `parallel_tool_calls: false`, logprobs that match the visible text, checked shapes for model and drafter, checksummed caches, ring bookkeeping for the CLI's slots, 65,536-patch pictures, a cache that is saved file by file, questions that overtake waiting pictures and pause ordinary replies when pages run out, API keys checked before the body is read. Constrained rows are decided from the GPU's Top-64 where that is enough. |
 
 ---
 
