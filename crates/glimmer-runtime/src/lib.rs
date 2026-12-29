@@ -12,7 +12,7 @@ pub mod zero_entropy;
 pub use abl::AblSwitch;
 pub use dflash::{DFlash2Drafter, DraftTree, DraftTreeNode, DFLASH_RING_SLOTS, FAST_RING_SLOT, MAX_DFLASH_SLOTS};
 pub use engine::{
-    init_rng_state, DFlashStepOutcome, EngineOptions, GenerationStats, GlimmerEngine,
+    init_rng_state, CheckedDecision, DFlashStepOutcome, EngineOptions, GenerationStats, GlimmerEngine,
     JsonChannelGuard, SampleParams, SamplingGuards, TokenLogprob, ToolCallChannelGuard,
     TopLogprobItem,
 };

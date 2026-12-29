@@ -1638,7 +1638,7 @@ fn push_and_check_finish(
     tokenizer: &glimmer_core::tokenizer::GlimmerTokenizer,
 ) -> bool {
     job.generated_count += 1;
-    if let Some(pos) = &mut job.req.params.ze_position { *pos = job.generated_count; }
+    job.req.params = job.req.params.after(1);
     *job.token_counts.entry(tok).or_insert(0) += 1;
     job.guards.commit_token(tok, tokenizer);
     if let Some(why) = job.guards.failure() {
@@ -3605,6 +3605,20 @@ mod tests {
         req.require_tool_call = true;
         let guards = build_sampling_guards(&req);
         assert!(!guards.allows_token(3, &tok) && !guards.allows_token(EOT_ID, &tok) && guards.allows_token(5, &tok));
+    }
+
+    #[test]
+    fn the_race_position_counts_on_from_where_it_started() {
+        let tok = GlimmerTokenizer::from_test_vocab(&[b" to=user", b"a"]);
+        for first in [None, Some(0), Some(4)] {
+            let (mut req, _events) = test_request(None);
+            req.params.ze_position = first;
+            let mut job = test_job(req);
+            for (n, id) in [0, glimmer_core::tokenizer::MESSAGE_ID, 1, 1].into_iter().enumerate() {
+                assert_eq!(job.req.params.ze_position, first.map(|f| f + n));
+                push_and_check_finish(&mut job, id, None, &tok);
+            }
+        }
     }
 
     #[test]

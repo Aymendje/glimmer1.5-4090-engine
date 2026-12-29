@@ -1,3 +1,6 @@
+mod decision_check;
+pub use decision_check::CheckedDecision;
+
 use crate::abl::AblSwitch;
 use crate::zero_entropy::Race;
 use crate::dflash::{
@@ -167,6 +170,11 @@ pub struct SampleParams {
 }
 
 impl SampleParams {
+    /// The parameters for the output that comes `emitted` tokens after the one these are for.
+    pub fn after(&self, emitted: usize) -> Self {
+        Self { ze_position: self.ze_position.map(|first| first + emitted), ..*self }
+    }
+
     fn race(&self) -> Option<Race> {
         if self.temperature <= 0.0 { return None; }
         Some(Race { seed: self.seed, position: self.ze_position? })
@@ -465,6 +473,8 @@ pub struct GlimmerEngine {
     greedy_argmax: bool,
     split_prefill: bool,
     verify_timer: Option<(CudaEvent, CudaEvent)>,
+    /// The choices made since the last check. `None` unless they are being checked.
+    trace: Option<Vec<decision_check::Decision>>,
     /// v2.13.0 (Perf #4a): Static device pointer tables for fused 2-launch 52-layer KV compaction (1 KiB VRAM!).
     d_swa_k_ptrs: Option<GpuBuf>,
     d_swa_v_ptrs: Option<GpuBuf>,
@@ -661,6 +671,7 @@ impl GlimmerEngine {
             solo_resident: feature("GLIMMER_SOLO_RESIDENT"),
             greedy_argmax: feature("GLIMMER_GREEDY_ARGMAX"),
             split_prefill: feature("GLIMMER_SPLIT_PREFILL"),
+            trace: None,
             verify_timer: if feature("GLIMMER_PROFILE_VERIFY") {
                 Some((CudaEvent::timing()?, CudaEvent::timing()?))
             } else { None },
@@ -3342,26 +3353,36 @@ impl GlimmerEngine {
 
     /// The best legal token of row `r` of `logits_m16`, whose best token overall is `best`.
     fn best_legal(&mut self, best: u32, r: usize, guard: Option<&SamplingGuards>) -> Result<u32> {
-        let Some(gd) = guard.filter(|g| !g.allows_token(best, &self.tokenizer)) else { return Ok(best) };
-        self.fetch_logits_m16_rows(r, 1)?;
-        let vocab = self.weights.hparams.vocab_size;
-        let row = &self.host_logits_m16_slice()[r * vocab..(r + 1) * vocab];
-        Ok(pick_best_guarded_token(row, gd, &self.tokenizer))
+        let mut id = best;
+        let rejected_by = guard.filter(|g| !g.allows_token(best, &self.tokenizer));
+        if let Some(gd) = rejected_by {
+            self.fetch_logits_m16_rows(r, 1)?;
+            let vocab = self.weights.hparams.vocab_size;
+            let row = &self.host_logits_m16_slice()[r * vocab..(r + 1) * vocab];
+            id = pick_best_guarded_token(row, gd, &self.tokenizer);
+        }
+        self.note(r, id, Vec::new(), rejected_by.is_none(), guard, &SampleParams::default());
+        Ok(id)
     }
 
-    /// The target distribution of row `r`: from its Top-64 if that settles it, else from its complete scores.
+    /// The target distribution of row `r`, and whether its Top-64 settled it or its complete scores.
     /// Nothing random happens before the distribution is final.
-    fn row_dist(&mut self, r: usize, p: &SampleParams, guard: Option<&SamplingGuards>) -> Result<Vec<(u32, f32)>> {
+    fn row_dist(
+        &mut self,
+        r: usize,
+        p: &SampleParams,
+        guard: Option<&SamplingGuards>,
+    ) -> Result<(Vec<(u32, f32)>, bool)> {
         let top = r * 64..(r + 1) * 64;
         let (ids, vals) = (&self.host_top64_ids[top.clone()], &self.host_top64_vals[top]);
         if let Some(d) = dist_from_top64(ids, vals, p, guard, &self.tokenizer) {
-            return Ok(d);
+            return Ok((d, true));
         }
         let gd = guard.context("internal error: Top-64 is too short for this request")?;
         self.fetch_logits_m16_rows(r, 1)?;
         let vocab = self.weights.hparams.vocab_size;
         let row = &self.host_logits_m16_slice()[r * vocab..(r + 1) * vocab];
-        Ok(target_dist_guarded(row, p, gd, &self.tokenizer))
+        Ok((target_dist_guarded(row, p, gd, &self.tokenizer), false))
     }
 
     /// Exact 100% lossless DDTree verification (greedy exact match OR proven TVD=0 max-coupling sampling!).
@@ -3386,11 +3407,16 @@ impl GlimmerEngine {
             let mut exact = ExactVerifier::new(params, token_counts, guards, logit_bias, &tok_arc);
             let (mut path, mut emitted) = (Vec::new(), Vec::new());
             let mut next = Some(0usize);
+            let tracing = self.trace.is_some();
             while let Some(cur) = next {
                 let r = row_off + cur;
                 self.fetch_logits_m16_rows(r, 1)?;
                 let row = &mut self.host_logits_m16_mut()[r * vocab..(r + 1) * vocab];
+                let before = tracing.then(|| (exact.guards.clone(), exact.drawn_from(row)));
                 let (tid, child) = exact.tree_step(row, tree, cur, rng_state);
+                if let Some((guards, dist)) = before {
+                    self.note(r, tid, dist, false, guards.as_ref(), params);
+                }
                 path.push(cur);
                 emitted.push(tid);
                 next = child;
@@ -3411,8 +3437,10 @@ impl GlimmerEngine {
                 let tid = self.best_legal(self.host_top64_ids[r * 64], r, guard.as_ref())?;
                 (tid, tree.nodes[cur].children.iter().copied().find(|&c| tree.nodes[c].token == tid))
             } else {
-                let dist = self.row_dist(r, params, guard.as_ref())?;
-                verify_tree_step_stochastic(&dist, tree, cur, params.race(), rng_state)
+                let (dist, by_shortlist) = self.row_dist(r, params, guard.as_ref())?;
+                let chosen = verify_tree_step_stochastic(&dist, tree, cur, params.race(), rng_state);
+                self.note(r, chosen.0, dist, by_shortlist, guard.as_ref(), params);
+                chosen
             };
             emitted.push(tid);
             if let Some(gd) = &mut guard {
@@ -3441,11 +3469,16 @@ impl GlimmerEngine {
         if !use_gpu_top64 {
             let tok_arc = Arc::clone(&self.tokenizer);
             let mut exact = ExactVerifier::new(params, token_counts, guards, logit_bias, &tok_arc);
+            let tracing = self.trace.is_some();
             for i in 0..m {
                 let r = row_off + i;
                 self.fetch_logits_m16_rows(r, 1)?;
                 let row = &mut self.host_logits_m16_mut()[r * vocab..(r + 1) * vocab];
+                let before = tracing.then(|| (exact.guards.clone(), exact.drawn_from(row)));
                 let (tid, accepted) = exact.sequence_step(row, proposals.get(i), rng_state);
+                if let Some((guards, dist)) = before {
+                    self.note(r, tid, dist, false, guards.as_ref(), params);
+                }
                 if !accepted {
                     return Ok((i, tid));
                 }
@@ -3460,8 +3493,10 @@ impl GlimmerEngine {
                 let tid = self.best_legal(self.host_top64_ids[r * 64], r, guard.as_ref())?;
                 (tid, proposals.get(i).is_some_and(|p| p.token == tid))
             } else {
-                let dist = self.row_dist(r, params, guard.as_ref())?;
-                verify_proposal(&dist, proposals.get(i), params.race(), i, rng_state)
+                let (dist, by_shortlist) = self.row_dist(r, params, guard.as_ref())?;
+                let chosen = verify_proposal(&dist, proposals.get(i), params.race(), i, rng_state);
+                self.note(r, chosen.0, dist, by_shortlist, guard.as_ref(), params);
+                chosen
             };
             if !accepted { return Ok((i, tid)); }
             if let Some(gd) = &mut guard { gd.commit_token(tid, &self.tokenizer); }
@@ -3773,13 +3808,18 @@ impl GlimmerEngine {
             if need_full {
                 self.fetch_logits_m16_rows(i, 1)?;
                 let tok_arc = Arc::clone(&self.tokenizer);
+                let tracing = self.trace.is_some();
                 let row = &mut self.host_logits_m16_mut()[i * vocab..(i + 1) * vocab];
+                let before = tracing.then(|| ExactVerifier::new(p, counts, gd, lb, &tok_arc).drawn_from(row));
                 let tok = sample_host_logits_row(row, p, &mut rng_states[i], counts, gd, lb, &tok_arc);
                 let lp = if p.want_logprobs {
                     Some(compute_token_logprob(row, tok, p.top_logprobs, &tok_arc))
                 } else {
                     None
                 };
+                if let Some(dist) = before {
+                    self.note(i, tok, dist, false, gd, p);
+                }
                 out.push((tok, lp));
                 continue;
             }
@@ -3787,7 +3827,10 @@ impl GlimmerEngine {
             let tok = if p.temperature <= 0.0 {
                 self.best_legal(self.host_top64_ids[i * 64], i, gd)?
             } else {
-                p.draw(&self.row_dist(i, p, gd)?, &mut rng_states[i])
+                let (dist, by_shortlist) = self.row_dist(i, p, gd)?;
+                let tok = p.draw(&dist, &mut rng_states[i]);
+                self.note(i, tok, dist, by_shortlist, gd, p);
+                tok
             };
             out.push((tok, None));
         }
@@ -3942,7 +3985,7 @@ impl GlimmerEngine {
                 if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                     break;
                 }
-                let params = &SampleParams { ze_position: params.ze_position.map(|_| generated.len()), ..*params };
+                let params = &params.after(generated.len());
                 let pos = self.kv.seq_len();
                 let room_ctx = self.kv.max_ctx.saturating_sub(pos + 1);
                 let room_gen = params.max_tokens - generated.len() - 1;
@@ -4091,7 +4134,7 @@ impl GlimmerEngine {
             }
         } else {
             while generated.len() < params.max_tokens {
-                let params = &SampleParams { ze_position: params.ze_position.map(|_| generated.len()), ..*params };
+                let params = &params.after(generated.len());
                 if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                     break;
                 }
@@ -4555,13 +4598,13 @@ fn compute_token_logprob(
             if top.len() < k || v > min_v {
                 top.push((i as u32, v));
                 if top.len() > k * 2 {
-                    top.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+                    top.sort_unstable_by(cmp_logit_desc_id_asc);
                     top.truncate(k);
                     min_v = top.last().unwrap().1;
                 }
             }
         }
-        top.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+        top.sort_unstable_by(cmp_logit_desc_id_asc);
         top.truncate(k);
         top_logprobs.reserve(top.len());
         for (id, v) in top {
@@ -4590,9 +4633,11 @@ fn compute_token_logprob(
     }
 }
 
+/// Best score first, and the smaller ID first among equal scores, like the ranking kernels (`df_better`).
+/// To them -0 and +0 are equal; adding +0 makes them the same number.
 #[inline]
 fn cmp_logit_desc_id_asc(a: &(u32, f32), b: &(u32, f32)) -> std::cmp::Ordering {
-    b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+    (b.1 + 0.0).total_cmp(&(a.1 + 0.0)).then_with(|| a.0.cmp(&b.0))
 }
 
 #[inline]
@@ -4813,6 +4858,11 @@ impl<'a> ExactVerifier<'a> {
         }
     }
 
+    /// For checks: what the next token will be drawn from, or nothing if the best one is taken.
+    fn drawn_from(&self, row: &[f32]) -> Vec<(u32, f32)> {
+        if self.params.temperature <= 0.0 { Vec::new() } else { self.distribution(row) }
+    }
+
     fn distribution(&self, row: &[f32]) -> Vec<(u32, f32)> {
         let p = self.params;
         match self.limiting() {
@@ -4866,13 +4916,20 @@ fn verify_proposal(dist: &[(u32, f32)], proposal: Option<&crate::dflash::DraftPr
         return (id, proposal.is_some_and(|p| p.token == id));
     }
     let Some(prop) = proposal else { return (sample_from_dist(dist, rng), false) };
-    let p = dist.iter().find(|(id, _)| *id == prop.token).map_or(0.0, |(_, p)| *p);
-    let q = prop.q_prob(prop.token);
-    if q > 0.0 && xorshift64(rng) * f64::from(q) < f64::from(p) {
-        (prop.token, true)
-    } else {
-        (sample_residual_dist(dist, prop, rng), false)
+    // Rounded probabilities don't add up to exactly 1. Both samplers draw in proportion to their own sum,
+    // so accepting and rejecting have to use the same shares.
+    let p_sum: f64 = dist.iter().map(|&(_, p)| f64::from(p)).sum();
+    let q_sum: f64 = prop.q_probs.iter().map(|&q| f64::from(q)).sum();
+    let q_share = |id| if q_sum > 0.0 { f64::from(prop.q_prob(id)) / q_sum } else { 0.0 };
+    let p = dist.iter().find(|(id, _)| *id == prop.token).map_or(0.0, |&(_, p)| f64::from(p) / p_sum);
+    let q = q_share(prop.token);
+    if q > 0.0 && xorshift64(rng) * q < p {
+        return (prop.token, true);
     }
+    let missing: Vec<(u32, f64)> =
+        dist.iter().map(|&(id, p)| (id, f64::from(p) / p_sum - q_share(id))).filter(|&(_, w)| w > 0.0).collect();
+    let id = if missing.is_empty() { None } else { draw_weighted(missing.into_iter(), rng) };
+    (id.unwrap_or_else(|| sample_from_dist(dist, rng)), false)
 }
 
 fn apply_logit_bias_row(row: &mut [f32], bias: &HashMap<u32, f32>) {
@@ -4988,6 +5045,11 @@ fn xorshift64(state: &mut u64) -> f64 {
     (x >> 11) as f64 / ((1u64 << 53) as f64)
 }
 
+/// The distribution to draw from, given the scores of the best tokens, best first.
+///
+/// All sums are `f64`. With `top_k: 0` they run over 200,000 tokens, and most of those weigh less than an
+/// `f32` near 1 can resolve. Added up one at a time, they would vanish, and the best token would seem more
+/// likely than it is.
 fn build_target_dist_from_topk(
     ids: &[u32],
     vals: &[f32],
@@ -4999,54 +5061,27 @@ fn build_target_dist_from_topk(
     if ids.is_empty() {
         return vec![(0, 1.0)];
     }
-    let inv_t = 1.0 / temperature.max(1e-5);
-    let k = if top_k == 0 || top_k > ids.len() { ids.len() } else { top_k };
-    let max_l = vals[0];
-    let mut probs: Vec<(u32, f32)> = ids[..k]
-        .iter()
-        .zip(&vals[..k])
-        .map(|(&id, &l)| (id, ((l - max_l) * inv_t).exp()))
-        .collect();
-    let sum: f32 = probs.iter().map(|(_, p)| *p).sum();
-    if sum > 0.0 {
-        for (_, p) in &mut probs {
-            *p /= sum;
-        }
-    }
-    // Apply min_p relative threshold (p >= min_p * p_max) before top_p!
-    if min_p > 0.0 && probs.len() > 1 {
-        let thresh = probs[0].1 * min_p.clamp(0.0, 1.0);
-        let mut keep = 1usize;
-        while keep < probs.len() && probs[keep].1 >= thresh {
-            keep += 1;
-        }
-        probs.truncate(keep);
-        let mnorm: f32 = probs.iter().map(|(_, p)| *p).sum();
-        if mnorm > 0.0 {
-            for (_, p) in &mut probs {
-                *p /= mnorm;
-            }
-        }
+    let inv_t = 1.0 / f64::from(temperature.max(1e-5));
+    let best = f64::from(vals[0]);
+    let mut keep = if top_k == 0 { ids.len() } else { top_k.min(ids.len()) };
+    // Relative to the best token, which weighs 1.
+    let weights: Vec<f64> = vals[..keep].iter().map(|&v| ((f64::from(v) - best) * inv_t).exp()).collect();
+    if min_p > 0.0 {
+        let least = f64::from(min_p.min(1.0));
+        keep = weights.partition_point(|&w| w >= least).max(1);
     }
     if top_p < 1.0 {
-        let mut cum = 0.0f32;
-        let mut cutoff = probs.len();
-        for (i, (_, p)) in probs.iter().enumerate() {
-            cum += *p;
-            if cum >= top_p {
-                cutoff = i + 1;
-                break;
-            }
-        }
-        probs.truncate(cutoff);
-        let norm: f32 = probs.iter().map(|(_, p)| *p).sum();
-        if norm > 0.0 {
-            for (_, p) in &mut probs {
-                *p /= norm;
-            }
-        }
+        // Of what min_p has left.
+        let enough = f64::from(top_p) * weights[..keep].iter().sum::<f64>();
+        let mut sum = 0.0;
+        let reached = |w: &f64| {
+            sum += w;
+            sum >= enough
+        };
+        keep = weights[..keep].iter().position(reached).map_or(keep, |last| last + 1);
     }
-    probs
+    let sum: f64 = weights[..keep].iter().sum();
+    ids.iter().zip(&weights[..keep]).map(|(&id, w)| (id, (w / sum) as f32)).collect()
 }
 
 fn build_target_dist(logits: &[f32], temperature: f32, top_k: usize, min_p: f32, top_p: f32) -> Vec<(u32, f32)> {
@@ -5082,30 +5117,20 @@ fn build_target_dist(logits: &[f32], temperature: f32, top_k: usize, min_p: f32,
     build_target_dist_from_topk(&ids, &vals, temperature, ids.len(), min_p, top_p)
 }
 
-fn sample_from_dist(probs: &[(u32, f32)], rng_state: &mut u64) -> u32 {
-    let sum: f64 = probs.iter().map(|&(_, p)| f64::from(p)).sum();
-    let mut r = xorshift64(rng_state) * sum;
-    let mut last = probs[0].0;
-    for &(id, p) in probs {
-        if p <= 0.0 { continue; }
-        r -= f64::from(p);
-        last = id;
-        if r < 0.0 { break; }
+/// Draw from weights that need not add up to 1. `None` if none of them is positive.
+fn draw_weighted(weights: impl Iterator<Item = (u32, f64)> + Clone, rng_state: &mut u64) -> Option<u32> {
+    let mut left = xorshift64(rng_state) * weights.clone().map(|(_, w)| w).sum::<f64>();
+    let mut last = None;
+    for (id, w) in weights.filter(|&(_, w)| w > 0.0) {
+        last = Some(id);
+        left -= w;
+        if left < 0.0 { break; }
     }
     last
 }
 
-fn sample_residual_dist(
-    p_dist: &[(u32, f32)],
-    prop: &crate::dflash::DraftProposal,
-    rng_state: &mut u64,
-) -> u32 {
-    let mut res: Vec<(u32, f32)> = Vec::with_capacity(p_dist.len());
-    for &(id, p) in p_dist {
-        let diff = p - prop.q_prob(id);
-        if diff > 0.0 { res.push((id, diff)); }
-    }
-    sample_from_dist(if res.is_empty() { p_dist } else { &res }, rng_state)
+fn sample_from_dist(probs: &[(u32, f32)], rng_state: &mut u64) -> u32 {
+    draw_weighted(probs.iter().map(|&(id, p)| (id, f64::from(p))), rng_state).unwrap_or(probs[0].0)
 }
 
 fn unrestricted_draw_enabled() -> bool {
@@ -5683,35 +5708,8 @@ mod tests {
         }
     }
 
-    /// The definition of constrained sampling, written without any of the engine's shortcuts: forbidden
-    /// tokens do not exist, and only then come top-k, min-p and top-p.
     fn masked_reference(row: &[f32], p: &SampleParams, allowed: impl Fn(u32) -> bool) -> HashMap<u32, f64> {
-        let mut all: Vec<(u32, f64)> = (0u32..).zip(row).filter(|(id, _)| allowed(*id)).map(|(i, &v)| (i, v.into())).collect();
-        if (1..all.len()).contains(&p.top_k) {
-            // Only for speed: whatever scores below the k best can't be one of them.
-            let kth = { let mut v = all.clone(); v.select_nth_unstable_by(p.top_k - 1, |a, b| b.1.total_cmp(&a.1)).1.1 };
-            all.retain(|x| x.1 >= kth);
-        }
-        all.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-        all.truncate(if p.top_k == 0 { usize::MAX } else { p.top_k });
-        let normalize = |d: &mut Vec<(u32, f64)>| {
-            let sum: f64 = d.iter().map(|x| x.1).sum();
-            d.iter_mut().for_each(|x| x.1 /= sum);
-        };
-        let best = all[0].1;
-        all.iter_mut().for_each(|x| x.1 = ((x.1 - best) / f64::from(p.temperature)).exp());
-        normalize(&mut all);
-        let least = all[0].1 * f64::from(p.min_p);
-        all.retain(|x| x.1 >= least);
-        normalize(&mut all);
-        let mut before = 0.0;
-        all.retain(|x| {
-            let keep = p.top_p >= 1.0 || before < f64::from(p.top_p);
-            before += x.1;
-            keep
-        });
-        normalize(&mut all);
-        all.into_iter().collect()
+        decision_check::definition(row, p, allowed).into_iter().collect()
     }
 
     fn assert_same_dist(got: &[(u32, f32)], want: &HashMap<u32, f64>, what: &str) {
@@ -5785,6 +5783,141 @@ mod tests {
             assert!(best.contains_key(&sample_host_logits_row(&mut row, &greedy, &mut 1, &empty, Some(&gd), None, &tok)));
         }
         assert!(fallbacks > 0, "k = 63 and 64 must sometimes need the complete row");
+    }
+
+    /// 200,005 unlikely tokens weigh 4e-8 each. An `f32` sum that already holds the likely ones can't
+    /// resolve that, but together they have 0.8% of the probability.
+    #[test]
+    fn the_long_tail_keeps_its_probability() {
+        let tok = GlimmerTokenizer::from_test_vocab(&[b"a", b"b", b" to=self"]);
+        let gd = owing(true, &tok, 2);
+        let mut row = vec![-17.0f32; EOT_ID as usize + 1];
+        (row[0], row[EOS_ID as usize], row[EOT_ID as usize]) = (0.0, 1.0, 0.01);
+        let empty = HashMap::new();
+        let mass = |d: &[(u32, f32)]| d.iter().map(|x| f64::from(x.1)).sum::<f64>();
+        for b in [-17.0f32, -2.25, -0.5] {
+            row[1] = b;
+            for (min_p, top_p) in [(0.0, 1.0), (0.0, 0.9), (0.0, 0.995), (1e-9, 0.9), (0.05, 0.95)] {
+                for temperature in [1.0, 0.8, 1.3] {
+                    let p = SampleParams { temperature, top_k: 0, min_p, top_p, ..Default::default() };
+                    for guards in [None, Some(&gd)] {
+                        let what = format!("b {b}, min_p {min_p}, top_p {top_p}, T {temperature}, guard {}", guards.is_some());
+                        let got = ExactVerifier::new(&p, &empty, guards, None, &tok).distribution(&row);
+                        let want = decision_check::definition(&row, &p, |id| guards.is_none() || (id != EOS_ID && id != EOT_ID));
+                        assert_eq!(decision_check::difference(&got, &want), None, "{what}");
+                        assert!((mass(&got) - 1.0).abs() < 1e-6, "{what}: the probabilities add up to {}", mass(&got));
+                    }
+                }
+            }
+        }
+        // Worked out by hand: the first token has 89.79%, so 90% takes the second one as well.
+        row[1] = -2.25;
+        let p = SampleParams { temperature: 1.0, top_k: 0, top_p: 0.9, ..Default::default() };
+        let nucleus = target_dist_guarded(&row, &p, &gd, &tok);
+        assert!(nucleus.len() == 2 && nucleus[1].0 == 1 && (nucleus[1].1 - 0.095_349_46).abs() < 1e-7, "{:?}", &nucleus[..1]);
+
+        // A draft that is certain of token 0 may be accepted with that token's probability only, and what is
+        // drawn after a rejection is another token.
+        row[1] = -17.0;
+        let dist = target_dist_guarded(&row, &SampleParams { top_p: 1.0, ..p }, &gd, &tok);
+        let expected = 1.0 / (1.0 + 200_006.0 * (-17.0f64).exp());
+        assert!((f64::from(dist[0].1) - expected).abs() < 1e-7, "{} instead of {expected}", dist[0].1);
+        let mut q_probs = [0.0; 16];
+        q_probs[0] = 1.0;
+        let sure = DraftProposal { token: 0, cand_ids: [0; 16], q_probs };
+        let seeds = |range: std::ops::Range<f64>| {
+            (1..).map(init_rng_state).filter(move |s| range.contains(&xorshift64(&mut s.clone()))).take(5)
+        };
+        for mut rng in seeds(0.0..expected - 1e-4) {
+            assert_eq!(verify_proposal(&dist, Some(&sure), None, 0, &mut rng), (0, true));
+        }
+        for mut rng in seeds(expected + 1e-4..1.0) {
+            let (id, accepted) = verify_proposal(&dist, Some(&sure), None, 0, &mut rng);
+            assert!(!accepted && id != 0 && id != EOS_ID && id != EOT_ID, "{id}, accepted: {accepted}");
+        }
+    }
+
+    /// The ranking kernels compare numbers, so -0 and +0 tie and the smaller ID wins. The complete row has to
+    /// give the same order, or the answer would depend on which of the two decides.
+    #[test]
+    fn signed_zeros_tie_like_on_the_gpu() {
+        let mut pieces: Vec<Vec<u8>> = (0..150u32).map(|i| format!("w{i}").into_bytes()).collect();
+        pieces.push(b" to=self".to_vec());
+        let tok = GlimmerTokenizer::from_test_vocab(&pieces.iter().map(Vec::as_slice).collect::<Vec<_>>());
+        let gd = owing(true, &tok, 150);
+        for (even, odd) in [(-0.0f32, 0.0f32), (0.0, -0.0)] {
+            // 100 equal scores, so that the last place of every top-k is a tie as well.
+            let mut row = vec![-9.0f32; EOT_ID as usize + 1];
+            for id in 20..120 { row[id] = if id % 2 == 0 { even } else { odd }; }
+            row[EOS_ID as usize] = 3.0;
+            // What `df_better` makes of it.
+            let mut ids: Vec<u32> = (0..row.len() as u32).collect();
+            ids.sort_by(|&a, &b| {
+                let (x, y) = (row[a as usize], row[b as usize]);
+                if x > y || (x == y && a < b) { std::cmp::Ordering::Less } else { std::cmp::Ordering::Greater }
+            });
+            ids.truncate(64);
+            assert_eq!(ids[..3], [EOS_ID, 20, 21]);
+            let vals: Vec<f32> = ids.iter().map(|&id| row[id as usize]).collect();
+            for top_k in [1, 2, 20, 63, 64] {
+                let p = SampleParams { temperature: 1.0, top_k, top_p: 1.0, ..Default::default() };
+                for guards in [None, Some(&gd)] {
+                    let complete = ExactVerifier::new(&p, &HashMap::new(), guards, None, &tok).distribution(&row);
+                    let first = if guards.is_some() { 20 } else { EOS_ID };
+                    assert_eq!((complete[0].0, complete.len()), (first, top_k));
+                    match dist_from_top64(&ids, &vals, &p, guards, &tok) {
+                        Some(short) => assert_eq!(short, complete, "k {top_k}"),
+                        None => assert!(guards.is_some() && top_k == 64, "one of the 64 is forbidden"),
+                    }
+                }
+            }
+            assert_eq!(pick_best_guarded_token(&row, &gd, &tok), 20);
+        }
+    }
+
+    /// Zero Entropy draws output number n of a request from the same numbers however it is produced: in one
+    /// step or many, and whatever the drafter proposed. That holds from any starting position.
+    #[test]
+    fn positions_count_on_from_where_the_request_starts() {
+        let tok = GlimmerTokenizer::from_test_vocab(&[b"a", b"b", b" to=self"]);
+        let gd = owing(true, &tok, 2);
+        let mut row = vec![-20.0f32; EOT_ID as usize + 1];
+        (row[EOT_ID as usize], row[0], row[1]) = (10.0, 0.0, 0.0);
+        let empty = HashMap::new();
+        let mut rng = 9;
+        for first in [0, 4, 1000] {
+            for seed in [1, 3, 8] {
+                let start = SampleParams { seed, ze_position: Some(first), temperature: 1.0, top_k: 2, top_p: 1.0, ..Default::default() };
+                let alone: Vec<u32> = (0..40)
+                    .map(|n| {
+                        let p = SampleParams { ze_position: Some(first + n), ..start };
+                        sample_host_logits_row(&mut row.clone(), &p, &mut rng, &empty, Some(&gd), None, &tok)
+                    })
+                    .collect();
+                // The loop of `generate`: a token from the prompt, then steps that count on from there.
+                let mut generated = vec![sample_host_logits_row(&mut row.clone(), &start, &mut rng, &empty, Some(&gd), None, &tok)];
+                let mut rejections = 0;
+                while generated.len() < alone.len() {
+                    let p = start.after(generated.len());
+                    let mut v = ExactVerifier::new(&p, &empty, Some(&gd), None, &tok);
+                    // Every draft has a mistake in it, each time at another depth.
+                    let wrong = generated.len() % 5;
+                    for depth in 0..6 {
+                        let Some(&next) = alone.get(generated.len()) else { break };
+                        let token = if depth == wrong { 1 - next } else { next };
+                        let draft = DraftProposal { token, cand_ids: [token; 16], q_probs: [1.0; 16] };
+                        let (id, accepted) = v.sequence_step(&mut row.clone(), Some(&draft), &mut rng);
+                        generated.push(id);
+                        rejections += usize::from(!accepted);
+                        if !accepted { break; }
+                    }
+                }
+                assert_eq!(generated, alone, "seed {seed}, from position {first}");
+                assert!(rejections > 5);
+            }
+        }
+        assert_eq!(rng, 9, "the race has its own numbers");
+        assert_eq!(SampleParams::default().after(7).ze_position, None);
     }
 
     /// The GPU's 64 best tokens may only decide a constrained row if the complete scores would give the

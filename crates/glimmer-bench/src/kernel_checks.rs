@@ -71,6 +71,14 @@ fn score_rows(rng: &mut Rng) -> Vec<(&'static str, Vec<f32>)> {
         row[5 + i * 256] = 12.0;
     }
     rows.push(("one lane", row));
+    // Zeros of both signs are equal numbers. More of them than fit, with either sign first.
+    for flip in [0, 1] {
+        let mut row = noise(rng, 100);
+        for i in 0..100 {
+            row[7 + i * 1999] = if i % 2 == flip { 0.0 } else { -0.0 };
+        }
+        rows.push(("signed zeros", row));
+    }
     while rows.len() < 16 {
         let steps = [30, 400, 100_000][rows.len() % 3];
         rows.push(("random", noise(rng, steps)));
@@ -117,7 +125,9 @@ fn ranking(stream: &CudaStream) -> Result<()> {
                     let got = read_u32(if k == 64 { &ids } else { &best }, batch * k, stream)?;
                     for (i, row) in after.chunks_exact(VOCAB).enumerate() {
                         let mut want: Vec<(u32, f32)> = (0u32..).zip(row).map(|(p, &s)| (order.id(p), s)).collect();
-                        let by_rank = |a: &(u32, f32), b: &(u32, f32)| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0));
+                        let by_rank = |a: &(u32, f32), b: &(u32, f32)| {
+                            b.1.partial_cmp(&a.1).expect("a score is not a number").then(a.0.cmp(&b.0))
+                        };
                         want.select_nth_unstable_by(k, by_rank);
                         want.truncate(k);
                         want.sort_unstable_by(by_rank);

@@ -1,3 +1,4 @@
+mod decisions;
 mod paged;
 
 use anyhow::{ensure, Result};
@@ -30,11 +31,15 @@ struct Args {
     #[arg(long, conflicts_with_all = ["paged_benchmark", "parity_suite", "no_dflash", "swa_q8"])]
     paged_parity: bool,
 
+    /// Write constrained replies with the real model, and check every token choice against the definition.
+    #[arg(long, conflicts_with_all = ["paged_parity", "paged_benchmark", "parity_suite", "no_dflash"])]
+    check_decisions: bool,
+
     /// Benchmark paged decode with warmup and JSONL measurements.
     #[arg(long, conflicts_with = "parity_suite")]
     paged_benchmark: bool,
 
-    /// 0 runs the parity matrix or a solo benchmark. Explicit options are 1, 2, 4, 16.
+    /// 0 runs the parity matrix or a solo benchmark. Explicit options are 1, 2, 3, 4, 16.
     #[arg(long, default_value_t = 0)]
     paged_batch: usize,
 
@@ -202,7 +207,7 @@ fn fmt_dflash(s: &glimmer_runtime::GenerationStats) -> String {
 
 fn main() -> Result<()> {
     let args = Args::parse();
-    let paged = args.paged_parity || args.paged_benchmark;
+    let paged = args.paged_parity || args.paged_benchmark || args.check_decisions;
     let opts = EngineOptions {
         max_batch: if paged { 16 } else { 1 },
         // With a gated sidecar this path never continues from a cache, which the parity suite has to check.
@@ -225,6 +230,7 @@ fn main() -> Result<()> {
     };
 
     let mut engine = GlimmerEngine::load(&args.model_dir, opts)?;
+    if args.check_decisions { return decisions::run(&mut engine, &args); }
     if paged { return paged::run(&mut engine, &args); }
 
     if args.parity_suite {

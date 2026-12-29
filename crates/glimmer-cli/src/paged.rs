@@ -50,7 +50,7 @@ fn prompts(e: &GlimmerEngine, args: &Args, b: usize, len: usize) -> Result<Vec<V
     Ok(prompts)
 }
 
-fn prefill(e: &mut GlimmerEngine, slot: usize, table: &[i32], prompt: &[u32], start: usize,
+pub(super) fn prefill(e: &mut GlimmerEngine, slot: usize, table: &[i32], prompt: &[u32], start: usize,
            logits: bool, taps: bool) -> Result<()> {
     if taps { e.dflash.as_mut().context("DFlash is missing")?.reset_slot(slot, start, &e.stream)?; }
     let mut pos = start;
@@ -139,7 +139,7 @@ fn execute(e: &mut GlimmerEngine, args: &Args, prompts: &[Vec<u32>], sample: Sam
             let offer = if draft { (room - 1).min(15) } else { 0 };
             offers.push(offer);
             pool.ensure_pages(&mut row.table, row.history.len() + 1 + offer)?;
-            if let Some(pos) = &mut row.params.ze_position { *pos = row.output.len(); }
+            row.params.ze_position = sample.after(row.output.len()).ze_position;
         }
         let tables: Vec<_> = slots.iter().map(|&i| rows[i].table.as_slice()).collect();
         let positions: Vec<_> = slots.iter().map(|&i| rows[i].history.len()).collect();
@@ -180,13 +180,13 @@ fn execute(e: &mut GlimmerEngine, args: &Args, prompts: &[Vec<u32>], sample: Sam
 }
 
 pub(super) fn run(e: &mut GlimmerEngine, args: &Args) -> Result<()> {
-    ensure!(matches!(args.paged_batch, 0 | 1 | 2 | 4 | 16), "batch must be 1, 2, 4 or 16");
+    ensure!(matches!(args.paged_batch, 0 | 1 | 2 | 3 | 4 | 16), "batch must be 1, 2, 3, 4 or 16");
     ensure!(args.max_tokens >= 2 && args.repeats >= 1, "set max-tokens >= 2 and repeats >= 1");
     ensure!(args.temperature.is_finite() && args.temperature >= 0.0 && args.top_p > 0.0 && args.top_p <= 1.0,
             "invalid temperature or top-p");
     let ze = zero_entropy::enabled();
     let batches = match args.paged_batch {
-        0 if args.paged_parity => vec![1, 2, 4, 16],
+        0 if args.paged_parity => vec![1, 2, 3, 4, 16],
         n => vec![n.max(1)],
     };
     for b in batches {
