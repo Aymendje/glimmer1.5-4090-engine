@@ -255,6 +255,11 @@ Short interactive requests, such as a voice assistant's, go ahead of long ones:
 - **Liveness & Graceful Shutdown**: `/health` returns `503` if the scheduler thread panics or stalls busy for `>120 s`. On SIGTERM, running replies get `6 s` to finish and saving the cache gets `20 s`, inside Compose's `stop_grace_period: 30s`. On a slow disk the most important part is saved first, and every finished file counts.
 - **Verification**: The Docker build runs every test. So does CI, on every push.
 
+### Upgrading from `v2.19.0`
+
+- **Seeds** have to fit into 64 bits, with or without a sign. Larger ones get HTTP 400. A negative seed other than -1 is the same as that seed plus 2^64.
+- **Temperature**: `0` always takes the best token. Every value above it is used as it is; before, anything below 0.00001 was raised to that.
+
 ### Upgrading from `v2.18.0`
 
 - **Saved cache**: old snapshots are ignored once, because the new ones carry checksums.

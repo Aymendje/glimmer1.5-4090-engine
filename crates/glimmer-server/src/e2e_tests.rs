@@ -278,6 +278,7 @@ async fn numbers_that_other_servers_accept_work_here_too() {
         ("", 20, None), (r#","top_k":-1"#, 0, None), (r#","top_k":0"#, 0, None), (r#","top_k":7"#, 7, None),
         (r#","seed":5"#, 20, Some(5)), (r#","seed":-2"#, 20, Some(-2i64 as u64)),
         (r#","seed":18446744073709551615"#, 20, Some(u64::MAX)),
+        (r#","seed":-9223372036854775808"#, 20, Some(1 << 63)),
     ] {
         let _open = post(extra).await;
         let job = within(extra, srv.jobs.recv()).await.unwrap();
@@ -292,7 +293,8 @@ async fn numbers_that_other_servers_accept_work_here_too() {
     }
     assert!(seeds[0] != seeds[1] && !seeds.contains(&u64::MAX), "{seeds:?}");
     // What can't be understood is refused in the format that OpenAI clients read.
-    for bad in [r#","top_k":-2"#, r#","top_k":"many""#, r#","seed":1.5"#, r#","top_logprobs":-1"#, r#","messages":3"#, ",,"] {
+    for bad in [r#","top_k":-2"#, r#","top_k":"many""#, r#","seed":1.5"#, r#","seed":18446744073709551616"#,
+        r#","seed":-9223372036854775809"#, r#","seed":1e30"#, r#","top_logprobs":-1"#, r#","messages":3"#, ",,"] {
         let text = within(bad, request(srv.addr, "POST", "/v1/chat/completions", "", &format!("{CHAT}{bad}}}"))).await;
         assert!(text.starts_with("HTTP/1.1 400") && text.contains("invalid_request_error"), "{bad}\n{text}");
     }

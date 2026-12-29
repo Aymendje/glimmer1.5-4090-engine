@@ -347,11 +347,12 @@ impl SchedulerCmd {
     }
 }
 
-/// Commands the scheduler has not handled yet. Pictures take long, so everything else overtakes them, and
-/// they wait while the fast lane is busy, though not forever.
+/// Commands the scheduler has not handled yet. Pictures take long, so everything else overtakes them. The
+/// ordinary ones also wait for the fast lane, but one of them gets its turn at least every `FAST_HOLD`.
 #[derive(Default)]
 struct Inbox {
     waiting: VecDeque<SchedulerCmd>,
+    /// Since when ordinary pictures have been waiting for a turn.
     held_since: Option<Instant>,
 }
 
@@ -362,19 +363,27 @@ impl Inbox {
         self.waiting.remove(at)
     }
 
-    /// The next picture to encode, unless it has to wait for the fast lane. Take one at a time and let the
-    /// running requests make a step in between.
+    /// The next picture to encode, if one may go now. Take one at a time and let the running requests make a
+    /// step in between.
     fn next_slow(&mut self, fast_lane_busy: bool, now: Instant) -> Option<SchedulerCmd> {
-        let own = self.waiting.iter().position(SchedulerCmd::is_fast_lane);
-        let hold = fast_lane_busy
-            && own.is_none()
-            && !self.waiting.is_empty()
-            && now.duration_since(*self.held_since.get_or_insert(now)) < FAST_HOLD;
-        if hold {
-            return None;
+        let fast = self.waiting.iter().position(SchedulerCmd::is_fast_lane);
+        let Some(ordinary) = self.waiting.iter().position(|c| !c.is_fast_lane()) else {
+            self.held_since = None;
+            return self.waiting.remove(fast?);
+        };
+        // Fast-lane pictures that keep coming must not start this wait anew.
+        let waited = now.saturating_duration_since(*self.held_since.get_or_insert(now));
+        if waited >= FAST_HOLD || (fast.is_none() && !fast_lane_busy) {
+            self.held_since = None;
+            return self.waiting.remove(ordinary);
         }
-        self.held_since = None;
-        self.waiting.remove(own.unwrap_or(0))
+        self.waiting.remove(fast?)
+    }
+
+    /// Requests that wait here for their pictures to be encoded.
+    fn requests(&self) -> usize {
+        let live = |c: &&SchedulerCmd| matches!(c, SchedulerCmd::Submit(job) if !job.cancel.load(Ordering::Relaxed));
+        self.waiting.iter().filter(live).count()
     }
 }
 
@@ -2478,7 +2487,7 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                     &engine,
                     false,
                     active_prefill.len() + active_decode.len(),
-                    pending.len(),
+                    pending.len() + inbox.requests(),
                     paused.len(),
                     pool.cached_radix_pages(),
                     d2d_swa_forks,
@@ -4003,6 +4012,51 @@ mod tests {
         req.cancel.store(true, Ordering::Relaxed);
         assert_eq!(id(inbox.next_quick()), Some(4));
         assert_eq!(id(inbox.next_slow(false, now)), None);
+    }
+
+    #[test]
+    fn an_ordinary_picture_gets_its_turn_whatever_the_fast_lane_does() {
+        let start = Instant::now();
+        // The seeds of the pictures handled within ten seconds, 20 chances a second. A fast-lane picture (from
+        // 100 on) arrives every `every` chances.
+        let handled = |every: u64, busy: bool| {
+            let mut inbox = Inbox::default();
+            inbox.waiting.extend([picture(1, 0), picture(2, 0), picture(3, 0)]);
+            let mut out = Vec::new();
+            for chance in 0..200u64 {
+                if chance % every == 0 { inbox.waiting.push_back(picture(100 + chance, 1)); }
+                let now = start + Duration::from_millis(50 * chance);
+                if let Some(SchedulerCmd::Submit(job)) = inbox.next_slow(busy, now) { out.push((job.params.seed, now - start)); }
+            }
+            out
+        };
+        for (every, busy) in [(1, true), (1, false), (7, true), (40, true), (1000, true)] {
+            let out = handled(every, busy);
+            let ordinary: Vec<_> = out.iter().filter(|x| x.0 < 100).collect();
+            assert_eq!(ordinary.iter().map(|x| x.0).collect::<Vec<_>>(), [1, 2, 3], "in order, every {every}");
+            for (n, (_, at)) in ordinary.iter().enumerate() {
+                assert!(*at <= (FAST_HOLD + Duration::from_millis(50)) * (n as u32 + 1), "every {every}: {ordinary:?}");
+            }
+            let fast: Vec<_> = out.iter().map(|x| x.0).filter(|&s| s >= 100).collect();
+            assert!(fast.is_sorted() && fast.len() + 4 >= 200usize.div_ceil(every as usize), "every {every}: {}", fast.len());
+        }
+        let alone = handled(1000, false);
+        assert!(alone.iter().take(4).all(|x| x.1 <= Duration::from_millis(150)), "nothing to wait for: {alone:?}");
+
+        // The oldest one gives up: the next takes its place, and its wait.
+        let mut inbox = Inbox::default();
+        inbox.waiting.extend([picture(1, 0), picture(2, 0)]);
+        assert!(inbox.next_slow(true, start).is_none());
+        assert_eq!(inbox.requests(), 2);
+        let SchedulerCmd::Submit(oldest) = &inbox.waiting[0] else { panic!() };
+        oldest.cancel.store(true, Ordering::Relaxed);
+        assert_eq!(inbox.requests(), 1, "nobody waits for a cancelled one");
+        assert!(inbox.next_quick().is_some());
+        let Some(SchedulerCmd::Submit(job)) = inbox.next_slow(true, start + FAST_HOLD) else { panic!() };
+        assert_eq!(job.params.seed, 2);
+        let (ack, _rx) = oneshot::channel();
+        inbox.waiting.push_back(SchedulerCmd::Shutdown(ack));
+        assert_eq!(inbox.requests(), 0);
     }
 
     #[test]

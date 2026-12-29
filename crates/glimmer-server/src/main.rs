@@ -272,7 +272,7 @@ struct ChatCompletionRequest {
     stream: bool,
     #[serde(default)]
     stream_options: Option<StreamOptions>,
-    /// Any whole number. -1 means a random seed, like leaving it out.
+    /// A whole number of 64 bits, with or without a sign. -1 means a random seed, like leaving it out.
     #[serde(default)]
     seed: Option<i128>,
     #[serde(default)]
@@ -853,6 +853,9 @@ async fn chat_completions(
     if req.top_k.is_some_and(|k| k < -1) {
         return openai_error_response(StatusCode::BAD_REQUEST, "invalid_request_error", "invalid top_k: use 0 or -1 for no limit");
     }
+    if req.seed.is_some_and(|seed| !(i128::from(i64::MIN)..=i128::from(u64::MAX)).contains(&seed)) {
+        return openai_error_response(StatusCode::BAD_REQUEST, "invalid_request_error", "invalid seed: it must fit into 64 bits");
+    }
     if let Some(n) = req.n {
         if n == 0 || n > 1 {
             return openai_error_response(
@@ -937,7 +940,7 @@ async fn chat_completions(
         seed: req
             .seed
             .filter(|&seed| seed != -1)
-            .map(|seed| seed as u64)
+            .map(|seed| seed as u64) // a negative one keeps its 64 bits
             .unwrap_or_else(|| created.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ seq),
         presence_penalty: req.presence_penalty.unwrap_or(0.0),
         frequency_penalty: req.frequency_penalty.unwrap_or(0.0),
