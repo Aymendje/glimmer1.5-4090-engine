@@ -220,9 +220,11 @@ pub(super) fn run(e: &mut GlimmerEngine, args: &Args) -> Result<()> {
             "invalid temperature or top-p");
     let ze = zero_entropy::enabled();
     let batches = match args.paged_batch {
-        0 if args.paged_parity => vec![1, 2, 3, 4, 8, 16],
+        0 if args.paged_parity => vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 16],
         n => vec![n.max(1)],
     };
+    // Every case runs, also after a difference.
+    let (mut cases, mut differ) = (0, Vec::new());
     for b in batches {
         let lengths = if args.paged_prompt_tokens > 0 || !args.paged_parity {
             vec![args.paged_prompt_tokens]
@@ -247,7 +249,8 @@ pub(super) fn run(e: &mut GlimmerEngine, args: &Args) -> Result<()> {
                         temperature: if args.temperature > 0.0 { args.temperature } else { 0.6 }, ..params
                     });
                 }
-                for mode in modes {
+                'mode: for mode in modes {
+                    cases += 1;
                     let plain = execute(e, args, &prompts, mode, Mode::Plain, false)?;
                     let test = execute(e, args, &prompts, mode, Mode::Production, false)?;
                     ensure!(b > MAX_DFLASH_SLOTS || test.verify_rows > 0, "all rows stopped before verification");
@@ -257,8 +260,10 @@ pub(super) fn run(e: &mut GlimmerEngine, args: &Args) -> Result<()> {
                             let mut run = |how| Ok::<_, anyhow::Error>(execute(e, args, &prompts, mode, how, true)?.outputs.swap_remove(i));
                             let (plain, test, control) = (run(Mode::Plain)?, run(Mode::Production)?, run(Mode::NoDrafts)?);
                             let again = parting(&plain, &test, ["plain", "candidate"], Some(("Candidate without drafts", &control)));
-                            anyhow::bail!("paged parity failed B={b} length={len} T={} slot={i} token={pos} plain={:?} candidate={:?}\nOnce more: {}",
+                            println!("DIFFERENT B={b} prompt={len} T={} slot={i} token={pos} plain={:?} candidate={:?}\n  Once more: {}",
                                 mode.temperature, a.tokens.get(pos), c.tokens.get(pos), again.as_deref().unwrap_or("no difference"));
+                            differ.push(format!("B={b} prompt={len} T={}", mode.temperature));
+                            continue 'mode;
                         }
                     }
                     println!("PASS B={b} prompt={len} T={} prefix={} verification_rows={} steps={}",
@@ -285,5 +290,6 @@ pub(super) fn run(e: &mut GlimmerEngine, args: &Args) -> Result<()> {
             }
         }
     }
+    ensure!(differ.is_empty(), "paged parity failed in {} of {cases} cases: {}", differ.len(), differ.join(", "));
     Ok(())
 }
