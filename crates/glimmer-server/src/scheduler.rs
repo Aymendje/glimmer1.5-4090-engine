@@ -331,6 +331,53 @@ impl FastLane {
     }
 }
 
+impl SchedulerCmd {
+    /// Whether it keeps the GPU busy for a while, up to a second per picture.
+    fn is_slow(&self) -> bool {
+        match self {
+            Self::EncodeStreamFrame { reply, .. } => !reply.is_closed(),
+            Self::PdfPage { cancel, .. } => !cancel.load(Ordering::Relaxed),
+            Self::Submit(job) => !job.preprocessed_media.is_empty() && !job.cancel.load(Ordering::Relaxed),
+            _ => false,
+        }
+    }
+
+    fn is_fast_lane(&self) -> bool {
+        matches!(self, Self::Submit(job) if job.priority > 0)
+    }
+}
+
+/// Commands the scheduler has not handled yet. Pictures take long, so everything else overtakes them, and
+/// they wait while the fast lane is busy, though not forever.
+#[derive(Default)]
+struct Inbox {
+    waiting: VecDeque<SchedulerCmd>,
+    held_since: Option<Instant>,
+}
+
+impl Inbox {
+    /// The next command that takes no time worth mentioning.
+    fn next_quick(&mut self) -> Option<SchedulerCmd> {
+        let at = self.waiting.iter().position(|c| !c.is_slow())?;
+        self.waiting.remove(at)
+    }
+
+    /// The next picture to encode, unless it has to wait for the fast lane. Take one at a time and let the
+    /// running requests make a step in between.
+    fn next_slow(&mut self, fast_lane_busy: bool, now: Instant) -> Option<SchedulerCmd> {
+        let own = self.waiting.iter().position(SchedulerCmd::is_fast_lane);
+        let hold = fast_lane_busy
+            && own.is_none()
+            && !self.waiting.is_empty()
+            && now.duration_since(*self.held_since.get_or_insert(now)) < FAST_HOLD;
+        if hold {
+            return None;
+        }
+        self.held_since = None;
+        self.waiting.remove(own.unwrap_or(0))
+    }
+}
+
 /// Take a drafter ring. One is reserved for the fast lane, which may also use the others.
 fn take_ring(free: &mut VecDeque<usize>, fast: bool) -> Option<usize> {
     let reserved = free.iter().position(|&s| s == FAST_RING_SLOT);
@@ -1808,6 +1855,15 @@ fn next_admissible(pending: &VecDeque<PreparedJob>, prewarm: Option<&Prewarm>) -
     pending.iter().position(|j| !prewarm.is_some_and(|pw| pw.serves(j)))
 }
 
+/// Which of the running jobs `(priority, tokens)` to pause for a request of priority `below` that lacks room
+/// for `want` tokens (0 if it only lacks a slot): the lowest priority, then the smallest that makes room.
+fn preemption_victim(jobs: impl Iterator<Item = (u8, usize)>, below: u8, want: usize) -> Option<usize> {
+    jobs.enumerate()
+        .filter(|&(_, (prio, _))| prio < below)
+        .min_by_key(|&(_, (prio, tokens))| (prio, tokens < want, if tokens < want { usize::MAX - tokens } else { tokens }))
+        .map(|(i, _)| i)
+}
+
 /// Which running job to pause when the cache is full: the lowest priority, then the newest.
 fn page_victim(jobs: impl Iterator<Item = (u8, u64)>) -> usize {
     jobs.enumerate().min_by_key(|&(_, (prio, id))| (prio, std::cmp::Reverse(id))).map_or(0, |(i, _)| i)
@@ -1982,19 +2038,31 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                     SchedulerCmd::Shutdown(tx) => *shutdown_ack = Some(tx),
                 }
             };
-            let drain_cmds = |cmd_rx: &mut mpsc::UnboundedReceiver<SchedulerCmd>,
+            let mut inbox = Inbox::default();
+            // `fast_running`: whether fast-lane work is being read or written at the moment.
+            let drain_cmds = |inbox: &mut Inbox,
+                              fast_running: bool,
+                              cmd_rx: &mut mpsc::UnboundedReceiver<SchedulerCmd>,
                               eng: &mut GlimmerEngine,
                               pending: &mut VecDeque<PreparedJob>,
                               next_job_id: &mut u64,
                               shutdown_ack: &mut Option<oneshot::Sender<()>>| {
                 while let Ok(cmd) = cmd_rx.try_recv() {
-                    let expensive = match &cmd {
-                        SchedulerCmd::EncodeStreamFrame { .. } | SchedulerCmd::PdfPage { .. } => true,
-                        SchedulerCmd::Submit(job) => !job.preprocessed_media.is_empty(),
-                        _ => false,
-                    };
+                    inbox.waiting.push_back(cmd);
+                }
+                while let Some(cmd) = inbox.next_quick() {
                     handle_cmd(cmd, eng, pending, next_job_id, shutdown_ack);
-                    if expensive && shutdown_ack.is_none() { break; }
+                }
+                if shutdown_ack.is_some() {
+                    // These are only refused now, which is quick.
+                    for cmd in inbox.waiting.drain(..) {
+                        handle_cmd(cmd, eng, pending, next_job_id, shutdown_ack);
+                    }
+                    return;
+                }
+                let fast = fast_running || pending.iter().any(|j| j.req.priority > 0);
+                if let Some(cmd) = inbox.next_slow(fast, Instant::now()) {
+                    handle_cmd(cmd, eng, pending, next_job_id, shutdown_ack);
                 }
             };
 
@@ -2036,6 +2104,7 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
 
                 // 1. Block when completely idle until a command arrives
                 if pending.is_empty()
+                    && inbox.waiting.is_empty()
                     && active_prefill.is_empty()
                     && active_decode.is_empty()
                     && paused.is_empty()
@@ -2067,7 +2136,8 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                     heartbeat();
                     sched_state_bg.store(SCHED_STATE_BUSY, Ordering::Relaxed);
                     let Some(cmd) = recv_cmd else { break };
-                    handle_cmd(cmd, &mut engine, &mut pending, &mut next_job_id, &mut shutdown_ack);
+                    inbox.waiting.push_back(cmd);
+                    drain_cmds(&mut inbox, false, &mut cmd_rx, &mut engine, &mut pending, &mut next_job_id, &mut shutdown_ack);
                     // Brief 5 ms coalesce ONLY for normal-priority large prompts (>1024 tok)
                     // so parallel bursts land together without delaying the fast lane!
                     if engine.kv.max_batch > 1
@@ -2076,15 +2146,16 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                         std::thread::sleep(Duration::from_millis(5));
                     }
                 }
-                drain_cmds(&mut cmd_rx, &mut engine, &mut pending, &mut next_job_id, &mut shutdown_ack);
+                let fast_running = active_prefill.iter().chain(&active_decode).any(|j| j.req.priority > 0);
+                drain_cmds(&mut inbox, fast_running, &mut cmd_rx, &mut engine, &mut pending, &mut next_job_id, &mut shutdown_ack);
                 if shutdown_ack.is_some() {
                     continue;
                 }
 
                 // 2. #4 Priority Preemption via Pause-and-Offload (NOT discard!)
-                // If a high-priority request is waiting and all GPU SWA slots are full with lower-priority jobs,
-                // pause ONE victim job to DDR4 (2.1-3.9 ms!) so the high-priority job runs IMMEDIATELY!
-                while pool.free_swa_slot_count() == 0 {
+                // If a high-priority request is waiting and lower-priority jobs hold every GPU SWA slot, or the
+                // pages it needs, pause ONE victim job to DDR4 (2.1-3.9 ms!) so it runs IMMEDIATELY!
+                loop {
                     let Some(incoming) = next_admissible(&pending, prewarm.as_ref())
                         .map(|i| &pending[i])
                         .filter(|j| j.req.priority > 0)
@@ -2093,31 +2164,27 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                     };
                     let incoming_prio = incoming.req.priority;
                     let incoming_pages = incoming.prompt_tokens.len().div_ceil(PAGE_SIZE);
+                    // It has been tried, and nothing has been freed since.
+                    let lacks_pages = incoming.blocked_at.is_some_and(|free| pool.unpinned_page_count() <= free);
+                    if pool.free_swa_slot_count() > 0 && !lacks_pages {
+                        break;
+                    }
 
-                    // Pick lowest-priority victim from active_decode (smallest seq_len first), else active_prefill
-                    let victim_dec_idx = active_decode
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, j)| j.req.priority < incoming_prio)
-                        .min_by_key(|(_, j)| (j.req.priority, j.seq_len))
-                        .map(|(idx, _)| idx);
-                    let victim_opt = if let Some(idx) = victim_dec_idx {
+                    // Pick the victim from the running replies, else from the prompts being read
+                    let want = if lacks_pages { incoming_pages * PAGE_SIZE } else { 0 };
+                    let held = |j: &ActiveJob| (j.req.priority, j.block_table.len() * PAGE_SIZE);
+                    let victim_opt = if let Some(idx) = preemption_victim(active_decode.iter().map(held), incoming_prio, want) {
                         Some((active_decode.remove(idx), true))
                     } else {
-                        let pf_idx = active_prefill
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, j)| j.req.priority < incoming_prio)
-                            .min_by_key(|(_, j)| (j.req.priority, j.prefill_pos))
-                            .map(|(idx, _)| idx);
-                        pf_idx.and_then(|idx| active_prefill.remove(idx).map(|j| (j, false)))
+                        preemption_victim(active_prefill.iter().map(held), incoming_prio, want)
+                            .and_then(|idx| active_prefill.remove(idx).map(|j| (j, false)))
                     };
                     let Some((victim, was_decoding)) = victim_opt else {
                         break; // All active slots are already same or higher priority
                     };
 
                     // Keep victim's Global KV pages in VRAM unless incoming request needs the pages!
-                    let offload = !pool.can_alloc_pages(incoming_pages);
+                    let offload = lacks_pages || !pool.can_alloc_pages(incoming_pages);
                     match pause_job(
                         victim, was_decoding, offload, &mut engine, &mut pool, &mut free_dflash_slots, &mut paused,
                     ) {
@@ -2670,7 +2737,8 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                                 // Let the chunk almost finish, so that a request arriving now is behind this one
                                 // and not behind a queue of them.
                                 let _ = engine.wait_prefill_tail();
-                                drain_cmds(&mut cmd_rx, &mut engine, &mut pending, &mut next_job_id, &mut shutdown_ack);
+                                let fast_running = fast || active_prefill.iter().chain(&active_decode).any(|j| j.req.priority > 0);
+                                drain_cmds(&mut inbox, fast_running, &mut cmd_rx, &mut engine, &mut pending, &mut next_job_id, &mut shutdown_ack);
                                 let alone = active_decode.is_empty() && active_prefill.is_empty();
                                 let go_on = shutdown_ack.is_none()
                                     && !job.req.cancel.load(Ordering::Relaxed)
@@ -2700,7 +2768,8 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                     }
 
                     // Check if any high-priority job arrived while draining short prefills
-                    drain_cmds(&mut cmd_rx, &mut engine, &mut pending, &mut next_job_id, &mut shutdown_ack);
+                    let fast_running = active_prefill.iter().chain(&active_decode).any(|j| j.req.priority > 0);
+                    drain_cmds(&mut inbox, fast_running, &mut cmd_rx, &mut engine, &mut pending, &mut next_job_id, &mut shutdown_ack);
                     if shutdown_ack.is_some() || pending.front().is_some_and(|j| j.req.priority > 0) {
                         break;
                     }
@@ -3895,6 +3964,56 @@ mod tests {
 
     fn glimmer_cuda_buf() -> glimmer_runtime::PinnedHostBuf {
         glimmer_runtime::PinnedHostBuf::empty_for_test()
+    }
+
+    fn picture(id: u64, priority: u8) -> SchedulerCmd {
+        let mut req = queued(id, vec![], vec![]).req;
+        req.priority = priority;
+        req.params.seed = id;
+        req.preprocessed_media = vec![PreprocessedMedia::Pdf(vec![])];
+        SchedulerCmd::Submit(req)
+    }
+
+    #[test]
+    fn a_question_overtakes_waiting_pictures() {
+        let id = |c: Option<SchedulerCmd>| match c {
+            Some(SchedulerCmd::Submit(req)) => Some(req.params.seed),
+            Some(_) => panic!("only submissions here"),
+            None => None,
+        };
+        let text = |n: u64| {
+            let mut req = queued(n, vec![], vec![]).req;
+            req.params.seed = n;
+            SchedulerCmd::Submit(req)
+        };
+        let (mut inbox, now) = (Inbox::default(), Instant::now());
+        inbox.waiting.extend([picture(1, 0), picture(2, 0), text(3), picture(4, 0), text(5)]);
+        assert_eq!([id(inbox.next_quick()), id(inbox.next_quick()), id(inbox.next_quick())], [Some(3), Some(5), None]);
+        // While the fast lane is busy the pictures wait, but not for ever, and then one at a time.
+        assert_eq!(id(inbox.next_slow(true, now)), None);
+        assert_eq!(id(inbox.next_slow(true, now + FAST_HOLD / 2)), None);
+        assert_eq!(id(inbox.next_slow(true, now + FAST_HOLD)), Some(1));
+        assert_eq!(id(inbox.next_slow(true, now + FAST_HOLD)), None);
+        assert_eq!(id(inbox.next_slow(false, now + FAST_HOLD)), Some(2));
+        // The fast lane's own picture goes first and doesn't wait for itself.
+        inbox.waiting.push_back(picture(6, 1));
+        assert_eq!(id(inbox.next_slow(true, now)), Some(6));
+        // Giving up is quick: nothing is encoded for a client that has left.
+        let SchedulerCmd::Submit(req) = &inbox.waiting[0] else { panic!() };
+        req.cancel.store(true, Ordering::Relaxed);
+        assert_eq!(id(inbox.next_quick()), Some(4));
+        assert_eq!(id(inbox.next_slow(false, now)), None);
+    }
+
+    #[test]
+    fn a_question_pauses_the_right_job() {
+        let victim = |jobs: &[(u8, usize)], want| preemption_victim(jobs.iter().copied(), 1, want);
+        let jobs = [(0, 9000), (0, 500), (0, 3000), (1, 100)];
+        assert_eq!(victim(&jobs, 0), Some(1), "a slot: the smallest is copied fastest");
+        assert_eq!(victim(&jobs, 2000), Some(2), "pages: the smallest that has enough");
+        assert_eq!(victim(&jobs, 20_000), Some(0), "nobody has enough: the largest, then the next");
+        assert_eq!(victim(&[(1, 9000), (1, 1)], 0), None, "never one of the same priority");
+        assert_eq!(victim(&[], 0), None);
     }
 
     #[test]
