@@ -89,7 +89,11 @@ struct Generation {
 
 impl Generation {
     fn start(dir: &Path) -> Result<Self> {
-        let previous = current_generation(dir)?;
+        // A damaged pointer must not keep new sets from being saved. The next start removes what it left behind.
+        let previous = current_generation(dir).unwrap_or_else(|e| {
+            eprintln!("[glimmer-kv] Warning: replacing the damaged radix.current: {e:#}");
+            None
+        });
         let id = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos();
         let name = format!("radix-{id:032x}");
         let stage = dir.join(&name);
@@ -1449,6 +1453,27 @@ fn startup_removes_leftovers_but_nothing_else() {
     assert!(dir.join("notes.txt").exists() && dir.join("radix_ab.kvpaged").exists());
     let current = current_generation(&dir).unwrap().unwrap();
     assert_eq!(std::fs::read(current.join("radix_00.kvpaged")).unwrap(), b"ok");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_damaged_pointer_is_replaced_by_the_next_save() {
+    let dir = std::env::temp_dir().join(format!("glimmer-pointer-{}", std::process::id()));
+    for text in [format!("radix-{:032x}", 1), "radix-1\n".to_string(), String::new()] {
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        add_file(&mut Generation::start(&dir).unwrap(), "old").unwrap();
+        let old = current_generation(&dir).unwrap().unwrap();
+        std::fs::write(dir.join("radix.current"), &text).unwrap();
+        assert!(current_generation(&dir).is_err() && remove_leftovers(&dir).is_err(), "{text:?}");
+        assert!(old.exists(), "nothing is deleted while it is unclear which set counts");
+
+        add_file(&mut Generation::start(&dir).unwrap(), "new").unwrap();
+        let new = current_generation(&dir).unwrap().unwrap();
+        assert_eq!(std::fs::read(new.join("radix_00.kvpaged")).unwrap(), b"new");
+        remove_leftovers(&dir).unwrap();
+        assert!(!old.exists() && new.exists());
+    }
     std::fs::remove_dir_all(dir).unwrap();
 }
 

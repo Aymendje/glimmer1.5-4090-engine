@@ -301,7 +301,7 @@ fn main() -> Result<()> {
         );
 
         if engine.dflash.is_some() {
-            println!("\n=== [1b/4] Exact Lossless Parity Check: DFlash 2 vs Plain Decode (Code Generation) ===");
+            println!("\n=== [1b/4] DFlash 2 vs Plain Decode, Token by Token (Code Generation) ===");
             let code_msg = vec![user_message("Write a clean, idiomatic Rust function implementing binary search on a sorted slice of i32 with unit tests.")];
             engine.kv.clear_active();
             engine.opts.use_dflash = true;

@@ -7,9 +7,8 @@ use std::time::Instant;
 
 pub const PAGE_SIZE: usize = 64;
 
-/// Positions the sliding-window layers attend to, and the spare positions their ring holds on top.
+/// Positions the sliding-window layers attend to.
 const SWA_WINDOW: usize = 2048;
-const RING_SLACK: usize = 512;
 /// How many fast-lane prefixes are kept out of normal eviction, and how long each may be.
 const MAX_PROTECTED: usize = 4;
 const MAX_PROTECTED_PAGES: usize = 512;
@@ -237,11 +236,15 @@ impl SwaPrefixSnapshot {
         self.common_pages(prefix) == prefix.len() && self.covers(prefix.len())
     }
 
-    /// The drafter ring, if it still holds the window before position `at`.
-    fn drafter_ring(&self, at: usize) -> Option<&PinnedHostBuf> {
-        let intact = self.dflash_end <= at + RING_SLACK || self.dflash_end <= SWA_WINDOW + RING_SLACK;
-        self.dflash_pinned.as_ref().filter(|_| intact && self.dflash_end >= at)
+    /// The drafter ring, if it still holds the window before position `at`. It has `slack` more positions than that.
+    fn drafter_ring(&self, at: usize, slack: usize) -> Option<&PinnedHostBuf> {
+        self.dflash_pinned.as_ref().filter(|_| ring_covers(self.dflash_end, at, slack))
     }
+}
+
+/// Whether a ring that was filled up to `end` still has the whole window before `at`.
+fn ring_covers(end: usize, at: usize, slack: usize) -> bool {
+    end >= at && (end <= at + slack || end <= SWA_WINDOW + slack)
 }
 
 /// Entries kept in RAM: 97.5 MiB each, plus 50 MiB with the drafter's ring.
@@ -265,6 +268,8 @@ pub struct PagedKvPool {
     aging: usize,
     /// Page hashes of the fast lane's prefixes, oldest first. See `protect_prefix`.
     protected: VecDeque<Vec<u64>>,
+    /// Positions a ring holds on top of the window: 512, or `ubatch` if that is less.
+    pub ring_slack: usize,
 }
 
 impl PagedKvPool {
@@ -288,6 +293,7 @@ impl PagedKvPool {
             max_swa_snapshots: MAX_SWA_SNAPSHOTS,
             aging: 0,
             protected: VecDeque::new(),
+            ring_slack: 512,
         }
     }
 
@@ -739,7 +745,7 @@ impl PagedKvPool {
                         && s.page_hashes.get(n_p - 1) == Some(&end_h)
                         && s.earliest_valid_pos <= first_needed
                 })
-                .max_by_key(|(_, s)| (s.drafter_ring(p_len).is_some(), s.live_gpu_slot.is_some(), s.last_used))
+                .max_by_key(|(_, s)| (s.drafter_ring(p_len, self.ring_slack).is_some(), s.live_gpu_slot.is_some(), s.last_used))
                 .map(|(k, _)| *k)
             else {
                 continue;
@@ -797,7 +803,7 @@ impl PagedKvPool {
 
     /// The drafter's ring stored with `key`, if it can continue from position `at`.
     pub fn get_dflash_snapshot(&self, key: &(u64, usize), at: usize) -> Option<&PinnedHostBuf> {
-        self.swa_snapshots.get(key).and_then(|s| s.drafter_ring(at))
+        self.swa_snapshots.get(key).and_then(|s| s.drafter_ring(at, self.ring_slack))
     }
 
     /// Ensure `block_table` has enough allocated physical pages to cover `total_tokens` positions.
@@ -859,6 +865,21 @@ impl PagedKvPool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_small_ring_covers_less() {
+        for slack in [32usize, 128, 512] {
+            let ring = SWA_WINDOW + slack;
+            for at in [100usize, 2048, 5000] {
+                for end in at.saturating_sub(5)..at + 700 {
+                    // The oldest position that was not written over.
+                    let oldest = end.saturating_sub(ring);
+                    let covered = end >= at && oldest <= at.saturating_sub(SWA_WINDOW);
+                    assert_eq!(ring_covers(end, at, slack), covered, "at {at}, filled to {end}, slack {slack}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn compute_page_hashes_chains_deterministically() {

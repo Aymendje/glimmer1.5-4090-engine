@@ -5172,6 +5172,17 @@ fn build_target_dist_from_topk(
     if ids.is_empty() {
         return vec![(0, 1.0)];
     }
+    // Only a fault of the model or the GPU gives such scores. Nothing can be drawn by them, but they must not
+    // stop the server either. (Minus infinity is fine: it marks a forbidden token.)
+    let broken = |v: &f32| v.is_nan() || *v == f32::INFINITY;
+    if vals.iter().any(broken) {
+        eprintln!("[glimmer-runtime] Warning: {} of {} scores are not numbers", vals.iter().filter(|v| broken(v)).count(), vals.len());
+        let (ids, vals): (Vec<u32>, Vec<f32>) = ids.iter().zip(vals).filter(|(_, v)| !broken(v)).unzip();
+        return build_target_dist_from_topk(&ids, &vals, temperature, top_k, min_p, top_p);
+    }
+    if vals[0] == f32::NEG_INFINITY {
+        return vec![(ids[0], 1.0)];
+    }
     let best = f64::from(vals[0]);
     let mut keep = if top_k == 0 { ids.len() } else { top_k.min(ids.len()) };
     // Relative to the best token, which weighs 1.
@@ -5533,6 +5544,16 @@ mod tests {
         assert_eq!(argmax_smallest_idx(&logits), 5);
 
         let flat = vec![1.0f32; 100];
+        // Scores that are no numbers don't count, and never stop the server.
+        for bad in [f32::NAN, -f32::NAN, f32::INFINITY] {
+            for (top_k, top_p) in [(0, 0.9), (2, 1.0), (0, 1.0)] {
+                let dist = build_target_dist(&[1.0, bad, 1.0], 1.0, top_k, 0.0, top_p);
+                assert!(dist.iter().all(|x| x.0 != 1 && x.1.is_finite()) && !dist.is_empty(), "{bad}: {dist:?}");
+            }
+            assert_eq!(build_target_dist(&[bad; 3], 1.0, 0, 0.0, 0.9), [(0, 1.0)]);
+        }
+        assert_eq!(build_target_dist(&[f32::NEG_INFINITY, 2.0], 1.0, 0, 0.0, 0.9), [(1, 1.0)]);
+        assert_eq!(build_target_dist(&[f32::NEG_INFINITY; 2], 1.0, 0, 0.0, 0.9), [(0, 1.0)]);
         let dist = build_target_dist(&flat, 1.0, 0, 0.0, 1.0);
         assert_eq!(dist.len(), 100, "top_k == 0 must keep full vocabulary, not truncate at 64");
         assert_eq!(dist[0].0, 0);

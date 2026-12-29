@@ -363,12 +363,13 @@ fn extract_rgb_patches(
 const FFN_TILE: usize = 2048;
 
 /// The most GPU memory that encoding `rows` patches into `out` tokens holds at any moment. The rows count
-/// before pooling: a pair of video frames has four times as many as its tokens suggest.
-fn workspace_bytes(rows: usize, out: usize, d: usize, ff: usize, patch: usize, proj: usize) -> usize {
+/// before pooling: a pair of video frames has four times as many as its tokens suggest. `source` is the size of
+/// the original picture. Like the patches, it is freed before the first layer.
+fn workspace_bytes(rows: usize, out: usize, d: usize, ff: usize, patch: usize, proj: usize, source: usize) -> usize {
     let patch_dim = 3 * patch * patch;
     let half = 2 * (rows * d).max(rows.min(FFN_TILE) * ff).max(out * 6144).max(rows * patch_dim);
     let kept = 2 * rows * d * 4 + half + 9 * rows * 4; // two activations, their FP16 copy, index lists
-    let patches = rows * patch_dim * 4;
+    let patches = rows * patch_dim * 4 + source;
     let blocks = 4 * rows * d * 4 + rows.min(FFN_TILE) * ff * 4;
     let projector = out * (4 * d + 2 * 4096 + proj) * 4;
     kept + patches.max(blocks).max(projector)
@@ -685,8 +686,9 @@ impl GlimmerVisionEncoder {
             }
         }
 
-        let rgb_bytes = src_wh.map_or(0, |(w, h)| 2 * w * h * 3);
-        let need = workspace_bytes(n_tok_total, n_out_total, d, ff, self.patch_size, self.proj_dim) + rgb_bytes;
+        // The two frames of a pair are there one after the other.
+        let source = src_wh.map_or(0, |(w, h)| w * h * 3);
+        let need = workspace_bytes(n_tok_total, n_out_total, d, ff, self.patch_size, self.proj_dim, source);
         let free = free_gpu_memory()?;
         ensure!(
             need <= free,
@@ -743,6 +745,8 @@ impl GlimmerVisionEncoder {
             )?;
             self.upload_f16_tensor("v.patch_embd.weight", ws_wtmp, stream)?;
             rt_f16_linear_beta(stream, cublas, &d_patches, ws_wtmp, &d_x, &d_x16, n_tok_total as i32, p_dim as i32, d as i32, 0.0)?;
+            stream.sync()?;
+            drop(d_rgb);
             if self.has_patch_embd_1 {
                 if !std::ptr::eq(pairs[0].0.as_ptr(), pairs[0].1.as_ptr()) {
                     let d_rgb1 = GpuBuf::from_bytes(pairs[0].1, stream)?;
@@ -765,7 +769,6 @@ impl GlimmerVisionEncoder {
                 rt_f16_linear_beta(stream, cublas, &d_patches, ws_wtmp, &d_x, &d_x16, n_tok_total as i32, p_dim as i32, d as i32, 1.0)?;
             }
             stream.sync()?;
-            drop(d_rgb);
             drop(d_patches);
         } else {
             let mut patches_0 = Vec::with_capacity(n_tok_total * p_dim);
@@ -1088,6 +1091,7 @@ impl GlimmerVisionEncoder {
         bytes: Vec<u8>,
         max_pages: usize,
         dpi: u32,
+        cancel: Arc<AtomicBool>,
     ) -> std::sync::mpsc::Receiver<Result<PdfPageRaw>> {
         let (tx, rx) = std::sync::mpsc::sync_channel(2);
         std::thread::spawn(move || {
@@ -1104,7 +1108,8 @@ impl GlimmerVisionEncoder {
                 return;
             }
 
-            let quick = Limits::new(30, 16 * 1024 * 1024);
+            let limits = |secs, max_stdout| Limits { cancel: Some(&cancel), ..Limits::new(secs, max_stdout) };
+            let quick = limits(30, 16 * 1024 * 1024);
             let run = |cmd: &mut Command, limits: &Limits| {
                 run_tool(cmd, None, limits).ok().filter(|o| o.status.success()).map(|o| o.stdout)
             };
@@ -1138,8 +1143,12 @@ impl GlimmerVisionEncoder {
                     .args(["-f", "1", "-l", &n_pages.to_string(), "-layout"])
                     .arg(&pdf_path)
                     .arg("-"),
-                &Limits::new(60, 64 * 1024 * 1024),
+                &limits(60, 64 * 1024 * 1024),
             );
+            if cancel.load(Ordering::Relaxed) {
+                let _ = tx.send(Err(anyhow::anyhow!("request cancelled during PDF processing")));
+                return;
+            }
             let bulk_pages: Vec<String> = String::from_utf8_lossy(bulk.as_deref().unwrap_or_default())
                 .split('\x0c')
                 .map(|s| s.trim().to_string())
@@ -1195,7 +1204,7 @@ impl GlimmerVisionEncoder {
                         .args(["-f", &p_str, "-l", &p_str])
                         .arg(&pdf_path),
                     None,
-                    &Limits::new(60, MAX_PDF_PAGE_SIDE * MAX_PDF_PAGE_SIDE * 3 + 1024),
+                    &limits(60, MAX_PDF_PAGE_SIDE * MAX_PDF_PAGE_SIDE * 3 + 1024),
                 );
                 match out {
                     Ok(o) if o.status.success() && !o.stdout.is_empty() => match parse_ppm_p6(&o.stdout) {
@@ -1587,6 +1596,7 @@ fn stt_post_wav(
     stt_api_key: Option<&str>,
     stt_model: &str,
     stt_language: &str,
+    cancel: Option<&AtomicBool>,
 ) -> Result<String> {
     // Command lines are visible to every process on the machine, so the key goes through stdin.
     let config = match stt_api_key.filter(|k| !k.is_empty()) {
@@ -1603,7 +1613,7 @@ fn stt_post_wav(
         .args(["--form-string", &format!("model={stt_model}")])
         .args(["--form-string", &format!("language={stt_language}")])
         .args(["--form-string", "response_format=json", stt_url]);
-    let out = run_tool(&mut cmd, Some(config.as_bytes()), &Limits::new(130, 16 * 1024 * 1024))?
+    let out = run_tool(&mut cmd, Some(config.as_bytes()), &Limits { cancel, ..Limits::new(130, 16 * 1024 * 1024) })?
         .require_success("speech-to-text request failed")?;
     let body = String::from_utf8_lossy(&out);
     if let Ok(val) = serde_json::from_str::<serde_json::Value>(&body) {
@@ -1622,6 +1632,7 @@ pub fn transcribe_audio_bytes(
     stt_api_key: Option<&str>,
     stt_model: &str,
     stt_language: &str,
+    cancel: Option<&AtomicBool>,
 ) -> Result<String> {
     ensure!(!stt_url.is_empty(), "STT URL not configured (set --stt-url / GLIMMER_STT_URL)");
     let t0 = Instant::now();
@@ -1642,7 +1653,7 @@ pub fn transcribe_audio_bytes(
             ])
             .arg(&seg_pattern),
         None,
-        &Limits::new(180, 64 * 1024),
+        &Limits { cancel, ..Limits::new(180, 64 * 1024) },
     )?
     .require_success("invalid or unsupported audio file")?;
 
@@ -1656,7 +1667,7 @@ pub fn transcribe_audio_bytes(
 
     let mut parts = Vec::with_capacity(segs.len());
     for (idx, seg) in segs.iter().enumerate() {
-        let txt = stt_post_wav(seg, stt_url, stt_api_key, stt_model, stt_language)?;
+        let txt = stt_post_wav(seg, stt_url, stt_api_key, stt_model, stt_language, cancel)?;
         if !txt.is_empty() {
             if segs.len() > 1 {
                 let start_m = idx * 9;
@@ -1683,6 +1694,7 @@ pub fn extract_and_transcribe_video_audio(
     stt_api_key: Option<&str>,
     stt_model: &str,
     stt_language: &str,
+    cancel: Option<&AtomicBool>,
 ) -> Result<Option<String>> {
     if stt_url.is_empty() {
         return Ok(None);
@@ -1696,14 +1708,14 @@ pub fn extract_and_transcribe_video_audio(
         ff_command("ffprobe", "error", &tmp_path)
             .args(["-select_streams", "a:0", "-show_entries", "stream=codec_type", "-of", "csv=p=0"]),
         None,
-        &Limits::new(30, 64 * 1024),
+        &Limits { cancel, ..Limits::new(30, 64 * 1024) },
     );
     let has_audio = probe
         .is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).contains("audio"));
     if !has_audio {
         return Ok(None);
     }
-    let text = transcribe_audio_bytes(video_bytes, stt_url, stt_api_key, stt_model, stt_language)?;
+    let text = transcribe_audio_bytes(video_bytes, stt_url, stt_api_key, stt_model, stt_language, cancel)?;
     if text.trim().is_empty() {
         Ok(None)
     } else {
@@ -1778,12 +1790,39 @@ mod tests {
         let (w, h) = muse_glimmer_grid_size(3584, 3584, 14 * 2 * 2, 4096);
         let rows = (w / 14) * (h / 14);
         assert_eq!(rows, 65_536);
-        let mib = |rows, out| workspace_bytes(rows, out, 1536, 8960, 14, 6656) >> 20;
+        let mib = |rows, out| workspace_bytes(rows, out, 1536, 8960, 14, 6656, 0) >> 20;
         assert!((2_566..2_580).contains(&mib(rows, 4096)), "{}", mib(rows, 4096));
         // One frame less than that stays the same picture, only smaller.
         let (w, h) = muse_glimmer_grid_size(3584, 3584, 14 * 2 * 2, 4095);
         assert!((w / 14) * (h / 14) < 65_536);
         assert!(mib(1024, 256) < 200);
+    }
+
+    #[test]
+    fn a_photo_needs_no_more_memory_for_having_more_pixels() {
+        let mib = |w: u32, h: u32| {
+            let (tw, th) = muse_glimmer_grid_size(w, h, 28, 4096);
+            let rows = (tw / 14) * (th / 14);
+            workspace_bytes(rows, rows / 4, 1536, 8960, 14, 6656, w as usize * h as usize * 3) >> 20
+        };
+        // Its pixels are gone before the layers need the most. v2.20.0 leaves 820 MiB free.
+        for (w, h) in [(4000, 3000), (6000, 4000), (8000, 6000), (8192, 8192)] {
+            assert!((670..700).contains(&mib(w, h)), "{w}x{h}: {} MiB", mib(w, h));
+        }
+        // A strip has few patches, so there the pixels do count.
+        let strip = 60_000 * 1000 * 3;
+        assert_eq!(workspace_bytes(64, 16, 1536, 8960, 14, 6656, strip) - workspace_bytes(64, 16, 1536, 8960, 14, 6656, strip - 1000), 1000);
+    }
+
+    #[test]
+    fn a_cancelled_pdf_stops_before_its_pages() {
+        let pages = |cancelled| {
+            let cancel = Arc::new(AtomicBool::new(cancelled));
+            GlimmerVisionEncoder::spawn_pdf_hybrid_pipeline(b"%PDF-1.4".to_vec(), 3, 96, cancel).into_iter()
+                .map(|page| page.err().map(|e| e.to_string()).unwrap_or_default()).collect::<Vec<_>>()
+        };
+        assert_eq!(pages(true), ["request cancelled during PDF processing"]);
+        assert!(pages(false).iter().all(|e| !e.contains("cancelled")));
     }
 
     #[test]

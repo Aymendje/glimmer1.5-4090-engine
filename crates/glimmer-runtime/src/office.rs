@@ -125,6 +125,12 @@ fn strip_tags(xml: &str, block_tags: &[&str], tab_tags: &[&str], skip_content_of
             rest = comment.split_once("-->").map_or("", |(_, after)| after);
             continue;
         }
+        if let Some(text) = rest.strip_prefix("![CDATA[") {
+            let (text, after) = text.split_once("]]>").unwrap_or((text, ""));
+            out.push_str(text);
+            rest = after;
+            continue;
+        }
         let Some((tag, after)) = rest.split_once('>') else { break };
         rest = after;
         let name = tag.split_whitespace().next().unwrap_or("").trim_end_matches('/');
@@ -139,8 +145,9 @@ fn strip_tags(xml: &str, block_tags: &[&str], tab_tags: &[&str], skip_content_of
             let mut from = 0;
             rest = loop {
                 let Some(at) = rest[from..].find("</").map(|at| from + at) else { break "" };
-                let tag = rest.as_bytes()[at + 2..].get(..name.len());
-                if tag.is_some_and(|t| t.eq_ignore_ascii_case(name.as_bytes())) {
+                let (tag, end) = rest.as_bytes()[at + 2..].split_at_checked(name.len()).unwrap_or_default();
+                let ends = end.first().is_none_or(|b| b.is_ascii_whitespace() || matches!(b, b'>' | b'/'));
+                if ends && tag.eq_ignore_ascii_case(name.as_bytes()) {
                     break &rest[at..];
                 }
                 from = at + 2;
@@ -181,8 +188,27 @@ fn elements<'a>(xml: &'a str, name: &'static str) -> impl Iterator<Item = (&'a s
 }
 
 fn attribute<'a>(attrs: &'a str, name: &str) -> Option<&'a str> {
-    let at = attrs.find(&format!(" {name}=\""))? + name.len() + 3;
-    attrs[at..].split('"').next()
+    let mut from = 0;
+    loop {
+        let start = from + attrs[from..].find(name)?;
+        from = start + name.len();
+        let value = attrs[from..].trim_start().strip_prefix('=').map(str::trim_start);
+        if let Some(value) = value.filter(|_| attrs[..start].ends_with(|c: char| c.is_ascii_whitespace())) {
+            let quote = value.chars().next().filter(|q| matches!(q, '"' | '\''))?;
+            return value[1..].split(quote).next();
+        }
+    }
+}
+
+/// The part without its namespace prefix, if its root has one: some programs write `<x:row>` for `<row>`.
+fn without_prefix(xml: String, root: &str) -> String {
+    let prefixed = |at: usize| {
+        let start = xml[..at].rfind('<')? + 1;
+        let prefix = &xml[start..at];
+        prefix.ends_with(':').then_some(prefix).filter(|p| p[..p.len() - 1].bytes().all(|b| b.is_ascii_alphanumeric()))
+    };
+    let Some(prefix) = xml.find(&format!(":{root}")).and_then(|at| prefixed(at + 1)) else { return xml };
+    xml.replace(&format!("<{prefix}"), "<").replace(&format!("</{prefix}"), "</")
 }
 
 /// Zero-based column of a cell reference such as `C7`.
@@ -224,7 +250,17 @@ fn sheet_text(xml: &str, shared: &[String]) -> String {
 
 /// Extract readable text from an Office document, or decode plain text, CSV, Markdown, JSON or HTML.
 pub fn extract_office_document_text(bytes: &[u8], hint: &str) -> Result<String> {
+    ensure!(
+        !bytes.starts_with(b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1"),
+        "unsupported Office document: it is password-protected, or in the old format of .doc, .xls and .ppt"
+    );
     if !bytes.starts_with(b"PK\x03\x04") {
+        let office = [".docx", ".xlsx", ".pptx", "wordprocessingml", "spreadsheetml", "presentationml"];
+        // Some programs give a table in plain text or HTML such a name. That can still be read.
+        ensure!(
+            !bytes.contains(&0) || !office.iter().any(|kind| hint.to_lowercase().contains(kind)),
+            "invalid Office document: the file is damaged"
+        );
         let raw = String::from_utf8_lossy(bytes).into_owned();
         if hint.to_lowercase().contains("html") {
             let blocks = ["/p", "/div", "/tr", "/li", "br", "/h1", "/h2", "/h3", "/h4", "/h5", "/h6"];
@@ -246,12 +282,12 @@ pub fn extract_office_document_text(bytes: &[u8], hint: &str) -> Result<String> 
     if !sheets.is_empty() {
         let shared: Vec<String> = if doc.has("xl/sharedStrings.xml") {
             // An empty `<si/>` still takes up an index.
-            elements(&doc.read("xl/sharedStrings.xml")?, "si").map(|(_, si)| strip_tags(si, &[], &[], &[])).collect()
+            elements(&without_prefix(doc.read("xl/sharedStrings.xml")?, "sst"), "si").map(|(_, si)| strip_tags(si, &[], &[], &[])).collect()
         } else {
             Vec::new()
         };
         let texts =
-            sheets.iter().map(|s| Ok(sheet_text(&doc.read(s)?, &shared))).collect::<Result<Vec<_>>>()?;
+            sheets.iter().map(|s| Ok(sheet_text(&without_prefix(doc.read(s)?, "worksheet"), &shared))).collect::<Result<Vec<_>>>()?;
         return Ok(numbered_sections(texts, "Sheet"));
     }
     let slides = doc.numbered("ppt/slides/slide");
@@ -322,6 +358,43 @@ mod tests {
         let html = b"<style>p { x }</style><P class=a>One</P><!-- <p>no</p> --><script>1 < 2</script>Two";
         assert_eq!(extract_office_document_text(html, "text/html").unwrap(), "One\nTwo");
         assert_eq!(extract_office_document_text(b"a,b\n<1>", "x.csv").unwrap(), "a,b\n<1>");
+    }
+
+    #[test]
+    fn protected_and_damaged_documents_are_refused() {
+        let old = b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1\0\x01rest";
+        for name in ["x.docx", "x.txt", ""] {
+            let err = extract_office_document_text(old, name).unwrap_err().to_string();
+            assert!(err.contains("unsupported") && err.contains("password"), "{name}: {err}");
+        }
+        for name in ["x.docx", "X.XLSX", "application/vnd.openxmlformats-officedocument.presentationml.presentation"] {
+            let err = extract_office_document_text(b"\0\x01\x02garbage", name).unwrap_err().to_string();
+            assert!(err.contains("invalid Office document"), "{name}: {err}");
+        }
+        // A table in plain text under the wrong name, and text in another encoding.
+        assert_eq!(extract_office_document_text(b"a;b", "x.xlsx").unwrap(), "a;b");
+        assert!(extract_office_document_text(b"a\0b\0", "x.txt").is_ok());
+    }
+
+    #[test]
+    fn spreadsheets_of_other_programs() {
+        let strings = ("xl/sharedStrings.xml", "<?xml version='1.0'?><x:sst xmlns:x='u'><x:si><x:t>zero</x:t></x:si></x:sst>");
+        let sheet = "<?xml version='1.0'?><x:worksheet xmlns:x='u'><x:cols><x:col/></x:cols><x:sheetData><x:row r='1'>\
+                     <x:c\tr='B1' s='1' t='s'><x:v>0</x:v></x:c><x:c r = \"C1\"><x:v>5</x:v></x:c></x:row></x:sheetData></x:worksheet>";
+        let text = |parts: &[(&str, &str)]| extract_office_document_text(&archive(parts), "x.xlsx").unwrap();
+        assert_eq!(text(&[strings, ("xl/worksheets/sheet1.xml", sheet)]), "[Sheet 1]\n\tzero\t5");
+        let plain = sheet.replace("<x:", "<").replace("</x:", "</");
+        assert_eq!(text(&[strings, ("xl/worksheets/sheet1.xml", &plain)]), "[Sheet 1]\n\tzero\t5");
+        assert_eq!(attribute(" xr=\"1\" r='a\"b' s=\"it's\"", "r"), Some("a\"b"));
+        assert_eq!((attribute(" xr=\"1\"", "r"), attribute(" s=\"it's\"", "s"), attribute(" r=1", "r")), (None, Some("it's"), None));
+    }
+
+    #[test]
+    fn literal_text_and_similar_tag_names() {
+        let text = |html: &[u8]| extract_office_document_text(html, "x.html").unwrap();
+        assert_eq!(text(b"a<![CDATA[<b> &amp; c]]>d"), "a<b> &amp; cd");
+        assert_eq!(text(b"<script>1</scripted>2</script >seen"), "seen");
+        assert_eq!(text(b"<script>1</script"), "");
     }
 
     #[test]

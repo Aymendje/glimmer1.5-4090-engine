@@ -792,7 +792,7 @@ fn preprocess_pdf(
     let mut pages = Vec::new();
     // Producer channel is bounded at two. Await each GPU operation on this worker,
     // never on the scheduler, so text can advance while the next raster is prepared.
-    for item in GlimmerVisionEncoder::spawn_pdf_hybrid_pipeline(bytes, cfg.pdf_max_pages, cfg.pdf_dpi) {
+    for item in GlimmerVisionEncoder::spawn_pdf_hybrid_pipeline(bytes, cfg.pdf_max_pages, cfg.pdf_dpi, Arc::clone(cancel)) {
         if cancel.load(Ordering::Relaxed) { bail!("request cancelled during PDF rasterization"); }
         pages.push(match item? {
             PdfPageRaw::DigitalText { page, text } => PdfPageContent::DigitalText { page, text },
@@ -888,6 +888,7 @@ fn preprocess_messages_blocking(
                             cfg.stt_api_key.as_deref(),
                             &cfg.stt_model,
                             &cfg.stt_language,
+                            Some(cancel),
                         )?;
                         new_parts.push(serde_json::json!({
                             "type": "text",
@@ -918,6 +919,7 @@ fn preprocess_messages_blocking(
                                 cfg.stt_api_key.as_deref(),
                                 &cfg.stt_model,
                                 &cfg.stt_language,
+                                Some(cancel),
                             ) {
                                 Ok(t) => t,
                                 Err(e) => {
@@ -1563,8 +1565,10 @@ const CACHE_PROMPT_AT_ONCE: usize = 1024;
 /// A client that drops the reasoning from its history continues from the end of the prompt, not of the
 /// reply. After a short reply the ring still holds that point, and the entry made at the end of the reply
 /// covers both. That saves a voice assistant one 97.5 MiB copy, and a cache entry, per question.
-fn prompt_end_expires(prompt_len: usize, seq_len: usize, rows: usize) -> bool {
-    seq_len + rows > prompt_len + 128
+///
+/// `slack` is what the ring holds on top of the window. The entry starts at a full page, up to 63 tokens earlier.
+fn prompt_end_expires(prompt_len: usize, seq_len: usize, rows: usize, slack: usize) -> bool {
+    seq_len + rows > prompt_len + slack.saturating_sub(PAGE_SIZE - 1).min(128)
 }
 
 fn cache_prompt_end(job: &mut ActiveJob, engine: &mut GlimmerEngine, pool: &mut PagedKvPool) {
@@ -1737,7 +1741,7 @@ fn paused_ddr4_bytes(paused: &VecDeque<PausedJob>) -> usize {
         .sum()
 }
 
-/// Spill oldest paused DDR4 buffers to NVMe (`<paused_dir>/job_<id>_*.bin`) if DDR4 budget is exceeded!
+/// Spill paused DDR4 buffers, those that resume last first, to NVMe (`<paused_dir>/job_<id>_*.bin`) if DDR4 budget is exceeded!
 fn enforce_paused_ddr4_budget(
     paused: &mut VecDeque<PausedJob>,
     budget: usize,
@@ -1747,7 +1751,7 @@ fn enforce_paused_ddr4_budget(
     if cur_bytes <= budget {
         return;
     }
-    for pj in paused.iter_mut() {
+    for pj in paused.iter_mut().rev() {
         if paused_ddr4_bytes_single(pj) == 0 {
             continue;
         }
@@ -1791,6 +1795,7 @@ fn paused_ddr4_bytes_single(pj: &PausedJob) -> usize {
 }
 
 /// Offload VRAM Global KV pages of paused jobs to DDR4/NVMe on demand if the 1M VRAM pool needs space!
+/// The job at the front resumes next, so its pages go last.
 fn free_vram_pages_from_paused(
     paused: &mut VecDeque<PausedJob>,
     needed_pages: usize,
@@ -1802,7 +1807,7 @@ fn free_vram_pages_from_paused(
     if pool.can_alloc_pages(needed_pages) {
         return;
     }
-    for pj in paused.iter_mut() {
+    for pj in paused.iter_mut().rev() {
         if pj.global_offload.is_some() || pj.job.block_table.is_empty() {
             continue;
         }
@@ -1904,6 +1909,7 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
             let sched_state_panic = Arc::clone(&sched_state_bg);
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
             let mut pool = PagedKvPool::new(cfg.max_ctx, engine.kv.max_batch);
+            pool.ring_slack = engine.kv.swa_ring - engine.weights.hparams.swa_window;
             let allocate_ahead = can_allocate_ahead(&engine);
             if let Some(ref snap_dir) = cfg.slot_snapshot_dir {
                 if let Err(e) = engine.kv.load_paged_radix_from_dir(&mut pool, snap_dir, &engine.stream) {
@@ -2855,7 +2861,7 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                         held_decode = later;
                     }
                     for job in &mut active_decode {
-                        if job.prompt_end_due && prompt_end_expires(job.prompt_tokens.len(), job.seq_len, 16) {
+                        if job.prompt_end_due && prompt_end_expires(job.prompt_tokens.len(), job.seq_len, 16, pool.ring_slack) {
                             cache_prompt_end(job, &mut engine, &mut pool);
                         }
                     }
@@ -4126,12 +4132,19 @@ mod tests {
         // the last full page of the prompt.
         for prompt in [2561usize, 6640, 85_000, 85_055] {
             let (mut seq, page) = (prompt, prompt / PAGE_SIZE * PAGE_SIZE);
-            while !prompt_end_expires(prompt, seq, 16) {
+            while !prompt_end_expires(prompt, seq, 16, 512) {
                 let earliest = (seq + 16).saturating_sub(2560);
                 assert!(earliest <= page + 1 - 2048, "prompt {prompt}, position {seq}");
                 seq += 1;
             }
             assert!(seq > prompt + 100, "a short reply must fit");
+            // With a small `--ubatch` the ring has less to spare.
+            for slack in [64, 128, 256] {
+                for seq in (prompt..prompt + 300).filter(|&seq| !prompt_end_expires(prompt, seq, 16, slack)) {
+                    let earliest = (seq + 16).saturating_sub(2048 + slack);
+                    assert!(earliest <= page + 1 - 2048, "prompt {prompt}, position {seq}, slack {slack}");
+                }
+            }
         }
     }
 }
