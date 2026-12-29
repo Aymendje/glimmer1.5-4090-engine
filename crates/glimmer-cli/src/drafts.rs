@@ -19,9 +19,10 @@ const MOST: f64 = 0.8;
 const WORST: f64 = 0.04;
 /// They fit the texts below. On other texts, scores of unlikely tokens were up to 3.4 apart, with hardly any effect.
 ///
-/// `LEAD` is the limit for the lead of a best token that is not the best on the other side, in either row. In 476 rows
-/// of undecided texts (random numbers, coin tosses), the lead of the best token over the second shifted by 0.12 at
-/// most, and the clearest of 11 changes had a lead of 0.03. With and without graphs alike.
+/// `LEAD` is the limit for the lead of a best token that is not the best on the other side, in either row. It comes from
+/// two sets of 60 undecided texts (random numbers, coin tosses), with and without graphs alike: in the 985 of 4,320 rows
+/// where the best token led the second by less than 1, that lead shifted by 0.16 at most, and the clearest of 11 changes
+/// had a lead of 0.03.
 const LEAD: f64 = 0.25;
 
 /// Stands for a wrong token in the shape of a draft tree.
@@ -90,7 +91,7 @@ impl Gap {
         let top = |r: &[f32]| {
             let mut ids: Vec<usize> = (0..r.len()).collect();
             if ids.len() > 8 {
-                ids.select_nth_unstable_by(8, |&x, &y| r[y].total_cmp(&r[x]));
+                ids.select_nth_unstable_by(8, |&x, &y| by_rank(r, x, y));
                 ids.truncate(8);
             }
             ids
@@ -210,8 +211,14 @@ fn check_moved(what: &str, moved: &Gap, straight: &Gap, unmoved: &Gap) -> Result
     Ok(())
 }
 
+/// The engine's order: the best score first, and the lower token first among equal scores. -0 and +0 are equal there,
+/// and adding +0 makes them the same number.
+fn by_rank(row: &[f32], x: usize, y: usize) -> std::cmp::Ordering {
+    (row[y] + 0.0).total_cmp(&(row[x] + 0.0)).then(x.cmp(&y))
+}
+
 fn best(row: &[f32]) -> u32 {
-    (0..row.len()).max_by(|&a, &b| row[a].total_cmp(&row[b]).then(b.cmp(&a))).unwrap() as u32
+    (0..row.len()).min_by(|&x, &y| by_rank(row, x, y)).unwrap() as u32
 }
 
 pub(super) fn run(e: &mut GlimmerEngine, args: &Args) -> Result<()> {
@@ -488,6 +495,49 @@ mod tests {
         // Of equal scores the lower token counts as the best, as in the engine.
         assert_eq!(of((0.0, -0.1), (0.0, 0.0)).turns, 0);
         assert_eq!(of((0.0, 0.0), (0.0, 0.1)).turns, 1);
+    }
+
+    /// Scores for the whole vocabulary: two of their own, and -1.5 for all others.
+    fn wide(a: f32, b: f32) -> Vec<f32> {
+        let mut row = vec![-1.5; 202_048];
+        (row[0], row[1]) = (a, b);
+        row
+    }
+
+    #[test]
+    fn the_limit_for_a_lead_is_exact() {
+        let limit: f32 = 0.25;
+        for (lead, passes) in [(limit.next_down(), true), (limit, false), (limit.next_up(), false)] {
+            let (leads, trails) = (wide(0.0, -lead), wide(-0.02, 0.0));
+            assert_eq!(Gap::of(&leads, &trails).all_close(), passes, "it led by {lead}");
+            assert_eq!(Gap::of(&trails, &leads).all_close(), passes, "it trails by {lead}");
+        }
+    }
+
+    #[test]
+    fn equal_scores_rank_as_in_the_engine() {
+        // Token 0 wins a tie of zeros, whatever their signs. Then it loses by 0.5, or the other way round.
+        let behind = wide(-0.5, 0.0);
+        for (x, y) in [(0.0, 0.0), (-0.0, 0.0), (0.0, -0.0), (-0.0, -0.0)] {
+            let tie = wide(x, y);
+            assert_eq!((best(&tie), best(&behind)), (0, 1));
+            for g in [Gap::of(&tie, &behind), Gap::of(&behind, &tie)] {
+                assert!(g.turns == 1 && g.turn.lead() == 0.5 && g.most < MOST && g.worst < WORST && !g.all_close(), "{x} {y}");
+            }
+        }
+        // Many tokens share the eighth place. The lowest of them count, and no others, whatever the signs of zeros.
+        let mut zeros = vec![0.0; 202_048];
+        zeros[0] = 30.0;
+        zeros[1..8].fill(-0.0);
+        for row in [wide(1.0, -1.5), zeros] {
+            for (token, counts) in [(1, true), (7, true), (8, false), (200_000, false)] {
+                let mut other = row.clone();
+                other[token] -= 2.0;
+                for g in [Gap::of(&row, &other), Gap::of(&other, &row)] {
+                    assert_eq!((g.most, g.all_close()), if counts { (2.0, false) } else { (0.0, true) }, "token {token}");
+                }
+            }
+        }
     }
 
     #[test]

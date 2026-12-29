@@ -102,6 +102,12 @@ impl Scored {
         ids.map(|id| of(id).map_or("no score".to_string(), |v| format!("{v:.5}"))).join(" and ")
     }
 
+    /// How far the token of this reply was ahead of another one at some place.
+    pub fn lead(&self, at: usize, over: u32) -> Option<f64> {
+        let of = |id| self.best.get(at)?.iter().find(|x| x.0 == id).map(|x| x.1);
+        Some(of(*self.tokens.get(at)?)? - of(over)?)
+    }
+
     /// How far the scores of two runs are apart, over the first `n` tokens, which have to be the same.
     fn drift(&self, other: &Scored, n: usize) -> String {
         let gaps: Vec<f64> = self.best.iter().zip(&other.best).take(n)
@@ -436,6 +442,7 @@ mod tests {
         let a = reply(&[1, 2, 3], &[&[], &[(2, 9.0), (5, 1.0)], &[(3, 7.5), (4, 7.25)]]);
         let b = reply(&[1, 2, 4], &[&[], &[(2, 9.5), (6, 1.0)], &[(4, 7.5), (3, 7.0)]]);
         assert_eq!(parting(&a, &a, ["a", "b"], None), None);
+        assert_eq!((a.lead(2, 4), b.lead(2, 3), b.lead(2, 5), b.lead(3, 3)), (Some(0.25), Some(0.5), None, None));
         let text = "output 2: a Some(3), b Some(4). Scores a: 7.50000 and 7.25000. Scores b: 7.00000 and 7.50000. \
             Before that, the 8 best scores differ by 0.50000 on average and 0.50000 at most.";
         assert_eq!(parting(&a, &b, ["a", "b"], None).unwrap(), text);

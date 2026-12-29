@@ -44,7 +44,7 @@ struct Args {
     #[arg(long, conflicts_with = "parity_suite")]
     paged_benchmark: bool,
 
-    /// 0 runs the parity matrix or a solo benchmark. Explicit options are 1, 2, 3, 4, 16.
+    /// 0 runs the parity matrix or a solo benchmark. Otherwise the number of replies, up to 16.
     #[arg(long, default_value_t = 0)]
     paged_batch: usize,
 

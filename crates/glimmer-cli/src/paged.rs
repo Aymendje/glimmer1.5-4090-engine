@@ -80,6 +80,8 @@ struct Run {
 enum Mode {
     /// One token at a time, without CUDA graphs and with a private copy of every short prompt.
     Plain,
+    /// The same, but prompts share their beginning as in production.
+    PlainShared,
     /// As in production: drafts, graphs, shared prompts.
     Production,
     /// The same without the drafts.
@@ -91,7 +93,7 @@ fn execute(e: &mut GlimmerEngine, args: &Args, prompts: &[Vec<u32>], sample: Sam
            mode: Mode, scores: bool) -> Result<Run> {
     e.trace_decisions(scores);
     let b = prompts.len();
-    let reference = mode == Mode::Plain;
+    let reference = matches!(mode, Mode::Plain | Mode::PlainShared);
     let taps = !reference && !args.no_dflash && b <= MAX_DFLASH_SLOTS;
     let draft = taps && mode == Mode::Production;
     e.opts.use_cuda_graphs = !reference && !args.no_cuda_graph;
@@ -108,7 +110,7 @@ fn execute(e: &mut GlimmerEngine, args: &Args, prompts: &[Vec<u32>], sample: Sam
     let share = if args.paged_prefix_tokens.is_some() {
         prefix > 0
     } else {
-        prefix >= 128 && (!reference || prefix >= 8192)
+        prefix >= 128 && (mode != Mode::Plain || prefix >= 8192)
     };
     if share {
         let table = pool.alloc_pages(prefix / PAGE_SIZE)?;
@@ -213,6 +215,97 @@ fn execute(e: &mut GlimmerEngine, args: &Args, prompts: &[Vec<u32>], sample: Sam
         prefix: if share { prefix } else { 0 }, prefill_ms, decode_ms, steps, verify_ms, verify_rows })
 }
 
+/// Which of the two compared replies another run wrote as well.
+fn same_as(plain: &Scored, candidate: &Scored, other: &Scored) -> &'static str {
+    match (other.tokens == plain.tokens, other.tokens == candidate.tokens) {
+        (true, true) => "the same reply as both",
+        (true, false) => "the same reply as plain",
+        (false, true) => "the same reply as the candidate",
+        (false, false) => "a third reply",
+    }
+}
+
+/// The leads where two greedy replies part: how far each run had its own token ahead of the other's.
+fn leads(plain: &Scored, candidate: &Scored) -> Option<[f64; 2]> {
+    let at = first_difference(&plain.tokens, &candidate.tokens)?;
+    let (p, c) = (*plain.tokens.get(at)?, *candidate.tokens.get(at)?);
+    Some([plain.lead(at, c)?, candidate.lead(at, p)?])
+}
+
+/// What the parity check has compared, and what was different.
+#[derive(Default)]
+struct Parity {
+    cases: usize,
+    replies: usize,
+    different: usize,
+    /// The cases with a difference, and in how many of their replies.
+    failed: Vec<String>,
+    /// The largest lead of a greedy token that the other run did not choose, and where.
+    clearest: Option<(f64, String)>,
+}
+
+impl Parity {
+    /// Compares one case. After a difference it runs again with all scores, and with one thing changed at a time.
+    fn case(&mut self, e: &mut GlimmerEngine, args: &Args, prompts: &[Vec<u32>], sample: SampleParams) -> Result<()> {
+        let mut run = |mode, scores| execute(e, args, prompts, sample, mode, scores);
+        let name = format!("B={} prompt={} T={}", prompts.len(), prompts[0].len(), sample.temperature);
+        let (plain, test) = (run(Mode::Plain, false)?, run(Mode::Production, false)?);
+        ensure!(prompts.len() > MAX_DFLASH_SLOTS || test.verify_rows > 0, "all rows stopped before verification");
+        let apart = differences(&plain.outputs, &test.outputs)?;
+        self.note(&name, prompts.len(), apart.len());
+        if apart.is_empty() {
+            println!("PASS {name} prefix={} verification_rows={} steps={}", test.prefix, test.verify_rows, test.steps);
+            return Ok(());
+        }
+        println!("DIFFERENT {name}: {} of {} replies. Shared beginning: plain {}, candidate {} tokens",
+            apart.len(), prompts.len(), plain.prefix, test.prefix);
+        // The choices are checked on the way.
+        let (scored, again) = (run(Mode::Plain, true)?.outputs, run(Mode::Production, true)?.outputs);
+        let undrafted = run(Mode::NoDrafts, true)?.outputs;
+        let shared = if plain.prefix == test.prefix { None } else { Some(run(Mode::PlainShared, true)?) };
+        if let Some(s) = &shared { ensure!(s.prefix == test.prefix, "the control shares another beginning"); }
+        for (i, at) in apart {
+            let (p, c) = (&scored[i], &again[i]);
+            println!("  slot={i} token={at} plain={:?} candidate={:?}", plain.outputs[i].tokens.get(at), test.outputs[i].tokens.get(at));
+            println!("    Once more: {}", parting(p, c, ["plain", "candidate"], Some(("Candidate without drafts", &undrafted[i])))
+                .as_deref().unwrap_or("no difference"));
+            if let Some(found) = leads(p, c).filter(|_| sample.temperature == 0.0) {
+                println!("    Leads: plain {:.3}, candidate {:.3}", found[0], found[1]);
+                self.lead(found, &format!("{name} slot={i}"));
+            }
+            println!("    Candidate without drafts: {}", same_as(p, c, &undrafted[i]));
+            if let Some(s) = &shared { println!("    Plain with the same shared beginning: {}", same_as(p, c, &s.outputs[i])); }
+        }
+        Ok(())
+    }
+
+    fn note(&mut self, name: &str, replies: usize, different: usize) {
+        self.cases += 1;
+        self.replies += replies;
+        self.different += different;
+        if different > 0 { self.failed.push(format!("{name} ({different} of {replies})")); }
+    }
+
+    fn lead(&mut self, found: [f64; 2], place: &str) {
+        let lead = found[0].max(found[1]);
+        if self.clearest.as_ref().is_none_or(|c| lead > c.0) { self.clearest = Some((lead, place.into())); }
+    }
+
+    fn finish(&self) -> Result<()> {
+        println!("{} of {} cases and {} of {} replies differ", self.failed.len(), self.cases, self.different, self.replies);
+        if let Some((lead, place)) = &self.clearest { println!("The clearest greedy difference has a lead of {lead:.3}: {place}"); }
+        ensure!(self.failed.is_empty(), "paged parity failed in {} of {} cases: {}", self.failed.len(), self.cases, self.failed.join(", "));
+        Ok(())
+    }
+}
+
+/// Every reply that differs, and its first different token.
+fn differences(plain: &[Scored], candidate: &[Scored]) -> Result<Vec<(usize, usize)>> {
+    ensure!(plain.len() == candidate.len(), "{} replies against {}", plain.len(), candidate.len());
+    Ok(plain.iter().zip(candidate).enumerate()
+        .filter_map(|(i, (a, c))| Some((i, first_difference(&a.tokens, &c.tokens)?))).collect())
+}
+
 pub(super) fn run(e: &mut GlimmerEngine, args: &Args) -> Result<()> {
     ensure!(args.paged_batch <= 16, "batch must be 1 to 16");
     ensure!(args.max_tokens >= 2 && args.repeats >= 1, "set max-tokens >= 2 and repeats >= 1");
@@ -224,7 +317,7 @@ pub(super) fn run(e: &mut GlimmerEngine, args: &Args) -> Result<()> {
         n => vec![n.max(1)],
     };
     // Every case runs, also after a difference.
-    let (mut cases, mut differ) = (0, Vec::new());
+    let mut parity = Parity::default();
     for b in batches {
         let lengths = if args.paged_prompt_tokens > 0 || !args.paged_parity {
             vec![args.paged_prompt_tokens]
@@ -249,26 +342,7 @@ pub(super) fn run(e: &mut GlimmerEngine, args: &Args) -> Result<()> {
                         temperature: if args.temperature > 0.0 { args.temperature } else { 0.6 }, ..params
                     });
                 }
-                'mode: for mode in modes {
-                    cases += 1;
-                    let plain = execute(e, args, &prompts, mode, Mode::Plain, false)?;
-                    let test = execute(e, args, &prompts, mode, Mode::Production, false)?;
-                    ensure!(b > MAX_DFLASH_SLOTS || test.verify_rows > 0, "all rows stopped before verification");
-                    for (i, (a, c)) in plain.outputs.iter().zip(&test.outputs).enumerate() {
-                        if let Some(pos) = first_difference(&a.tokens, &c.tokens) {
-                            // Once more, to see the scores behind it. The choices are checked on the way.
-                            let mut run = |how| Ok::<_, anyhow::Error>(execute(e, args, &prompts, mode, how, true)?.outputs.swap_remove(i));
-                            let (plain, test, control) = (run(Mode::Plain)?, run(Mode::Production)?, run(Mode::NoDrafts)?);
-                            let again = parting(&plain, &test, ["plain", "candidate"], Some(("Candidate without drafts", &control)));
-                            println!("DIFFERENT B={b} prompt={len} T={} slot={i} token={pos} plain={:?} candidate={:?}\n  Once more: {}",
-                                mode.temperature, a.tokens.get(pos), c.tokens.get(pos), again.as_deref().unwrap_or("no difference"));
-                            differ.push(format!("B={b} prompt={len} T={}", mode.temperature));
-                            continue 'mode;
-                        }
-                    }
-                    println!("PASS B={b} prompt={len} T={} prefix={} verification_rows={} steps={}",
-                        mode.temperature, test.prefix, test.verify_rows, test.steps);
-                }
+                for mode in modes { parity.case(e, args, &prompts, mode)?; }
             } else {
                 for trial in 0..=args.repeats {
                     let sample = SampleParams { seed: params.seed.wrapping_add(trial.saturating_sub(1) as u64), ..params };
@@ -290,6 +364,52 @@ pub(super) fn run(e: &mut GlimmerEngine, args: &Args) -> Result<()> {
             }
         }
     }
-    ensure!(differ.is_empty(), "paged parity failed in {} of {cases} cases: {}", differ.len(), differ.join(", "));
+    if args.paged_parity { parity.finish()?; }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reply(tokens: &[u32], best: &[&[(u32, f64)]]) -> Scored {
+        Scored { tokens: tokens.to_vec(), best: best.iter().map(|b| b.to_vec()).collect() }
+    }
+
+    #[test]
+    fn every_different_reply_counts() {
+        let of = |replies: &[&[u32]]| replies.iter().map(|t| reply(t, &[])).collect::<Vec<_>>();
+        let (plain, test) = (of(&[&[1, 2, 3], &[1, 2], &[4, 5], &[6]]), of(&[&[1, 9, 3], &[1, 2], &[4, 5, 6], &[7]]));
+        assert_eq!(differences(&plain, &test).unwrap(), [(0, 1), (2, 2), (3, 0)]);
+        assert!(differences(&plain, &plain).unwrap().is_empty() && differences(&plain, &test[..3]).is_err());
+
+        let mut parity = Parity::default();
+        parity.note("first", 4, 0);
+        assert!(parity.finish().is_ok());
+        parity.note("second", 4, 3);
+        parity.note("third", 8, 1);
+        assert_eq!((parity.cases, parity.replies, parity.different), (3, 16, 4));
+        assert_eq!(parity.finish().unwrap_err().to_string(),
+            "paged parity failed in 2 of 3 cases: second (3 of 4), third (1 of 8)");
+    }
+
+    #[test]
+    fn the_clearest_lead_of_either_side_is_kept() {
+        let a = reply(&[1, 3], &[&[], &[(3, 7.5), (4, 7.25)]]);
+        let b = reply(&[1, 4], &[&[], &[(4, 7.5), (3, 7.0)]]);
+        assert_eq!((leads(&a, &b), leads(&b, &a), leads(&a, &a)), (Some([0.25, 0.5]), Some([0.5, 0.25]), None));
+        // One reply ends where the other goes on.
+        assert_eq!(leads(&a, &reply(&[1], &[&[]])), None);
+        let mut parity = Parity::default();
+        for (found, place) in [([0.1, 0.05], "x"), ([0.01, 0.3], "y"), ([0.2, 0.2], "z")] { parity.lead(found, place); }
+        assert_eq!(parity.clearest, Some((0.3, "y".into())));
+    }
+
+    #[test]
+    fn a_control_is_named_after_the_reply_it_repeats() {
+        let [a, b, c] = [1, 2, 3].map(|t| reply(&[t], &[]));
+        assert_eq!([&a, &b, &c].map(|x| same_as(&a, &b, x)),
+            ["the same reply as plain", "the same reply as the candidate", "a third reply"]);
+        assert_eq!(same_as(&a, &a, &a), "the same reply as both");
+    }
 }
