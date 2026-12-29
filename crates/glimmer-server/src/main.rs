@@ -5,7 +5,7 @@ mod e2e_tests;
 
 use anyhow::Result;
 use axum::{
-    extract::{DefaultBodyLimit, Request, State},
+    extract::{rejection::JsonRejection, DefaultBodyLimit, Request, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
     middleware::{self, Next},
     response::{
@@ -261,8 +261,9 @@ struct ChatCompletionRequest {
     top_p: Option<f32>,
     #[serde(default)]
     min_p: Option<f32>,
+    /// 0 and -1 mean no limit.
     #[serde(default)]
-    top_k: Option<usize>,
+    top_k: Option<i64>,
     #[serde(default)]
     max_tokens: Option<i64>,
     #[serde(default)]
@@ -271,8 +272,9 @@ struct ChatCompletionRequest {
     stream: bool,
     #[serde(default)]
     stream_options: Option<StreamOptions>,
+    /// Any whole number. -1 means a random seed, like leaving it out.
     #[serde(default)]
-    seed: Option<u64>,
+    seed: Option<i128>,
     #[serde(default)]
     stop: Option<StopParam>,
     #[serde(default)]
@@ -374,6 +376,22 @@ fn check_api_auth(expected_key: Option<&str>, headers: &HeaderMap) -> Result<(),
             "authentication_error",
             "Invalid or missing Bearer API key",
         )),
+    }
+}
+
+/// Check the API key before the body is read, which may be 128 MB.
+async fn require_api_key(State(state): State<Arc<AppState>>, req: Request, next: Next) -> Response {
+    match check_api_auth(state.api_key.as_deref(), req.headers()) {
+        Ok(()) => next.run(req).await,
+        Err(refused) => refused,
+    }
+}
+
+/// The same for the vision streams, which have a key of their own.
+async fn require_stream_key(State(state): State<Arc<AppState>>, req: Request, next: Next) -> Response {
+    match state.streams.authorize(req.headers(), None) {
+        Ok(()) => next.run(req).await,
+        Err(refused) => refused,
     }
 }
 
@@ -822,10 +840,18 @@ fn tool_name(tool: &serde_json::Value) -> Option<&str> {
 async fn chat_completions(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    Json(req): Json<ChatCompletionRequest>,
+    body: Result<Json<ChatCompletionRequest>, JsonRejection>,
 ) -> Response {
-    if let Err(resp) = check_api_auth(state.api_key.as_deref(), &headers) {
-        return resp;
+    let req = match body {
+        Ok(Json(req)) => req,
+        Err(e) => {
+            // OpenAI answers 400 to a field of the wrong type as well.
+            let status = Some(e.status()).filter(|&s| s != StatusCode::UNPROCESSABLE_ENTITY);
+            return openai_error_response(status.unwrap_or(StatusCode::BAD_REQUEST), "invalid_request_error", e.body_text());
+        }
+    };
+    if req.top_k.is_some_and(|k| k < -1) {
+        return openai_error_response(StatusCode::BAD_REQUEST, "invalid_request_error", "invalid top_k: use 0 or -1 for no limit");
     }
     if let Some(n) = req.n {
         if n == 0 || n > 1 {
@@ -906,10 +932,12 @@ async fn chat_completions(
         temperature: req.temperature.unwrap_or(0.6),
         top_p: req.top_p.unwrap_or(0.9),
         min_p: req.min_p.unwrap_or(0.0).clamp(0.0, 1.0),
-        top_k: req.top_k.unwrap_or(20),
+        top_k: req.top_k.map_or(20, |k| usize::try_from(k).unwrap_or(0)),
         max_tokens,
         seed: req
             .seed
+            .filter(|&seed| seed != -1)
+            .map(|seed| seed as u64)
             .unwrap_or_else(|| created.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ seq),
         presence_penalty: req.presence_penalty.unwrap_or(0.0),
         frequency_penalty: req.frequency_penalty.unwrap_or(0.0),
@@ -1214,16 +1242,22 @@ fn resolve_exact_prefill(exact_flag: bool, int8_flag: bool, env_val: Option<&str
 }
 
 fn build_router(state: Arc<AppState>) -> Router {
-    Router::new()
-        .route("/health", get(health))
-        .route("/metrics", get(prometheus_metrics))
-        .route("/v1/models", get(list_models))
+    let chat = Router::new()
         .route("/v1/chat/completions", post(chat_completions))
-        .route("/v1/stream/vision", get(ws_vision_stream))
-        .route("/v1/stream/vision/sessions", get(http_list_vision_streams))
+        .route_layer(middleware::from_fn_with_state(Arc::clone(&state), require_api_key));
+    let streams = Router::new()
         .route("/v1/stream/vision/{session_id}/config", post(http_config_vision_stream))
         .route("/v1/stream/vision/{session_id}/frame", post(http_push_vision_frame))
         .route("/v1/stream/vision/{session_id}/query", post(http_query_vision_stream))
+        .route_layer(middleware::from_fn_with_state(Arc::clone(&state), require_stream_key));
+    Router::new()
+        .merge(chat)
+        .merge(streams)
+        .route("/health", get(health))
+        .route("/metrics", get(prometheus_metrics))
+        .route("/v1/models", get(list_models))
+        .route("/v1/stream/vision", get(ws_vision_stream))
+        .route("/v1/stream/vision/sessions", get(http_list_vision_streams))
         .route("/v1/stream/vision/{session_id}", delete(http_delete_vision_stream))
         .layer(middleware::from_fn_with_state(Arc::clone(&state), drain_middleware))
         .layer(middleware::from_fn(security_headers_middleware))

@@ -1964,9 +1964,6 @@ pub async fn http_push_vision_frame(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if let Err(refused) = state.streams.authorize(&headers, None) {
-        return refused;
-    }
     let session = match state.streams.get_or_create(Some(&session_id)) {
         Ok(s) => s,
         Err(e) => return error_response(StatusCode::BAD_REQUEST, e),
@@ -2024,12 +2021,8 @@ pub async fn http_push_vision_frame(
 pub async fn http_query_vision_stream(
     State(state): State<Arc<crate::AppState>>,
     Path(session_id): Path<String>,
-    headers: HeaderMap,
     Json(req): Json<StreamQueryRequest>,
 ) -> Response {
-    if let Err(refused) = state.streams.authorize(&headers, None) {
-        return refused;
-    }
     let Some(session) = state.streams.get(&session_id) else {
         return error_response(StatusCode::NOT_FOUND, format!("vision stream session '{session_id}' not found"));
     };
@@ -2055,12 +2048,8 @@ pub async fn http_query_vision_stream(
 pub async fn http_config_vision_stream(
     State(state): State<Arc<crate::AppState>>,
     Path(session_id): Path<String>,
-    headers: HeaderMap,
     Json(patch): Json<StreamConfigPatch>,
 ) -> Response {
-    if let Err(refused) = state.streams.authorize(&headers, None) {
-        return refused;
-    }
     let session = match state.streams.get_or_create(Some(&session_id)) {
         Ok(s) => s,
         Err(e) => return error_response(StatusCode::BAD_REQUEST, e),

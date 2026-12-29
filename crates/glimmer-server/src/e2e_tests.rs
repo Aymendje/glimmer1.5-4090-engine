@@ -248,6 +248,57 @@ async fn details_need_the_key_but_liveness_does_not() {
     assert!(request(srv.addr, "GET", "/metrics", "Authorization: Bearer k\r\n", "").await.contains("glimmer_up 1"));
 }
 
+/// The body may be 128 MB. Nobody has to wait for it to learn that the key is wrong.
+#[tokio::test]
+async fn a_request_without_the_key_is_refused_before_its_body_arrives() {
+    let srv = start(Some("k")).await;
+    for path in ["chat/completions", "stream/vision/cam/query", "stream/vision/cam/config", "stream/vision/cam/frame"] {
+        for (key, refused) in [("", true), ("Authorization: Bearer wrong\r\n", true), ("Authorization: Bearer k\r\n", false)] {
+            let mut s = TcpStream::connect(srv.addr).await.unwrap();
+            let head = format!(
+                "POST /v1/{path} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: 1000000\r\n{key}\r\n{{"
+            );
+            s.write_all(head.as_bytes()).await.unwrap();
+            let mut buf = [0u8; 12];
+            let answer = tokio::time::timeout(Duration::from_millis(if refused { 5000 } else { 200 }), s.read_exact(&mut buf)).await;
+            assert_eq!(answer.is_ok(), refused, "{path} {key:?}");
+            if refused { assert_eq!(&buf, b"HTTP/1.1 401", "{path} {key:?}"); }
+        }
+    }
+}
+
+#[tokio::test]
+async fn numbers_that_other_servers_accept_work_here_too() {
+    let mut srv = start(None).await;
+    let post = |extra: &str| {
+        let (addr, body) = (srv.addr, format!(r#"{CHAT},"stream":true{extra}}}"#));
+        async move { send(addr, "POST", "/v1/chat/completions", "", &body).await }
+    };
+    for (extra, top_k, seed) in [
+        ("", 20, None), (r#","top_k":-1"#, 0, None), (r#","top_k":0"#, 0, None), (r#","top_k":7"#, 7, None),
+        (r#","seed":5"#, 20, Some(5)), (r#","seed":-2"#, 20, Some(-2i64 as u64)),
+        (r#","seed":18446744073709551615"#, 20, Some(u64::MAX)),
+    ] {
+        let _open = post(extra).await;
+        let job = within(extra, srv.jobs.recv()).await.unwrap();
+        assert_eq!(job.params.top_k, top_k, "{extra}");
+        if let Some(seed) = seed { assert_eq!(job.params.seed, seed, "{extra}"); }
+    }
+    // -1 asks for a random seed.
+    let mut seeds = Vec::new();
+    for _ in 0..2 {
+        let _open = post(r#","seed":-1"#).await;
+        seeds.push(within("seed", srv.jobs.recv()).await.unwrap().params.seed);
+    }
+    assert!(seeds[0] != seeds[1] && !seeds.contains(&u64::MAX), "{seeds:?}");
+    // What can't be understood is refused in the format that OpenAI clients read.
+    for bad in [r#","top_k":-2"#, r#","top_k":"many""#, r#","seed":1.5"#, r#","top_logprobs":-1"#, r#","messages":3"#, ",,"] {
+        let text = within(bad, request(srv.addr, "POST", "/v1/chat/completions", "", &format!("{CHAT}{bad}}}"))).await;
+        assert!(text.starts_with("HTTP/1.1 400") && text.contains("invalid_request_error"), "{bad}\n{text}");
+    }
+    assert!(srv.jobs.try_recv().is_err());
+}
+
 #[tokio::test]
 async fn new_work_is_refused_while_shutting_down() {
     let srv = start(None).await;

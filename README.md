@@ -252,12 +252,13 @@ Short interactive requests, such as a voice assistant's, go ahead of long ones:
 - **Upload Bounds**: Office files are read in memory, capped at `16 MiB`/entry, `32 MiB`/archive and `10,000` entries. Images are capped at 67 megapixels before decoding. `ffmpeg`, `pdftoppm` and the other tools have time limits, and FFmpeg only opens known media formats, never playlists. Request bodies cap at `128 MiB` and vision stream frames at `16 MiB`.
 - **Auth & Default Headers**: Setting `GLIMMER_API_KEY` enforces constant-time Bearer auth on `/v1/*`, `/metrics` and the details in `/health`. Without the key, `/health` still reports whether the server is up. All HTTP responses include `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `Permissions-Policy`, and `Cache-Control: no-store`.
 - **Vision Streams**: Without a key, a web page from another machine can only connect if its address is in `GLIMMER_ALLOWED_ORIGINS`. Each connection can run up to 4 queries at a time, and they stop when it closes.
-- **Liveness & Graceful Shutdown**: `/health` returns `503` if the scheduler thread panics or stalls busy for `>120 s`. On SIGTERM, running replies get `6 s` to finish and saving the cache gets `20 s`, inside Compose's `stop_grace_period: 30s`.
+- **Liveness & Graceful Shutdown**: `/health` returns `503` if the scheduler thread panics or stalls busy for `>120 s`. On SIGTERM, running replies get `6 s` to finish and saving the cache gets `20 s`, inside Compose's `stop_grace_period: 30s`. On a slow disk the most important part is saved first, and every finished file counts.
 - **Verification**: The Docker build runs every test. So does CI, on every push.
 
 ### Upgrading from `v2.18.0`
 
 - **Saved cache**: old snapshots are ignored once, because the new ones carry checksums.
+- **Numbers in requests**: `top_k: -1` means no limit and `seed: -1` a random seed, as in other servers. Fields of the wrong type get HTTP 400 with an OpenAI error instead of 422.
 - **Tools**: calls to undeclared tools no longer reach the client. An unknown `tool_choice` is an error instead of `auto`, and so is a tool without a name. A stop sequence before a required call is an error instead of a normal reply. `parallel_tool_calls: false` is obeyed.
 - **Cut-off replies**: `finish_reason` is `length` instead of `tool_calls` if a reply was cut off after a complete call.
 - **Vision streams**: `tool_choice` was ignored. Now `none` is obeyed, and anything but `none` and `auto` is an error.
