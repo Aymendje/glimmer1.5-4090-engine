@@ -5086,27 +5086,73 @@ fn xorshift64(state: &mut u64) -> f64 {
     (x >> 11) as f64 / ((1u64 << 53) as f64)
 }
 
+/// A sum of weights from 0 to 1 without any rounding: a whole number of 2^-1074, the smallest `f64`, with the
+/// lowest digits first. There is room for 2^24 weights, times a factor below 2^24.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ExactSum([u64; 18]);
+
+impl ExactSum {
+    const ZERO: Self = Self([0; 18]);
+
+    fn add_at(&mut self, digit: usize, value: u128) {
+        let mut carry = value;
+        for d in &mut self.0[digit..] {
+            if carry == 0 { break; }
+            let sum = u128::from(*d) + (carry & u128::from(u64::MAX));
+            *d = sum as u64;
+            carry = (carry >> 64) + (sum >> 64);
+        }
+    }
+
+    fn add(&mut self, weight: f64) {
+        let bits = weight.to_bits();
+        let (exponent, fraction) = ((bits >> 52) as usize, bits & ((1 << 52) - 1));
+        // Below the smallest normal number there is no hidden leading 1.
+        let (whole, shift) = if exponent == 0 { (fraction, 0) } else { (fraction | 1 << 52, exponent - 1) };
+        self.add_at(shift / 64, u128::from(whole) << (shift % 64));
+    }
+
+    /// The smallest sum that is at least `share` of this one, or more than that if `strictly`.
+    fn share(&self, share: f32, strictly: bool) -> Self {
+        // An `f32` is a whole number below 2^24, halved a few times.
+        let (mut factor, mut halvings) = (f64::from(share), 0);
+        while factor.fract() != 0.0 {
+            factor *= 2.0;
+            halvings += 1;
+        }
+        let mut product = Self::ZERO;
+        for (i, &d) in self.0.iter().enumerate() {
+            product.add_at(i, u128::from(d) * factor as u128);
+        }
+        let (digits, bits) = (halvings / 64, halvings % 64);
+        let at = |i: usize| product.0.get(i).copied().unwrap_or(0);
+        let rest = product.0[..digits].iter().any(|&d| d != 0) || at(digits) & ((1 << bits) - 1) != 0;
+        let mut out = Self(std::array::from_fn(|i| {
+            ((u128::from(at(i + digits + 1)) << 64 | u128::from(at(i + digits))) >> bits) as u64
+        }));
+        if rest || strictly { out.add_at(0, 1); }
+        out
+    }
+
+    fn reaches(&self, other: &Self) -> bool {
+        self.0.iter().rev().ge(other.0.iter().rev())
+    }
+}
+
 /// How many tokens it takes to hold `top_p` of everything. `weights` starts with the largest one, which is 1.
 ///
 /// One token more or less can hang on almost nothing: two equal leaders hold half each, but any third token
-/// leaves them less, and then `top_p: 0.5` takes both. Next to them an `f64` can't resolve a weight below
-/// 1e-16. So this counts in whole steps of 2^-80, where sums are exact in any order.
+/// leaves them less, and then `top_p: 0.5` takes both. So nothing is rounded here, neither up nor down.
 fn nucleus_size(weights: &[f64], top_p: f32) -> usize {
-    // A lighter token still counts for one step. It is possible, after all.
-    let steps = |w: &f64| ((w * (1u128 << 80) as f64) as u128).max(1);
-    let total: u128 = weights.iter().map(steps).sum();
-    // An `f32` is a whole number below 2^24, halved a few times. Up to 2^24 tokens, the product fits.
-    let (mut share, mut halvings) = (f64::from(top_p.max(0.0)), 0);
-    while share.fract() != 0.0 {
-        share *= 2.0;
-        halvings += 1;
-    }
-    // Rounded up, because whole steps have to reach it.
-    let enough = (share as u128 * total).saturating_sub(1).checked_shr(halvings).unwrap_or(0) + 1;
-    let mut sum = 0;
-    let reached = |w: &f64| {
-        sum += steps(w);
-        sum >= enough
+    let mut total = ExactSum::ZERO;
+    weights.iter().for_each(|&w| total.add(w));
+    // A weight below every `f64` is 0 here, but not in truth: it can't change a sum, only break a tie.
+    let more_below = weights.last() == Some(&0.0);
+    let enough = total.share(top_p.max(0.0), more_below);
+    let mut sum = ExactSum::ZERO;
+    let reached = |&w: &f64| {
+        sum.add(w);
+        sum.reaches(&enough)
     };
     weights.iter().position(reached).map_or(weights.len(), |last| last + 1)
 }
@@ -5126,11 +5172,10 @@ fn build_target_dist_from_topk(
     if ids.is_empty() {
         return vec![(0, 1.0)];
     }
-    let inv_t = 1.0 / f64::from(temperature.max(1e-5));
     let best = f64::from(vals[0]);
     let mut keep = if top_k == 0 { ids.len() } else { top_k.min(ids.len()) };
     // Relative to the best token, which weighs 1.
-    let weights: Vec<f64> = vals[..keep].iter().map(|&v| ((f64::from(v) - best) * inv_t).exp()).collect();
+    let weights: Vec<f64> = vals[..keep].iter().map(|&v| ((f64::from(v) - best) / f64::from(temperature)).exp()).collect();
     if min_p > 0.0 {
         let least = f64::from(min_p.min(1.0));
         keep = weights.partition_point(|&w| w >= least).max(1);
@@ -5199,11 +5244,10 @@ fn unrestricted_draw_enabled() -> bool {
 // Direct full-vocabulary sampling in ID order. Opt in because the same seed maps to different IDs.
 fn sample_unsorted(logits: &[f32], temperature: f32, rng: &mut u64) -> u32 {
     let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    let inv = 1.0 / f64::from(temperature.max(1e-5));
     let mut cdf = Vec::with_capacity(logits.len());
     let mut sum = 0.0;
     for &v in logits {
-        sum += ((f64::from(v) - f64::from(max)) * inv).exp();
+        sum += ((f64::from(v) - f64::from(max)) / f64::from(temperature)).exp();
         cdf.push(sum);
     }
     let r = xorshift64(rng) * sum;
@@ -5966,6 +6010,68 @@ mod tests {
             assert_eq!(decision_check::difference(&got, &definition), None, "{what}");
         }
         assert!(exact > 1000 && hair > 1000, "{exact} exact ties, {hair} that the tail decides");
+    }
+
+    /// Scores that were chosen so that the others weigh almost exactly as much as the first token, with a tail
+    /// of tokens far too light to matter, or just heavy enough. The engine and the checker add them up in two
+    /// different exact ways.
+    #[test]
+    fn near_ties_are_neither_rounded_up_nor_down() {
+        let mut rng = init_rng_state(11);
+        let (mut one, mut more) = (0, 0);
+        for round in 0..20_000 {
+            let temperature = [1.0f32, 0.7, 0.125, 1.3][round % 4];
+            let mut row = vec![0.0f32];
+            let mut left = 1.0f64;
+            for _ in 0..2 + round % 4 {
+                // The largest weight that still fits, or one step of an `f32` more.
+                let mut score = (left.ln() * f64::from(temperature)) as f32;
+                while (f64::from(score) / f64::from(temperature)).exp() > left { score = score.next_down(); }
+                if xorshift64(&mut rng) < 0.1 { score = score.next_up(); }
+                row.push(score);
+                left -= (f64::from(score) / f64::from(temperature)).exp();
+                if left <= 0.0 { break; }
+            }
+            let tail = [-30.0f32, -60.0, -100.0, -800.0, -2000.0][(xorshift64(&mut rng) * 5.0) as usize];
+            row.resize(row.len() + (xorshift64(&mut rng) * 40.0) as usize, tail * temperature);
+            for top_p in [0.5f32, 0.5f32.next_down(), 0.5f32.next_up()] {
+                let p = SampleParams { temperature, top_k: 0, top_p, min_p: 0.0, ..Default::default() };
+                let want = decision_check::definition(&row, &p, |_| true);
+                let got = build_target_dist(&row, temperature, 0, 0.0, top_p);
+                assert_eq!(decision_check::difference(&got, &want), None, "round {round}, top-p {top_p}, T {temperature}: {row:?}");
+                *(if want.len() == 1 { &mut one } else { &mut more }) += 1;
+            }
+        }
+        assert!(one > 5000 && more > 5000, "{one} with one token, {more} with more");
+    }
+
+    #[test]
+    fn exact_sums_know_every_f64() {
+        let sum = |weights: &[f64]| {
+            let mut s = ExactSum::ZERO;
+            weights.iter().for_each(|&w| s.add(w));
+            s
+        };
+        let tiny = f64::from_bits(1);
+        assert!(sum(&[1.0, tiny]) != sum(&[1.0]) && sum(&[1.0, tiny]).reaches(&sum(&[1.0])) && !sum(&[1.0]).reaches(&sum(&[1.0, tiny])));
+        assert!(sum(&[f64::MIN_POSITIVE]) == sum(&[f64::MIN_POSITIVE / 2.0; 2]) && sum(&[0.0]) == ExactSum::ZERO);
+        assert!(sum(&vec![1.0 - f64::EPSILON / 2.0; 1 << 12]).share(1.0 / 4096.0, false) == sum(&[1.0 - f64::EPSILON / 2.0]));
+        let half = sum(&[1.0, 1.0]).share(0.5, false);
+        assert!(half == sum(&[1.0]) && sum(&[1.0, 1.0]).share(0.5, true) == sum(&[1.0, tiny]));
+        assert!(sum(&[1.0, 1.0, tiny]).share(0.5, false) == sum(&[1.0, tiny]), "rounded up to a whole step");
+        assert!(sum(&[1.0]).share(f32::from_bits(1), false) == sum(&[f64::from(f32::from_bits(1))]));
+        assert!(sum(&[1.0]).share(0.0, false) == ExactSum::ZERO);
+    }
+
+    /// Every temperature above 0 counts as it is.
+    #[test]
+    fn very_low_temperatures_are_not_raised() {
+        for (t, second) in [(1e-5f32, 0.450_166), (1e-6, 0.119_202_92), (1e-7, 2.061e-9), (f32::from_bits(1), 0.0)] {
+            let got = build_target_dist(&[0.0, -2e-6], t, 2, 0.0, 1.0);
+            assert!((got[1].1 - second).abs() < 1e-6 * second.max(1e-3), "T {t}: {got:?}");
+            let p = SampleParams { temperature: t, top_k: 2, top_p: 1.0, min_p: 0.0, ..Default::default() };
+            assert_eq!(decision_check::difference(&got, &decision_check::definition(&[0.0, -2e-6], &p, |_| true)), None);
+        }
     }
 
     #[test]

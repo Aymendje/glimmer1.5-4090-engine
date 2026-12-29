@@ -9,12 +9,13 @@ use super::{paged::prefill, user_message, Args};
 use anyhow::{ensure, Result};
 use glimmer_runtime::{DraftTree, DraftTreeNode, GlimmerEngine, PagedKvPool, SampleParams};
 use std::collections::HashMap;
+use std::ops::Range;
 
 type Scores = Vec<Vec<f32>>;
 
-const MISTAKES: [&str; 4] = [
+const MISTAKES: [&str; 5] = [
     "Mistake: drafts one position too far", "Mistake: drafts see a wrong branch", "Mistake: drafts miss the first one",
-    "Mistake: plain decoding after a tree whose path was not moved",
+    "Mistake: plain decoding after a tree whose path was not moved", "Mistake: the same for three replies",
 ];
 
 fn tree(nodes: &[(u32, Option<usize>)]) -> DraftTree {
@@ -76,13 +77,17 @@ impl Gap {
         self.moved += o.moved;
     }
 
+    fn average(&self) -> f64 {
+        self.mean / self.rows
+    }
+
     fn show(&self) -> String {
-        format!("{:.4} avg {:.3} max {:.2}%", self.mean / self.rows, self.most, 100.0 * self.moved / self.rows)
+        format!("{:.4} avg {:.3} max {:.2}%", self.average(), self.most, 100.0 * self.moved / self.rows)
     }
 }
 
 fn same(a: &[Vec<f32>], b: &[Vec<f32>]) -> bool {
-    a.iter().zip(b).all(|(x, y)| x.iter().zip(y).all(|(p, q)| p.to_bits() == q.to_bits()))
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.len() == y.len() && x.iter().zip(y).all(|(p, q)| p.to_bits() == q.to_bits()))
 }
 
 fn prompt(e: &GlimmerEngine, text: &str, len: usize) -> Result<Vec<u32>> {
@@ -106,6 +111,29 @@ fn plain(e: &mut GlimmerEngine, slot: usize, table: &[i32], start: usize, first:
         scores.extend(e.row_scores(0, 1)?);
     }
     Ok((fed, scores))
+}
+
+/// Go on without drafts after some were accepted, and compare with plain decoding from the start.
+fn go_on_plain(e: &mut GlimmerEngine, slot: usize, table: &[i32], prompt: usize, fed: &[u32], truth: &Scores, next: Range<usize>)
+    -> Result<Gap> {
+    let scores = plain(e, slot, table, prompt + next.start, 0, Some(&fed[next.clone()]), next.len())?.1;
+    ensure!(scores.len() == next.len() && truth.len() >= next.end, "not every token has its scores");
+    let mut gap = Gap::default();
+    scores.iter().zip(&truth[next]).for_each(|(got, want)| gap.add(Gap::of(want, got)));
+    Ok(gap)
+}
+
+/// The cache has to be as good after moving an accepted path together as after drafts that were in place
+/// already, and much better than if nothing had been moved.
+fn check_moved(what: &str, moved: &Gap, straight: &Gap, unmoved: &Gap) -> Result<()> {
+    let [m, s, u] = [moved, straight, unmoved].map(Gap::average);
+    ensure!(m.is_finite() && s.is_finite() && u.is_finite() && moved.rows > 0.0, "nothing was compared: {what}");
+    ensure!(
+        m < 0.1 + 3.0 * s && 4.0 * m < u,
+        "the cache is wrong after accepting drafts ({what}): {m:.4} away from plain decoding, against {s:.4} after a \
+         chain and {u:.4} if the accepted path is not moved"
+    );
+    Ok(())
 }
 
 fn best(row: &[f32]) -> u32 {
@@ -151,7 +179,7 @@ pub(super) fn run(e: &mut GlimmerEngine, args: &Args) -> Result<()> {
             let (table, pos, right, a) = (&tables[s], prompts[s].len(), &fed[s], &truth[s]);
             let what = |w: &str| format!("{w}, prompt {s}, {pos} tokens");
             let score = |e: &mut GlimmerEngine, t: &DraftTree| -> Result<Scores> {
-                Ok(e.score_drafts(&[s], &[table], &[pos], std::slice::from_ref(t))?.remove(0))
+                Ok(e.score_drafts(&[s], &[table], &[pos], std::slice::from_ref(t))?.0.remove(0))
             };
             let junk = |k: u32| chain(&(0..16).map(|j| 1000 + 777 * k + 31 * j).collect::<Vec<_>>());
 
@@ -164,7 +192,7 @@ pub(super) fn run(e: &mut GlimmerEngine, args: &Args) -> Result<()> {
             for keep in [1, 8, 13] {
                 let mut other = right.clone();
                 other[keep..].iter_mut().enumerate().for_each(|(j, t)| *t = 5000 + 97 * j as u32);
-                check(same(&b[..keep], &score(e, &chain(&other))?), what("later drafts"));
+                check(same(&b[..keep], &score(e, &chain(&other))?[..keep]), what("later drafts"));
             }
             // Other branches.
             let (t, path) = branches(right, 3000);
@@ -187,19 +215,20 @@ pub(super) fn run(e: &mut GlimmerEngine, args: &Args) -> Result<()> {
             // Moving the accepted path together, then going on without drafts.
             score(e, &junk(3))?;
             score(e, &t)?;
-            e.keep_drafts(s, pos, &path)?;
-            let after = plain(e, s, table, pos + 9, 0, Some(&right[9..12]), 3)?.1;
+            e.keep_drafts(s, 0, pos, &path)?;
+            let next = 9..12;
+            let go_on = |e: &mut GlimmerEngine| -> Result<Gap> { go_on_plain(e, s, table, pos, right, a, next.clone()) };
+            let moved = go_on(e)?;
             score(e, &junk(3))?;
             score(e, &chain(right))?;
-            let straight = plain(e, s, table, pos + 9, 0, Some(&right[9..12]), 3)?.1;
+            let straight = go_on(e)?;
             score(e, &junk(3))?;
             score(e, &t)?;
-            let unmoved = plain(e, s, table, pos + 9, 0, Some(&right[9..12]), 3)?.1;
-            for j in 0..3 {
-                note("Plain decoding after a tree whose path was moved together", Gap::of(&a[9 + j], &after[j]));
-                note("Plain decoding after a chain", Gap::of(&a[9 + j], &straight[j]));
-                note(MISTAKES[3], Gap::of(&a[9 + j], &unmoved[j]));
-            }
+            let unmoved = go_on(e)?;
+            check_moved(&what("one reply"), &moved, &straight, &unmoved)?;
+            note("Plain decoding after a tree whose path was moved together", moved);
+            note("Plain decoding after a chain", straight);
+            note(MISTAKES[3], unmoved);
 
             for j in 0..16 {
                 by_depth[j][0].add(Gap::of(&a[j], &b[j]));
@@ -230,13 +259,33 @@ pub(super) fn run(e: &mut GlimmerEngine, args: &Args) -> Result<()> {
             };
             let (slots, positions) = (order.to_vec(), order.map(|s| prompts[s].len()));
             let bts: Vec<&[i32]> = order.iter().map(|&s| tables[s].as_slice()).collect();
-            let one = e.score_drafts(&slots, &bts, &positions, &trees(3000, false))?;
-            let two = e.score_drafts(&slots, &bts, &positions, &trees(90_000, true))?;
+            let one = e.score_drafts(&slots, &bts, &positions, &trees(3000, false))?.0;
+            let two = e.score_drafts(&slots, &bts, &positions, &trees(90_000, true))?.0;
             let rows = [0, 1, 3, 4];
             let pick = |x: &Scores| rows.map(|r| x[r].clone());
             check(same(&pick(&one[0]), &pick(&two[0])), format!("other replies, {order:?}, {len}"));
             for (k, &s) in order.iter().enumerate() {
                 for (j, &r) in rows.iter().enumerate() { by_depth[j][4].add(Gap::of(&truth[s][j], &one[k][r])); }
+            }
+            // Accept the path of each reply, and go on without drafts. The later replies start further down.
+            let junk = vec![chain(&[7000, 7100, 7200, 7300, 7400]); 3];
+            let chains: Vec<DraftTree> = order.iter().map(|&s| chain(&fed[s][..4])).collect();
+            let mut after = Vec::new();
+            for (drafts, move_path) in [(trees(3000, false), true), (chains, false), (trees(3000, false), false)] {
+                e.score_drafts(&slots, &bts, &positions, &junk)?;
+                let table_at = e.score_drafts(&slots, &bts, &positions, &drafts)?.1;
+                if move_path {
+                    for k in 0..3 { e.keep_drafts(slots[k], table_at[k], positions[k], &rows)?; }
+                }
+                let gaps = order.iter().map(|&s| go_on_plain(e, s, &tables[s], prompts[s].len(), &fed[s], &truth[s], 4..7));
+                after.push(gaps.collect::<Result<Vec<_>>>()?);
+            }
+            for k in 0..3 {
+                let [moved, straight, unmoved] = [after[0][k], after[1][k], after[2][k]];
+                check_moved(&format!("reply {k} of {order:?}, {} tokens", positions[k]), &moved, &straight, &unmoved)?;
+                note("The same for three replies: path moved together", moved);
+                note("The same for three replies: after a chain", straight);
+                note(MISTAKES[4], unmoved);
             }
         }
     }
@@ -255,10 +304,9 @@ pub(super) fn run(e: &mut GlimmerEngine, args: &Args) -> Result<()> {
     // The smallest of the mistakes is about four times as far off as the right drafts.
     let mut right = Gap::default();
     by_depth.iter().for_each(|g| { right.add(g[0]); right.add(g[1]); right.add(g[4]); });
-    let average = |g: &Gap| g.mean / g.rows;
-    let mistake = kinds.iter().filter(|k| MISTAKES.contains(&k.0)).map(|k| average(&k.1)).fold(f64::MAX, f64::min);
+    let mistake = kinds.iter().filter(|k| MISTAKES.contains(&k.0)).map(|k| k.1.average()).fold(f64::MAX, f64::min);
     println!("  All right drafts: {}", right.show());
-    ensure!(2.0 * average(&right) < mistake, "right drafts are as far from plain decoding as a mistake would be");
+    ensure!(2.0 * right.average() < mistake, "right drafts are as far from plain decoding as a mistake would be");
     println!("PASS drafts");
     Ok(())
 }
@@ -266,6 +314,19 @@ pub(super) fn run(e: &mut GlimmerEngine, args: &Args) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_path_that_was_not_moved_does_not_pass() {
+        let gap = |mean: f64| Gap { rows: 3.0, mean: 3.0 * mean, most: mean, moved: 0.0 };
+        let check = |m, s, u| check_moved("test", &gap(m), &gap(s), &gap(u)).is_ok();
+        assert!(check(0.0257, 0.0273, 4.775));
+        assert!(!check(4.775, 0.0273, 4.775), "nothing was moved at all");
+        assert!(!check(0.9, 0.0273, 4.775), "moved to the wrong place");
+        assert!(!check(0.03, 0.03, 0.03), "the control shows no difference, so the check proves nothing");
+        assert!(!check(f64::NAN, 0.03, 4.0) && check_moved("test", &Gap::default(), &gap(0.03), &gap(4.0)).is_err());
+        let row = |v: f32| vec![v; 3];
+        assert!(same(&[row(1.0)], &[row(1.0)]) && !same(&[row(1.0)], &[row(1.0), row(1.0)]) && !same(&[row(0.0)], &[row(-0.0)]));
+    }
 
     #[test]
     fn a_wrong_branch_grows_next_to_the_right_path() {

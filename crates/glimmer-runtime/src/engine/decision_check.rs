@@ -102,8 +102,8 @@ impl Exact {
         self.add(a.mul_add(b, -product));
     }
 
-    fn is_negative(&self) -> bool {
-        self.0.last().is_some_and(|&x| x < 0.0)
+    fn sign(&self) -> f64 {
+        self.0.last().map_or(0.0, |x| x.signum())
     }
 }
 
@@ -114,18 +114,22 @@ impl Exact {
 pub(super) fn definition(row: &[f32], p: &SampleParams, allowed: impl Fn(u32) -> bool) -> Vec<(u32, f64)> {
     let mut all = ranked(row, p.top_k, allowed);
     let Some(&(_, best)) = all.first() else { return all };
-    // Relative to the best token, which weighs 1. However small a weight gets, it is never nothing.
-    let weigh = |score: f64| ((score - best) / f64::from(p.temperature)).exp().max(f64::MIN_POSITIVE);
+    // Relative to the best token, which weighs 1.
+    let weigh = |score: f64| ((score - best) / f64::from(p.temperature)).exp();
     all.iter_mut().for_each(|x| x.1 = weigh(x.1));
     all.retain(|x| x.1 >= f64::from(p.min_p.min(1.0)));
     if p.top_p < 1.0 {
-        // A token counts as long as those before it hold less than `top_p` of everything.
+        // A token counts as long as those before it hold less than `top_p` of everything. The weights are
+        // scaled by a power of two, so that products with the smallest ones have no digits below an `f64`.
+        let scaled = |w: f64| w * 2f64.powi(900);
         let mut balance = Exact::default();
-        all.iter().for_each(|x| balance.add_product(-f64::from(p.top_p), x.1));
+        all.iter().for_each(|x| balance.add_product(-f64::from(p.top_p), scaled(x.1)));
+        // A weight too small for an `f64` is still more than nothing. In a tie, those before hold less.
+        let vanished = all.iter().any(|x| x.1 == 0.0);
         let mut first = true;
         all.retain(|x| {
-            let keep = std::mem::take(&mut first) || balance.is_negative();
-            balance.add(x.1);
+            let keep = std::mem::take(&mut first) || balance.sign() < 0.0 || (balance.sign() == 0.0 && vanished);
+            balance.add(scaled(x.1));
             keep
         });
     }
@@ -188,15 +192,18 @@ impl GlimmerEngine {
 
     /// Run draft trees like a real step does, and return the complete scores of every node, for each reply.
     /// Nothing is accepted. The cache keeps what the rows wrote after `positions`.
+    /// Also returns where each reply's block table starts, for `keep_drafts`.
     pub fn score_drafts(&mut self, slots: &[usize], tables: &[&[i32]], positions: &[usize], trees: &[DraftTree])
-        -> Result<Vec<Vec<Vec<f32>>>> {
-        let first = if trees.len() == 1 {
+        -> Result<(Vec<Vec<Vec<f32>>>, Vec<usize>)> {
+        let (first, stride) = if trees.len() == 1 {
             self.run_draft_tree(slots[0], tables[0], positions[0], &trees[0], false)?;
-            vec![0]
+            (vec![0], 0)
         } else {
-            self.run_draft_trees(slots, tables, positions, trees, false)?.0
+            let (first, _, stride) = self.run_draft_trees(slots, tables, positions, trees, false)?;
+            (first, stride)
         };
-        first.into_iter().zip(trees).map(|(r, tree)| self.row_scores(r, tree.nodes.len())).collect()
+        let scores = first.iter().zip(trees).map(|(&r, tree)| self.row_scores(r, tree.nodes.len())).collect::<Result<_>>()?;
+        Ok((scores, first.into_iter().map(|r| r * stride * 4).collect()))
     }
 
     /// The complete scores of some rows of the last step.
@@ -207,8 +214,8 @@ impl GlimmerEngine {
     }
 
     /// Move the cache entries of an accepted path together, like a real step does after `score_drafts`.
-    pub fn keep_drafts(&mut self, slot: usize, position: usize, path: &[usize]) -> Result<()> {
-        self.compact_kv_slot_path(slot, 0, position, path)
+    pub fn keep_drafts(&mut self, slot: usize, table_at: usize, position: usize, path: &[usize]) -> Result<()> {
+        self.compact_kv_slot_path(slot, table_at, position, path)
     }
 
     /// Check choices of the last step, side by side.
@@ -264,6 +271,7 @@ fn check_decision(x: &Expected, row: &[f32], listed: &[u32], tok: &GlimmerTokeni
 }
 
 const CUTOFF_VOCAB: usize = 202_048;
+const NEAR_TIE: [f32; 5] = [0.0, -1.490_116_1e-8, -18.021_828, -31.841_602, -47.104];
 
 /// A list of scores where one token more or less hangs on very little: a few leaders, and the same score for
 /// everything else. The end tokens have the best scores of all, but a reply that owes JSON can't end yet.
@@ -278,7 +286,7 @@ pub(super) struct Cutoff {
     kept: &'static [(usize, usize)],
 }
 
-pub(super) const CUTOFFS: [Cutoff; 12] = [
+pub(super) const CUTOFFS: [Cutoff; 15] = [
     // The leaders weigh 1 and 0.1054, so the first has 90.46% of the two. The other 202,044 add 0.0084.
     Cutoff { what: "a long tail", leaders: &[0.0, -2.25], others: -17.0, temperature: 1.0, top_p: 0.9, min_p: 0.0,
              kept: &[(0, 2), (20, 1), (64, 1)] },
@@ -300,8 +308,17 @@ pub(super) const CUTOFFS: [Cutoff; 12] = [
              top_p: 0.5 - f32::EPSILON / 4.0, min_p: 0.0, kept: &[(0, 2), (20, 1), (2, 1)] },
     Cutoff { what: "a tail that just does not", leaders: &[0.0, 0.0], others: -28.1588, temperature: 1.0,
              top_p: 0.5 - f32::EPSILON / 4.0, min_p: 0.0, kept: &[(0, 1), (20, 1), (2, 1)] },
+    // Each weighs 4.9e-324, the smallest `f64` there is. Half of that has none.
+    Cutoff { what: "a tail of the smallest weights", leaders: &[0.0, 0.0], others: -744.5, temperature: 1.0, top_p: 0.5,
+             min_p: 0.0, kept: &[(0, 2), (20, 2), (3, 2), (2, 1)] },
     Cutoff { what: "four equal leaders", leaders: &[0.0; 4], others: -4.625, temperature: 0.125, top_p: 0.75, min_p: 0.0,
              kept: &[(0, 4), (20, 4), (5, 4), (4, 3)] },
+    // The others are chosen to weigh 1 - 7.5e-24 together. The rest weighs 4e-44 each, far too little to fill
+    // that gap: 202,041 of them make 7.5e-39. Rounding them up would.
+    Cutoff { what: "a gap that light tokens do not fill", leaders: &NEAR_TIE, others: -100.0, temperature: 1.0, top_p: 0.5,
+             min_p: 0.0, kept: &[(0, 1), (5, 1), (15, 1), (16, 1), (20, 1)] },
+    Cutoff { what: "the same gap without them", leaders: &NEAR_TIE, others: -100.0, temperature: 1.0, top_p: 0.5,
+             min_p: 1e-30, kept: &[(0, 1), (5, 1), (15, 1), (16, 1), (20, 1)] },
     // Exactly half of 202,046 tokens, of 12 and of 64, and more than half of 13.
     Cutoff { what: "all equal", leaders: &[0.0], others: 0.0, temperature: 1.0, top_p: 0.5, min_p: 0.0,
              kept: &[(0, 101_023), (12, 6), (13, 7), (64, 32)] },
