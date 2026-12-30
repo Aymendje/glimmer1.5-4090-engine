@@ -29,3 +29,4 @@ pub use vision::{
     ExtractedVideoFrames, GlimmerVisionEncoder, MediaControl, PdfPageContent, PdfPageRaw, VISION_ENCODER_REV,
 };
 pub use weights::{ModelWeights, VisionEmbeddingMap};
+pub use glimmer_cuda::runtime::rt_set_f16_sums;

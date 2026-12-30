@@ -33,6 +33,7 @@ pub fn run() -> Result<()> {
     drafter_top16(&stream)?;
     in_place(&stream)?;
     exl3_in_place(&stream)?;
+    exl3_long(&stream)?;
     abl(&stream)?;
     vision_rope(&stream)
 }
@@ -259,12 +260,12 @@ fn exl3_in_place(stream: &CudaStream) -> Result<()> {
         GpuBuf::from_bytes(&bytes, stream)
     };
     let (suh, svh) = (signs(k)?, signs(n)?);
-    let most = 96usize;
+    let most = 300usize;
     let wide = most * k.max(n) * 4;
     let (xr, z, tmp) = (GpuBuf::alloc(wide)?, GpuBuf::alloc(wide.max(12 << 20) * 4)?, GpuBuf::alloc(wide)?);
     let (small, expanded) = (GpuBuf::alloc(wide)?, GpuBuf::alloc(k * n * 2)?);
     let mut rng = Rng(7);
-    for m in [1usize, 2, 16, 17, 32, 33, 64, 96] {
+    for m in [1usize, 2, 16, 17, 32, 33, 64, 96, 97, 256, 300] {
         let x = GpuBuf::from_f32(&numbers(&mut rng, m * k), stream)?;
         let aux = numbers(&mut rng, m * n);
         for mode in [1, 2] {
@@ -286,7 +287,54 @@ fn exl3_in_place(stream: &CudaStream) -> Result<()> {
             ensure!(off < 1e-4 * size, "EXL3, {m} rows, end {mode}: writing into its input is off by {off}, of {size}");
         }
     }
-    println!("PASS in place: EXL3 with a fused end, 1 to 96 rows");
+    println!("PASS in place: EXL3 with a fused end, 1 to 300 rows");
+    Ok(())
+}
+
+/// The kernels for long prompts add up in FP16. Their rows have to match the same rows sent 16 at a time, which go
+/// through a kernel that adds up in FP32.
+fn exl3_long(stream: &CudaStream) -> Result<()> {
+    let k = 6656usize;
+    let cublas = CublasHandle::new(stream)?;
+    let mut rng = Rng(4321);
+    let mut worst = 0.0f64;
+    for (n, k2, sizes) in [(4096usize, 8usize, &[97usize, 128, 256, 257, 512][..]), (256, 6, &[130, 400]), (1024, 7, &[200, 511]), (512, 10, &[256, 300])] {
+        let trellis: Vec<u8> = (0..k / 16 * (n / 16) * k2 * 2).flat_map(|_| rng.next().to_le_bytes()).collect();
+        let trellis = GpuBuf::from_bytes(&trellis, stream)?;
+        let mut factors = |n: usize| {
+            let bytes: Vec<u8> = (0..n).flat_map(|_| [0x3800u16, 0xB800, 0x3C00, 0x3A00][rng.below(4)].to_le_bytes()).collect();
+            GpuBuf::from_bytes(&bytes, stream)
+        };
+        let (suh, svh) = (factors(k)?, factors(n)?);
+        let wide = 512 * k * 4;
+        let (xr, z, tmp) = (GpuBuf::alloc(wide)?, GpuBuf::alloc(40 << 20)?, GpuBuf::alloc(wide)?);
+        let (small, expanded) = (GpuBuf::alloc(wide)?, GpuBuf::alloc(k * n * 2)?);
+        for &m in sizes {
+            let mut x = numbers(&mut rng, m * k);
+            // Some rows are tiny, and one is as large as FP16 can hold after the rotation.
+            for v in &mut x[k..2 * k] { *v *= 0.01; }
+            for v in &mut x[(m - 1) * k..] { *v *= 4000.0; }
+            let run = |x: &[f32]| -> Result<Vec<f32>> {
+                let rows = x.len() / k;
+                let (x, y) = (GpuBuf::from_f32(x, stream)?, GpuBuf::from_f32(&vec![0.0; rows * n], stream)?);
+                rt_exl3_linear_epilogue(
+                    stream, &cublas, &x, &suh, &svh, &trellis, None, &y, &xr, &z, &tmp, &small, &expanded, &small, &small,
+                    rows as i32, k as i32, n as i32, k2 as i32, false, 0,
+                )?;
+                read_f32(&y, rows * n, stream)
+            };
+            let got = run(&x)?;
+            let mut want = Vec::with_capacity(m * n);
+            for rows in x.chunks(16 * k) { want.extend(run(rows)?); }
+            for (row, (a, b)) in want.chunks(n).zip(got.chunks(n)).enumerate() {
+                let sum = |f: &dyn Fn(f64, f64) -> f64| a.iter().zip(b).map(|(a, b)| f(f64::from(*a), f64::from(*b))).sum::<f64>();
+                let off = (sum(&|a, b| (a - b).powi(2)) / sum(&|a, _| a * a)).sqrt();
+                ensure!(off < 1e-3, "EXL3 {k}x{n}, {m} rows: row {row} is off by {off:.1e} (relative)");
+                worst = worst.max(off);
+            }
+        }
+    }
+    println!("PASS EXL3 for long prompts, 97 to 512 rows: at most {worst:.1e} from the rows 16 at a time");
     Ok(())
 }
 

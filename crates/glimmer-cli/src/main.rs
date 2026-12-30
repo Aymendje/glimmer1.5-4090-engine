@@ -1,6 +1,7 @@
 mod decisions;
 mod drafts;
 mod paged;
+mod prefill;
 
 use anyhow::{ensure, Result};
 use clap::Parser;
@@ -39,6 +40,10 @@ struct Args {
     /// Compare the scores of drafts that are known to be right with plain decoding (needs a GPU)
     #[arg(long, conflicts_with_all = ["check_decisions", "paged_parity", "paged_benchmark", "parity_suite", "no_dflash", "swa_q8"])]
     check_drafts: bool,
+
+    /// Compare what the model predicts in this text with fast (FP16) and with FP32 sums while reading it (needs a GPU)
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["check_drafts", "check_decisions", "paged_parity", "paged_benchmark", "parity_suite"])]
+    check_prefill: Option<PathBuf>,
 
     /// Benchmark paged decode with warmup and JSONL measurements.
     #[arg(long, conflicts_with = "parity_suite")]
@@ -243,7 +248,7 @@ fn fmt_dflash(s: &glimmer_runtime::GenerationStats) -> String {
 
 fn main() -> Result<()> {
     let args = Args::parse();
-    let paged = args.paged_parity || args.paged_benchmark || args.check_decisions || args.check_drafts;
+    let paged = args.paged_parity || args.paged_benchmark || args.check_decisions || args.check_drafts || args.check_prefill.is_some();
     let opts = EngineOptions {
         max_batch: if paged { 16 } else { 1 },
         // With a gated sidecar this path never continues from a cache, which the parity suite has to check.
@@ -268,6 +273,7 @@ fn main() -> Result<()> {
     let mut engine = GlimmerEngine::load(&args.model_dir, opts)?;
     if args.check_decisions { return decisions::run(&mut engine, &args); }
     if args.check_drafts { return drafts::run(&mut engine, &args); }
+    if args.check_prefill.is_some() { return prefill::run(&mut engine, &args); }
     if paged { return paged::run(&mut engine, &args); }
 
     if args.parity_suite {

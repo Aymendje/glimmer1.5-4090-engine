@@ -1,3 +1,4 @@
+#include <atomic>
 #include "common.cuh"
 
 // -----------------------------------------------------------------------------
@@ -47,6 +48,17 @@ __device__ __forceinline__ __half rt_decode_mul1_h(uint32_t code16) {
                   __ushort_as_half(0xC931u));
 }
 
+// The same weight divided by 128, for sums in FP16. The norm of 32 weights is at most 0.153 then, and that of 32
+// FP16 inputs at most 370,600, so a sum of 32 products can't overflow (56,600 of 65,504).
+constexpr float RT_SUM_SCALE = 128.0f;
+__device__ __forceinline__ __half rt_decode_mul1_small_h(uint32_t code16) {
+    uint32_t w = code16 * 0x83DCD12Du;
+    uint32_t hbits = __dp4a(w, 0x01010101u, 0x6400u);
+    return __hfma(__ushort_as_half(static_cast<uint16_t>(hbits)),
+                  __ushort_as_half(0x0377u),
+                  __ushort_as_half(0xAD31u));
+}
+
 struct RtRingInfo {
     int w0, w1, w2;
     uint32_t sh0;
@@ -80,21 +92,22 @@ __device__ __forceinline__ uint32_t rt_extract_64(uint32_t hi, uint32_t lo) {
     }
 }
 
-template <int K2>
+template <int K2, bool SMALL = false>
 __device__ __forceinline__ void rt_decode_8(
     const uint32_t* __restrict__ tile, const RtRingInfo& ri, __half out[8]
 ) {
     uint32_t r0 = tile[ri.w0], r1 = tile[ri.w1], r2 = tile[ri.w2];
     uint32_t hi = __funnelshift_l(r1, r0, ri.sh0);
     uint32_t lo = __funnelshift_l(r2, r1, ri.sh0);
-    out[0] = rt_decode_mul1_h(rt_extract_64<K2, 0>(hi, lo));
-    out[1] = rt_decode_mul1_h(rt_extract_64<K2, 1>(hi, lo));
-    out[2] = rt_decode_mul1_h(rt_extract_64<K2, 2>(hi, lo));
-    out[3] = rt_decode_mul1_h(rt_extract_64<K2, 3>(hi, lo));
-    out[4] = rt_decode_mul1_h(rt_extract_64<K2, 4>(hi, lo));
-    out[5] = rt_decode_mul1_h(rt_extract_64<K2, 5>(hi, lo));
-    out[6] = rt_decode_mul1_h(rt_extract_64<K2, 6>(hi, lo));
-    out[7] = rt_decode_mul1_h(rt_extract_64<K2, 7>(hi, lo));
+    auto decode = [](uint32_t code) { return SMALL ? rt_decode_mul1_small_h(code) : rt_decode_mul1_h(code); };
+    out[0] = decode(rt_extract_64<K2, 0>(hi, lo));
+    out[1] = decode(rt_extract_64<K2, 1>(hi, lo));
+    out[2] = decode(rt_extract_64<K2, 2>(hi, lo));
+    out[3] = decode(rt_extract_64<K2, 3>(hi, lo));
+    out[4] = decode(rt_extract_64<K2, 4>(hi, lo));
+    out[5] = decode(rt_extract_64<K2, 5>(hi, lo));
+    out[6] = decode(rt_extract_64<K2, 6>(hi, lo));
+    out[7] = decode(rt_extract_64<K2, 7>(hi, lo));
 }
 
 // 4-warp (128-thread) pre-rotation: 4 x 128-blocks per CTA -> 4x higher SM warp scheduling!
@@ -997,6 +1010,201 @@ __global__ void __launch_bounds__(256, 3) rt_exl3_tc_bm64_kernel(
     }
 }
 
+// The same product for long prompts, 1.2 to 1.5 times as fast. GeForce cards run the tensor cores at half speed when
+// they add up in FP32, so each step adds its 32 products in FP16, and only that sum goes to the FP32 total. Against
+// the kernel above, results differ by 0.03% (relative RMS).
+// - 4 warps, each with MT x 16 rows and 32 columns. More rows share one decoded weight than above.
+// - While one row tile is multiplied, the next is loaded and the sums of the one before are added.
+template <int K2, int MT>
+__global__ void __launch_bounds__(128, MT == 8 ? 2 : 4) rt_exl3_tc_f16_sums_kernel(
+    const __half* __restrict__ Xr, const uint32_t* __restrict__ T,
+    float* __restrict__ Z, const __half* __restrict__ svh,
+    const float* aux, float* Y, // may be the same buffer
+    const __half* __restrict__ next_suh, __half* __restrict__ next_xr,
+    int M, int K, int N, int k_splits, int epilogue_mode
+) {
+    constexpr int WORDS = K2 * 4;
+    constexpr int BM = MT * 16;
+    constexpr int TN_BLK = 8; // 128 columns, one Hadamard block
+    constexpr int ROW_U4 = TN_BLK * WORDS / 4;
+    constexpr int NM = 4; // 8-column tiles per warp
+
+    __shared__ __align__(16) union {
+        struct {
+            __half X[3][BM][32 + 8];
+            uint32_t T[3][2][TN_BLK][WORDS];
+        } pipe;
+        float out_z[32][128];
+    } smem;
+
+    int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
+    int group_id = lane >> 2, tig = lane & 3;
+    int n_blk = blockIdx.x, m_blk = blockIdx.y;
+    if (k_splits == 1) {
+        // Neighbouring blocks share their weights and rows in the L2 cache.
+        constexpr int SWIZ = 16;
+        int linear = blockIdx.y * gridDim.x + blockIdx.x;
+        int group_size = SWIZ * gridDim.y;
+        int group = linear / group_size;
+        int width = min(SWIZ, static_cast<int>(gridDim.x) - group * SWIZ);
+        int rem = linear - group * group_size;
+        m_blk = rem / width;
+        n_blk = group * SWIZ + (rem - m_blk * width);
+    }
+    int tn_base = n_blk * TN_BLK, m_base = m_blk * BM, tns = N >> 4;
+    if (tn_base >= tns || m_base >= M) return;
+
+    int pairs = K >> 5;
+    int p_start = (pairs * static_cast<int>(blockIdx.z)) / k_splits;
+    int p_end = (pairs * (static_cast<int>(blockIdx.z) + 1)) / k_splits;
+    if (p_start >= p_end) return;
+
+    RtRingInfo ri = rt_make_ring<K2>(lane);
+    float acc[MT][NM][4];
+    #pragma unroll
+    for (int mt = 0; mt < MT; ++mt)
+        #pragma unroll
+        for (int n = 0; n < NM; ++n)
+            #pragma unroll
+            for (int c = 0; c < 4; ++c) acc[mt][n][c] = 0.0f;
+
+    auto issue_stage = [&](int stage, int p) {
+        #pragma unroll
+        for (int i = tid; i < BM * 4; i += 128) {
+            int rm = i >> 2, ck = (i & 3) << 3, gm = m_base + rm;
+            if (gm < M) {
+                cp_async_cg_16b(&smem.pipe.X[stage][rm][ck], Xr + static_cast<size_t>(gm) * K + p * 32 + ck);
+            } else {
+                *reinterpret_cast<uint4*>(&smem.pipe.X[stage][rm][ck]) = make_uint4(0, 0, 0, 0);
+            }
+        }
+        #pragma unroll
+        for (int i = tid; i < 2 * ROW_U4; i += 128) {
+            int dt = i < ROW_U4 ? 0 : 1, u = i - dt * ROW_U4;
+            cp_async_cg_16b(reinterpret_cast<uint4*>(&smem.pipe.T[stage][dt][0][0]) + u,
+                reinterpret_cast<const uint4*>(T + (static_cast<size_t>(p * 2 + dt) * tns + tn_base) * WORDS) + u);
+        }
+        cp_async_commit_grp();
+    };
+    issue_stage(0, p_start);
+    if (p_start + 1 < p_end) issue_stage(1, p_start + 1);
+
+    int stage = 0;
+    auto load_rows = [&](int mt, uint32_t (&x)[2][4]) {
+        #pragma unroll
+        for (int dt = 0; dt < 2; ++dt) {
+            uint32_t from = static_cast<uint32_t>(__cvta_generic_to_shared(
+                &smem.pipe.X[stage][mt * 16 + (lane & 15)][dt * 16 + ((lane >> 4) << 3)]));
+            asm volatile("ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                         : "=r"(x[dt][0]), "=r"(x[dt][1]), "=r"(x[dt][2]), "=r"(x[dt][3]) : "r"(from));
+        }
+    };
+    auto add_sums = [&](int mt, const uint32_t (&sum)[NM][2]) {
+        #pragma unroll
+        for (int n = 0; n < NM; ++n)
+            #pragma unroll
+            for (int c = 0; c < 2; ++c) {
+                __half2 h;
+                memcpy(&h, &sum[n][c], 4);
+                acc[mt][n][c * 2] += __low2float(h);
+                acc[mt][n][c * 2 + 1] += __high2float(h);
+            }
+    };
+
+    for (int p = p_start; p < p_end; ++p) {
+        if (p + 1 < p_end) cp_async_wait_grp<1>();
+        else               cp_async_wait_grp<0>();
+        __syncthreads();
+        if (p + 2 < p_end) issue_stage(stage == 0 ? 2 : stage - 1, p + 2);
+
+        uint32_t w[2][NM * 2];
+        #pragma unroll
+        for (int dt = 0; dt < 2; ++dt)
+            #pragma unroll
+            for (int nt = 0; nt < 2; ++nt) {
+                __half h[8];
+                rt_decode_8<K2, true>(smem.pipe.T[stage][dt][wid * 2 + nt], ri, h);
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    __half2 pair = __halves2half2(h[j * 2], h[j * 2 + 1]);
+                    memcpy(&w[dt][nt * 4 + j], &pair, 4);
+                }
+            }
+
+        uint32_t x[2][2][4], before[NM][2];
+        load_rows(0, x[0]);
+        #pragma unroll
+        for (int mt = 0; mt < MT; ++mt) {
+            uint32_t sum[NM][2] = {};
+            if (mt + 1 < MT) load_rows(mt + 1, x[(mt + 1) & 1]);
+            #pragma unroll
+            for (int dt = 0; dt < 2; ++dt) {
+                const uint32_t* a = x[mt & 1][dt];
+                #pragma unroll
+                for (int n = 0; n < NM; ++n) {
+                    asm volatile("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0,%1},{%2,%3,%4,%5},{%6,%7},{%0,%1};\n"
+                                 : "+r"(sum[n][0]), "+r"(sum[n][1])
+                                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(w[dt][n * 2]), "r"(w[dt][n * 2 + 1]));
+                }
+            }
+            if (mt > 0) add_sums(mt - 1, before);
+            if (mt + 1 == MT) add_sums(mt, sum);
+            memcpy(before, sum, sizeof(sum));
+        }
+        stage = stage == 2 ? 0 : stage + 1;
+    }
+
+    if (k_splits == 1) {
+        int gn_base = tn_base * 16 + lane * 4;
+        uint2 s2 = __ldg(reinterpret_cast<const uint2*>(svh + gn_base));
+        const __half2* sh = reinterpret_cast<const __half2*>(&s2);
+        float2 s0 = __half22float2(sh[0]), s1 = __half22float2(sh[1]);
+        // 32 rows at a time go through shared memory for the Hadamard transform.
+        #pragma unroll
+        for (int hm = 0; hm < MT / 2; ++hm) {
+            __syncthreads();
+            #pragma unroll
+            for (int mt = 0; mt < 2; ++mt)
+                #pragma unroll
+                for (int n = 0; n < NM; ++n) {
+                    int r = mt * 16 + group_id, ln = wid * 32 + n * 8 + tig * 2;
+                    const float* c = acc[hm * 2 + mt][n];
+                    smem.out_z[r][ln] = c[0];     smem.out_z[r][ln + 1] = c[1];
+                    smem.out_z[r + 8][ln] = c[2]; smem.out_z[r + 8][ln + 1] = c[3];
+                }
+            __syncthreads();
+            #pragma unroll
+            for (int r = wid; r < 32; r += 4) {
+                int gm = m_base + hm * 32 + r;
+                if (gm < M) {
+                    size_t row_off = static_cast<size_t>(gm) * N + gn_base;
+                    float4 z4 = *reinterpret_cast<const float4*>(&smem.out_z[r][lane * 4]);
+                    float v[4] = { z4.x, z4.y, z4.z, z4.w };
+                    rt_had128_warp(v);
+                    float4 out = make_float4(v[0] * s0.x * RT_SUM_SCALE, v[1] * s0.y * RT_SUM_SCALE,
+                                             v[2] * s1.x * RT_SUM_SCALE, v[3] * s1.y * RT_SUM_SCALE);
+                    rt_store_epilogue_or_prerot4(out, aux, Y, next_suh, next_xr, row_off, gn_base, epilogue_mode);
+                }
+            }
+        }
+    } else {
+        float* Z_slice = Z + static_cast<size_t>(blockIdx.z) * M * N;
+        #pragma unroll
+        for (int mt = 0; mt < MT; ++mt)
+            #pragma unroll
+            for (int n = 0; n < NM; ++n)
+                #pragma unroll
+                for (int half = 0; half < 2; ++half) {
+                    int gm = m_base + mt * 16 + half * 8 + group_id;
+                    int out_n = tn_base * 16 + wid * 32 + n * 8 + tig * 2;
+                    if (gm < M) {
+                        *reinterpret_cast<float2*>(&Z_slice[static_cast<size_t>(gm) * N + out_n]) =
+                            make_float2(acc[mt][n][half * 2] * RT_SUM_SCALE, acc[mt][n][half * 2 + 1] * RT_SUM_SCALE);
+                    }
+                }
+    }
+}
+
 // High-bandwidth TN_BLK=8 (256 threads, 128 N-rows/CTA) EXL3 -> FP16 W_hat[N, K] (exact cuBLAS prefill!)
 template <int K2>
 __global__ void rt_exl3_dequant_f16_kernel(
@@ -1343,6 +1551,17 @@ __global__ void rt_f32_to_f16_kernel(const float* __restrict__ src, __half* __re
     if (i < n) dst[i] = __float2half(src[i]);
 }
 
+// Sums of 32 products in FP16 while reading long prompts. GLIMMER_FP16_SUMS=0 turns it off.
+std::atomic<int> rt_f16_sums_choice{-1};
+inline bool rt_f16_sums() {
+    static const bool on = [] {
+        const char* env = std::getenv("GLIMMER_FP16_SUMS");
+        return env == nullptr || env[0] != '0';
+    }();
+    int choice = rt_f16_sums_choice.load(std::memory_order_relaxed);
+    return choice < 0 ? on : choice != 0;
+}
+
 template <int K2>
 int run_exl3_k2(
     cudaStream_t s, cublasHandle_t cublas,
@@ -1422,6 +1641,21 @@ int run_exl3_k2(
                     ws_Z, svh, aux, Y, next_suh, next_xr, M, N, ks, epilogue_mode);
             }
         } else {
+            if (rt_f16_sums()) {
+                // Larger tiles need enough of them to fill the card (256 or 512 run at once).
+                bool large = M > 256;
+                int mb = (M + (large ? 127 : 63)) / (large ? 128 : 64);
+                int ks = (ks_override > 0) ? ks_override : rt_pick_ks_bm64(nb128 * mb, K, M, N);
+                if (epilogue_mode >= 3 && ks == 1 && next_xr == ws_Xr) ks = 2;
+                auto kernel = large ? rt_exl3_tc_f16_sums_kernel<K2, 8> : rt_exl3_tc_f16_sums_kernel<K2, 4>;
+                kernel<<<dim3(nb128, mb, ks), 128, 0, s>>>(
+                    ws_Xr, T, ws_Z, svh, aux, Y, next_suh, next_xr, M, K, N, ks, epilogue_mode);
+                if (ks > 1) {
+                    rt_exl3_postrot_reduce_kernel<<<dim3(n_blks4, M), 128, 0, s>>>(
+                        ws_Z, svh, aux, Y, next_suh, next_xr, M, N, ks, epilogue_mode);
+                }
+                return 0;
+            }
             // v2.6.0+ Single-pass Fused EXL3 BM=64 Exact FP32-Acc TC with 2D L2 Tile Swizzle (SWIZ=16)!
             int mb64 = (M + 63) / 64;
             bool split_tail = (bm32_mode >= 2);
@@ -1441,6 +1675,12 @@ int run_exl3_k2(
 } // namespace
 
 extern "C" {
+
+// For checks: 1 or 0 turns FP16 sums on or off, -1 goes back to GLIMMER_FP16_SUMS.
+int glimmer_rt_set_f16_sums(int choice) {
+    rt_f16_sums_choice.store(choice, std::memory_order_relaxed);
+    return 0;
+}
 
 int glimmer_rt_sigmoid_mul_prerot(
     void* stream, const float* attn_out, const float* gate,

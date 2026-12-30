@@ -674,6 +674,11 @@ pub fn rt_exl3_linear_ks_off(
     )
 }
 
+/// For checks: turn FP16 sums in long prompts on or off for the whole process, or go back to `GLIMMER_FP16_SUMS`.
+pub fn rt_set_f16_sums(choice: Option<bool>) {
+    unsafe { ffi::glimmer_rt_set_f16_sums(choice.map_or(-1, i32::from)) };
+}
+
 pub fn rt_sigmoid_mul_prerot(
     stream: &CudaStream, attn_out: &GpuBuf, gate: &GpuBuf,
     next_suh: &GpuBuf, next_xr: &GpuBuf, m: i32, n: i32,

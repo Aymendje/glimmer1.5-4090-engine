@@ -225,6 +225,7 @@ extern "C" {
         ws_xi8: *mut i8, ws_wtmp: *mut c_void, ws_sx: *mut c_float, ws_ci32: *mut i32,
         m: c_int, k: c_int, n: c_int, k2: c_int, use_int8_prefill: c_int, epilogue_mode: c_int, skip_prerot: c_int,
     ) -> c_int;
+    pub fn glimmer_rt_set_f16_sums(choice: c_int) -> c_int;
     pub fn glimmer_rt_exl3_linear_ks(
         stream: *mut c_void, cublas_handle: *mut c_void,
         x: *const c_float, suh_f16: *const c_void, svh_f16: *const c_void, trellis_u32: *const c_void,
