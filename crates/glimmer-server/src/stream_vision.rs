@@ -123,6 +123,9 @@ pub struct StreamConfig {
     pub temperature: f32,
     #[serde(default = "default_effort")]
     pub reasoning_effort: String,
+    /// The client has set `reasoning_effort` itself.
+    #[serde(skip)]
+    effort_chosen: bool,
     #[serde(default)]
     pub emit_skipped: bool,
     /// Seconds to retain session history in DDR4 after WS disconnects or HTTP inactivity (default 60s).
@@ -181,6 +184,7 @@ impl Default for StreamConfig {
             max_tokens: default_max_tokens(),
             temperature: 0.0,
             reasoning_effort: default_effort(),
+            effort_chosen: false,
             emit_skipped: false,
             keep_alive_secs: default_keep_alive_secs(),
         }
@@ -345,6 +349,7 @@ impl StreamConfig {
         }
         if let Some(v) = p.reasoning_effort {
             self.reasoning_effort = v;
+            self.effort_chosen = true;
         }
         if let Some(v) = p.emit_skipped {
             self.emit_skipped = v;
@@ -354,6 +359,12 @@ impl StreamConfig {
         }
         self.sanitize();
         Ok(())
+    }
+
+    /// Without reasoning the model only claims to have used a tool. So unless the client has chosen, it thinks
+    /// briefly if there are any.
+    fn effort(&self, tools: Option<&[serde_json::Value]>) -> &str {
+        if self.effort_chosen || tools.is_none_or(<[_]>::is_empty) { &self.reasoning_effort } else { "low" }
     }
 }
 
@@ -1478,6 +1489,8 @@ async fn process_pushed_frame(
     })];
 
     if cfg_snapshot.mode == StreamMode::Watch {
+        let tools = cfg_snapshot.tools.clone().filter(|_| cfg_snapshot.tool_choice == StreamToolChoice::Auto);
+        let effort = cfg_snapshot.effort(tools.as_deref()).to_string();
         let inf = run_stream_inference(
             session,
             scheduler,
@@ -1486,11 +1499,11 @@ async fn process_pushed_frame(
             frames_vec,
             entry.ts_s,
             cfg_snapshot.response_format.as_ref(),
-            cfg_snapshot.tools.clone().filter(|_| cfg_snapshot.tool_choice == StreamToolChoice::Auto),
+            tools,
             cfg_snapshot.parallel_tool_calls,
             cfg_snapshot.max_tokens,
             cfg_snapshot.temperature,
-            &cfg_snapshot.reasoning_effort,
+            &effort,
             encode_ms,
             0, // Normal priority so the fast lane and chat never starve
             cancel,
@@ -1645,10 +1658,10 @@ async fn execute_stream_query(
 
     let rf = q.response_format.as_ref();
     let tool_choice = tool_choice.unwrap_or(cfg.tool_choice);
-    let tools = tools.or(cfg.tools).filter(|_| tool_choice == StreamToolChoice::Auto);
+    let tools = tools.or_else(|| cfg.tools.clone()).filter(|_| tool_choice == StreamToolChoice::Auto);
     let max_tokens = q.max_tokens.unwrap_or(cfg.max_tokens);
     let temperature = q.temperature.unwrap_or(cfg.temperature);
-    let effort = q.reasoning_effort.unwrap_or(cfg.reasoning_effort);
+    let effort = q.reasoning_effort.unwrap_or_else(|| cfg.effort(tools.as_deref()).to_string());
 
     let out = run_stream_inference(
         session,
@@ -1971,6 +1984,10 @@ pub async fn http_push_vision_frame(
     let cancel = session.new_cancel_flag();
     let _cancel_on_disconnect = CancelOnDrop::new(Arc::clone(&cancel));
 
+    // Base64 takes a third more, and the body may hold settings as well.
+    if body.len() > MAX_FRAME_BYTES / 3 * 4 + (1 << 20) {
+        return error_response(StatusCode::BAD_REQUEST, format!("frame exceeds {} MiB limit", MAX_FRAME_BYTES >> 20));
+    }
     let ct = headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
@@ -1992,7 +2009,10 @@ pub async fn http_push_vision_frame(
             .get("x-glimmer-force")
             .and_then(|v| v.to_str().ok())
             .is_some_and(|s| s == "1" || s.eq_ignore_ascii_case("true"));
-        (FrameData::Binary(body.to_vec()), None, force_hdr)
+        if body.len() > MAX_FRAME_BYTES {
+            return error_response(StatusCode::BAD_REQUEST, format!("frame exceeds {} MiB limit", MAX_FRAME_BYTES >> 20));
+        }
+        (FrameData::Binary(body.into()), None, force_hdr)
     };
 
     let generation = session.inner.lock().unwrap().clear_gen;

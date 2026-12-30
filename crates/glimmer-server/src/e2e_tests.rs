@@ -552,6 +552,26 @@ async fn a_failed_frame_does_not_reuse_older_history() {
     ws.read_until("query_result").await;
 }
 
+/// Larger than any frame may be, but smaller than what the server reads at all.
+#[tokio::test]
+async fn frames_that_are_too_large_are_refused() {
+    let srv = start(None).await;
+    // As a picture, and as JSON, which may be larger because of its base64.
+    for (kind, size) in [("image/jpeg", (16 << 20) + 1), ("application/json", 23 << 20)] {
+        let mut s = TcpStream::connect(srv.addr).await.unwrap();
+        let head = format!("POST /v1/stream/vision/big/frame HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\
+            Content-Type: {kind}\r\nContent-Length: {size}\r\n\r\n");
+        let mut text = Vec::new();
+        within("the answer", async {
+            s.write_all(head.as_bytes()).await.unwrap();
+            s.write_all(&vec![b'x'; size]).await.unwrap();
+            s.read_to_end(&mut text).await.unwrap();
+        }).await;
+        let text = String::from_utf8_lossy(&text);
+        assert!(text.starts_with("HTTP/1.1 400") && text.contains("frame exceeds 16 MiB limit"), "{kind}: {text}");
+    }
+}
+
 /// Slow downloads take all ingest workers. A long text prompt only has to be tokenized and must not wait
 /// for them.
 #[tokio::test]
@@ -620,6 +640,41 @@ async fn a_stop_sequence_does_not_replace_a_required_call() {
         let text = chat(optional, stream, &answer[2..]).await;
         assert!(text.contains(r#""finish_reason":"stop""#) && text.contains("answer"), "{text}");
     }
+}
+
+/// With reasoning off, the default of a stream, the model says that it used a tool instead of calling it.
+#[tokio::test]
+async fn a_stream_with_tools_thinks_briefly_unless_told_otherwise() {
+    use serde_json::json;
+    for (config, query, effort) in [
+        (json!({}), json!({}), "off"),
+        (json!({"tools": [tool("t")]}), json!({}), "low"),
+        (json!({}), json!({"tools": [tool("t")]}), "low"),
+        (json!({"tools": [tool("t")], "tool_choice": "none"}), json!({}), "off"),
+        (json!({"tools": [tool("t")], "reasoning_effort": "off"}), json!({}), "off"),
+        (json!({"tools": [tool("t")]}), json!({"reasoning_effort": "off"}), "off"),
+        (json!({"reasoning_effort": "high"}), json!({"tools": [tool("t")]}), "high"),
+    ] {
+        let mut srv = start(None).await;
+        let mut ws = Ws::open(srv.addr, "cam").await;
+        let with = |mut a: serde_json::Value, b: &serde_json::Value| {
+            a.as_object_mut().unwrap().extend(b.as_object().unwrap().clone());
+            a
+        };
+        ws.text(with(json!({"type": "config", "mode": "on_demand"}), &config)).await;
+        ws.read_until("config_ack").await;
+        ws.frame(2, &png(8)).await;
+        ws.text(with(json!({"type": "query", "prompt": "Report the colour."}), &query)).await;
+        let job = within("query", srv.jobs.recv()).await.unwrap();
+        assert_eq!((job.effort.as_str(), job.started_in_user), (effort, effort == "off"), "{config} {query}");
+    }
+    // The proactive look at a new frame as well.
+    let mut srv = start(None).await;
+    let mut ws = Ws::open(srv.addr, "watch").await;
+    ws.text(json!({"type": "config", "mode": "watch", "tools": [tool("t")]})).await;
+    ws.read_until("config_ack").await;
+    ws.frame(2, &png(8)).await;
+    assert_eq!(within("watch", srv.jobs.recv()).await.unwrap().effort, "low");
 }
 
 #[tokio::test]

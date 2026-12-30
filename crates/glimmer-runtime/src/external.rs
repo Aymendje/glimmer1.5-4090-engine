@@ -90,8 +90,11 @@ pub fn run_tool(cmd: &mut Command, stdin: Option<&[u8]>, limits: &Limits) -> Res
         });
         let mut pause = Duration::from_millis(1);
         let outcome = loop {
-            if let Some(status) = child.0.try_wait().with_context(|| format!("failed waiting for {name}"))? {
-                break Ok(status);
+            // Never return from here: the readers only end once the child is killed.
+            match child.0.try_wait() {
+                Ok(Some(status)) => break Ok(status),
+                Ok(None) => {}
+                Err(e) => break Err(format!("failed waiting for {name}: {e}")),
             }
             if too_long.load(Ordering::SeqCst) {
                 break Err(format!("{name} produced more than {} bytes", limits.max_stdout));

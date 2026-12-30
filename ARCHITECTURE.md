@@ -140,7 +140,7 @@ Muse Glimmer 1.5's `32:2` GQA (`16` query heads per KV head) maps natively onto 
 
 ### 4.4 Fused Elementwise & `.abl2` Kernels (`kernels/runtime_ops.cu`, `abl.rs`)
 
-- `rt_rmsnorm_f32_kernel`, `rt_postnorm_res_add_f32_kernel`, `rt_qk_norm_rope_f32_kernel` (supports tree-depth positions for DDTree), `rt_qk_norm_rope_batched_f32_kernel`, `rt_sigmoid_mul_f32_kernel`, `rt_swiglu_f32_kernel`, `rt_logit_softcap_kernel`, `rt_argmax_f32_kernel`, `rt_apply_penalties_f32_kernel`.
+- `rt_rmsnorm_f32_kernel`, `rt_postnorm_res_add_f32_kernel`, `rt_qk_norm_rope_f32_kernel` (supports tree-depth positions for DDTree), `rt_qk_norm_rope_batched_f32_kernel`, `rt_sigmoid_mul_f32_kernel`, `rt_swiglu_f32_kernel`, `rt_logit_softcap_kernel`, `rt_argmax_f32_kernel`.
 - **Gated `.abl2` Refusal Switch (`rt_abl_gate_dot_f32_kernel`, `rt_postnorm_abl_res_add_f32_kernel`, `abl.rs`)**:
   - When a `.abl2` sidecar with gate probes is loaded, normal prompts with `mean(w_l · x_l + bias_l) <= 0` take **0 overhead** and run bit-identically on standard CUDA Graphs; only prompts whose gate score `> 0` activate the fused low-rank projection `y -= scale * Q (Q^T y)` inside post-norm residual add.
 

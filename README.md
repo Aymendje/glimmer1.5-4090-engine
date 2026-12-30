@@ -169,7 +169,7 @@ docker run --rm -v "$PWD:/src" -w /src rust:1.100.1-slim-bookworm scripts/test-n
 
 On the RTX 4090:
 
-- `glimmer-bench --check-kernels` compares the ranking and vision kernels with the CPU on difficult inputs, and the sampler with results worked out by hand where one token more or less hangs on very little. It takes a few seconds and needs no model.
+- `glimmer-bench --check-kernels` compares the ranking kernels, the vision encoder's rotary embedding, the in-place kernels and those of the `.abl2` sidecar with the CPU on difficult inputs, and the sampler with results worked out by hand where one token more or less hangs on very little. It takes a few seconds and needs no model.
 - `glimmer-cli --model-dir /models --check-decisions` writes short constrained replies and works out every token choice again from the same scores, by the definition of the sampler. It takes about two minutes. `GLIMMER_DFLASH_TREE=0` and `--no-cuda-graph` check the other decoding paths. Where drafted and plain replies part, it prints both runs' scores. It does not cover the first token of a reply, penalties, logit bias, pictures, or pausing and restoring.
 - `glimmer-cli --model-dir /models --check-drafts` runs drafts that are known to be right and compares their scores with plain decoding, by position. Other drafts, other replies and leftovers in the cache must not change a bit, and mistakes put in on purpose show how far off a real one would be. A single row of scores too far from plain decoding fails it, and so does a clear favourite that is no longer the best token. It takes about two minutes.
 - `glimmer-cli --model-dir /models --parity-suite` compares drafted and plain decoding token by token. They can differ where two tokens have close scores; add `--allow-parity-drift` to go on after such a difference.
@@ -231,6 +231,10 @@ Short interactive requests, such as a voice assistant's, go ahead of long ones:
 |---|---|
 | Model `<name>-fast`, or `"fast_lane": true` | High priority. Defaults to `low` reasoning effort and at most 8,192 new tokens, instead of `high` and 32,768 |
 | Header `X-Priority: high` or `low` | Sets only the priority, and overrides the row above |
+
+### Tools and Reasoning
+
+With `reasoning_effort: "off"`, this model rarely calls a tool. It answers directly and may claim to have used one ("The light is on"). Use at least `low` for requests with tools: in our tests it called the right one every time, with replies in about 0.3 s. `tool_choice: "required"` works without reasoning as well. A vision stream uses `low` by default if it has tools, and `off` otherwise.
 
 ### Structured Output
 

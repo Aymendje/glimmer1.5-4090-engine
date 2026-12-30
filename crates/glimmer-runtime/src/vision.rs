@@ -219,8 +219,11 @@ pub fn muse_glimmer_grid_size(img_w: u32, img_h: u32, patch_hw: usize, max_token
     (best_npw as usize * patch_hw, best_nph as usize * patch_hw)
 }
 
-/// Largest image accepted, in pixels (8192 x 8192). Decoding one takes 192 MiB.
-pub const MAX_IMAGE_PIXELS: u64 = 8192 * 8192;
+/// Largest image accepted, in pixels. Phones take photos of 200 megapixels (16,320 x 12,240). Decoding one takes
+/// up to 768 MiB for a moment.
+pub const MAX_IMAGE_PIXELS: u64 = 16_384 * 12_288;
+/// Larger images are halved before they go to the GPU, which has little memory to spare.
+const MAX_GPU_PIXELS: u64 = 8192 * 8192;
 
 /// Decode PNG, JPEG, WebP, GIF or BMP, checking the size in the header before decoding any pixels.
 pub fn decode_image(bytes: &[u8]) -> Result<image::DynamicImage> {
@@ -234,7 +237,30 @@ pub fn decode_image(bytes: &[u8]) -> Result<image::DynamicImage> {
         w > 0 && h > 0 && u64::from(w) * u64::from(h) <= MAX_IMAGE_PIXELS,
         "invalid image: {w}x{h} exceeds the limit of {MAX_IMAGE_PIXELS} pixels"
     );
-    reader()?.decode().context("invalid image: failed to decode it")
+    let mut reader = reader()?;
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(MAX_IMAGE_PIXELS * 4 + (64 << 20));
+    reader.limits(limits);
+    reader.decode().context("invalid image: failed to decode it")
+}
+
+/// Half the width and height. Each pixel is the average of four, or of fewer at an odd edge. The GPU averages over
+/// the area of each target pixel as well, so the result is nearly the same as from the full image.
+fn halved(rgb: &[u8], w: usize, h: usize) -> (Vec<u8>, usize, usize) {
+    let (hw, hh) = (w.div_ceil(2), h.div_ceil(2));
+    let mut out = vec![0u8; hw * hh * 3];
+    for (y, row) in out.chunks_exact_mut(hw * 3).enumerate() {
+        let line = |y: usize| &rgb[y * w * 3..(y + 1) * w * 3];
+        let (a, b) = (line(2 * y), line((2 * y + 1).min(h - 1)));
+        for (x, px) in row.chunks_exact_mut(3).enumerate() {
+            let (l, r) = (2 * x * 3, (2 * x + 1).min(w - 1) * 3);
+            for (c, v) in px.iter_mut().enumerate() {
+                let sum = [a[l + c], a[r + c], b[l + c], b[r + c]].map(u16::from).iter().sum::<u16>();
+                *v = ((sum + 2) / 4) as u8;
+            }
+        }
+    }
+    (out, hw, hh)
 }
 
 /// An RGB8 image, decoded away from the GPU thread.
@@ -248,13 +274,15 @@ pub struct DecodedImage {
 
 impl DecodedImage {
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        let rgb = decode_image(bytes)?.into_rgb8();
-        Ok(Self {
-            width: rgb.width(),
-            height: rgb.height(),
-            rgb: rgb.into_raw(),
-            source_hash: hash_bytes_128(bytes),
-        })
+        let image = decode_image(bytes)?.into_rgb8();
+        let (mut width, mut height) = (image.width(), image.height());
+        let mut rgb = image.into_raw();
+        if u64::from(width) * u64::from(height) > MAX_GPU_PIXELS {
+            // Half of the largest image accepted is small enough.
+            let (half, w, h) = halved(&rgb, width as usize, height as usize);
+            (rgb, width, height) = (half, w as u32, h as u32);
+        }
+        Ok(Self { width, height, rgb, source_hash: hash_bytes_128(bytes) })
     }
 }
 
@@ -1812,6 +1840,24 @@ mod tests {
         // A strip has few patches, so there the pixels do count.
         let strip = 60_000 * 1000 * 3;
         assert_eq!(workspace_bytes(64, 16, 1536, 8960, 14, 6656, strip) - workspace_bytes(64, 16, 1536, 8960, 14, 6656, strip - 1000), 1000);
+    }
+
+    #[test]
+    fn a_halved_photo_keeps_its_averages() {
+        // Three channels of 5 x 3 pixels, with an odd edge on both sides.
+        let rgb: Vec<u8> = (0..15u8).flat_map(|i| [i, 100 + i, 255 - i]).collect();
+        let (out, w, h) = halved(&rgb, 5, 3);
+        assert_eq!((w, h, out.len()), (3, 2, 18));
+        let red: Vec<u8> = out.iter().step_by(3).copied().collect();
+        // (0+1+5+6)/4, (2+3+7+8)/4, (4+9)/2 rounded, (10+11)/2, (12+13)/2, 14.
+        assert_eq!(red, [3, 5, 7, 11, 13, 14]);
+        assert_eq!((out[1], out[2]), (103, 252));
+        assert_eq!(halved(&[255; 12], 2, 2).0, [255; 3]);
+        assert_eq!(halved(&[9, 8, 7], 1, 1), (vec![9, 8, 7], 1, 1));
+        // The largest photo accepted fits after that, however it is shaped.
+        for (w, h) in [(16_384u64, 12_288u64), (16_320, 12_240), (201_326_592, 1), (67_108_864, 3)] {
+            assert!(w * h <= MAX_IMAGE_PIXELS && w.div_ceil(2) * h.div_ceil(2) <= MAX_GPU_PIXELS * 3 / 2, "{w}x{h}");
+        }
     }
 
     #[test]

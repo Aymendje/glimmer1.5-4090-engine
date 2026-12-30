@@ -2754,7 +2754,9 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                                 let _ = engine.wait_prefill_tail();
                                 let fast_running = fast || active_prefill.iter().chain(&active_decode).any(|j| j.req.priority > 0);
                                 drain_cmds(&mut inbox, fast_running, &mut cmd_rx, &mut engine, &mut pending, &mut next_job_id, &mut shutdown_ack);
-                                let alone = active_decode.is_empty() && active_prefill.is_empty();
+                                // A paused job or a prefix that is being read has to get its turn as well.
+                                let alone = active_decode.is_empty() && active_prefill.is_empty()
+                                    && paused.is_empty() && prewarm.is_none();
                                 let go_on = shutdown_ack.is_none()
                                     && !job.req.cancel.load(Ordering::Relaxed)
                                     && if alone {
