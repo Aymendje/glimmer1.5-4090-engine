@@ -10,7 +10,7 @@
 //! - a live state always has a legal next byte, so generation cannot be painted into a corner.
 
 use crate::json_schema::{
-    above, below, first_multiple, Bound, CompiledSchema, Node, NodeId, NumberSpec, ObjectSpec,
+    first_multiple, Bound, CompiledSchema, Node, NodeId, NumberSpec, ObjectSpec,
     StrRange, StrSet, ANY_ARRAY, ANY_NUMBER, ANY_OBJECT, ANY_STRING, MAX_BOUNDED_DIGITS,
     MAX_JSON_DEPTH,
 };
@@ -845,11 +845,10 @@ impl CompiledSchema {
                     let v = if n.neg { -n.mant } else { n.mant };
                     v >= i.min && v <= i.max && v % i.step == 0
                 }
-                None if spec.is_bounded() => {
-                    let v = magnitude(n.mant, n.scale) * if n.neg { -1.0 } else { 1.0 };
-                    above(v, spec.min) && below(v, spec.max)
+                None => {
+                    let (min, max) = limits_for(spec, n.neg);
+                    any_within(n.mant, n.mant, n.scale, min, max)
                 }
-                None => true,
             }
     }
 }
@@ -962,8 +961,7 @@ fn feasible(spec: &NumberSpec, n: &NumState) -> bool {
             first_multiple(first.max(lo), i.step) <= hi.min(first.saturating_add(p - 1))
         });
     }
-    let flip = |b: Option<Bound>| b.map(|b| Bound { value: -b.value, ..b });
-    let (min, max) = if n.neg { (flip(spec.max), flip(spec.min)) } else { (spec.min, spec.max) };
+    let (min, max) = limits_for(spec, n.neg);
     if n.stage == NumStage::AfterMinus {
         return any_first_digit(spec, n);
     }
@@ -972,6 +970,12 @@ fn feasible(spec: &NumberSpec, n: &NumState) -> bool {
     let first = n.mant * 10i128.pow(rest);
     let last = first + 10i128.pow(rest) - 1;
     (0..=extra).any(|k| any_within(first, last, n.scale + rest - k, min, max))
+}
+
+/// The limits for the digits after the sign.
+fn limits_for(spec: &NumberSpec, neg: bool) -> (Option<Bound>, Option<Bound>) {
+    let flip = |b: Option<Bound>| b.map(Bound::negated);
+    if neg { (flip(spec.max), flip(spec.min)) } else { (spec.min, spec.max) }
 }
 
 fn any_first_digit(spec: &NumberSpec, n: &NumState) -> bool {
@@ -988,7 +992,10 @@ pub(crate) fn can_be_written(spec: &NumberSpec) -> bool {
     })
 }
 
-/// Whether any of the numbers `first..=last`, divided by `10^scale`, is within the limits after rounding to `f64`.
+/// Whether any of the numbers `first..=last`, divided by `10^scale`, is within the limits.
+///
+/// The digits are compared as they are written. A fraction must also stay inside an exclusive limit after rounding to
+/// `f64`: `0.99999999999999999999` is below 1, but a client reads 1.
 fn any_within(first: i128, last: i128, scale: u32, min: Option<Bound>, max: Option<Bound>) -> bool {
     // Nearly always a rough look is enough. It is off by a few units in the 16th digit.
     let rough = |mant: i128| {
@@ -1002,17 +1009,37 @@ fn any_within(first: i128, last: i128, scale: u32, min: Option<Bound>, max: Opti
     if min.is_none_or(|m| a > m.value) && max.is_none_or(|m| a_up < m.value) {
         return true;
     }
-    // Larger digits never round to a smaller number, so look for the first one that reaches the lower limit.
-    let reaches = |mant: i128| above(magnitude(mant, scale), min);
-    if !reaches(last) {
+    // The first and last of them inside the limits, with `places` digits after the decimal point.
+    let within = |first: i128, last: i128, places: u32| {
+        let low = min.map_or(first, |m| {
+            let (floor, exact) = m.exact.floor_at(places);
+            first.max(floor.saturating_add(i128::from(!exact || m.exclusive)))
+        });
+        let high = max.map_or(last, |m| {
+            let (floor, exact) = m.exact.floor_at(places);
+            last.min(floor.saturating_sub(i128::from(exact && m.exclusive)))
+        });
+        (low <= high).then_some((low, high))
+    };
+    let Some((low, high)) = within(first, last, scale) else { return false };
+    let unit = 10i128.checked_pow(scale);
+    // The whole numbers among them: rounding is no concern there, as many clients read those exactly.
+    let whole = unit.is_some_and(|u| within(first.div_euclid(u) + i128::from(first.rem_euclid(u) != 0), last.div_euclid(u), 0).is_some());
+    if whole {
+        return true;
+    }
+    // Larger digits never round to a smaller number, so look for the first one that stays above the lower limit.
+    let open = |b: Option<Bound>| b.filter(|b| b.exclusive).map(|b| b.value);
+    let clear = |mant: i128| open(min).is_none_or(|m| magnitude(mant, scale) > m);
+    if !clear(high) {
         return false;
     }
-    let (mut low, mut high) = (first, last);
-    while low < high {
-        let mid = low + (high - low) / 2;
-        if reaches(mid) { high = mid } else { low = mid + 1 }
+    let (mut low, mut end) = (low, high);
+    while low < end {
+        let mid = low + (end - low) / 2;
+        if clear(mid) { end = mid } else { low = mid + 1 }
     }
-    below(magnitude(low, scale), max)
+    open(max).is_none_or(|m| magnitude(low, scale) < m)
 }
 
 #[cfg(test)]
@@ -1615,6 +1642,105 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn number_limits_are_compared_digit_by_digit() {
+        let accepts = |schema: &Value, text: &str| {
+            let mut fsm = JsonFsm::from_schema(CompiledSchema::compile(schema).unwrap());
+            fsm.advance_bytes(text.as_bytes()) && fsm.is_complete()
+        };
+        let edge = 1i64 << 53;
+        for (key, limit, good, bad) in [
+            ("maximum", json!(edge), vec!["9007199254740992", "9007199254740992.0"], vec!["9007199254740993", "9007199254740992.1"]),
+            ("minimum", json!(-edge), vec!["-9007199254740992"], vec!["-9007199254740993", "-9007199254740992.01"]),
+            ("maximum", json!(edge + 1), vec!["9007199254740993"], vec!["9007199254740994"]),
+            ("exclusiveMaximum", json!(edge + 1), vec!["9007199254740992"], vec!["9007199254740993"]),
+            ("exclusiveMinimum", json!(edge), vec!["9007199254740993", "9007199254740993.0"], vec!["9007199254740992", "9007199254740992.5"]),
+            ("maximum", json!(u64::MAX), vec!["18446744073709551615"], vec!["18446744073709551616"]),
+            ("maximum", json!(1), vec!["1", "1.000", "0.99999999999999999999"], vec!["1.00000000000000001"]),
+            ("exclusiveMaximum", json!(1), vec!["0.9999999999999999"], vec!["1", "0.99999999999999999999"]),
+            ("maximum", json!(0.1), vec!["0.1", "0.10"], vec!["0.1000000000000000055"]),
+            ("minimum", json!(-0.1), vec!["-0.1", "0"], vec!["-0.1000000000000000055"]),
+            ("maximum", json!(1e22), vec!["10000000000000000000000"], vec!["10000000000000000000001"]),
+        ] {
+            let schema = json!({"type": "number", key: limit});
+            for text in good { assert!(accepts(&schema, text), "{schema} {text}"); }
+            for text in bad { assert!(!accepts(&schema, text), "{schema} {text}"); }
+        }
+        // Between two limits, and after combining schemas.
+        let one = json!({"type": "number", "minimum": edge + 1, "maximum": edge + 1});
+        assert!(accepts(&one, "9007199254740993") && !accepts(&one, "9007199254740992") && !accepts(&one, "9007199254740994"));
+        let open = json!({"type": "number", "exclusiveMinimum": edge, "exclusiveMaximum": edge + 2});
+        assert!(accepts(&open, "9007199254740993") && !accepts(&open, "9007199254740992") && !accepts(&open, "9007199254740994"));
+        let both = json!({"type": "number", "allOf": [{"maximum": edge + 1}, {"maximum": edge}]});
+        assert!(accepts(&both, "9007199254740992") && !accepts(&both, "9007199254740993"));
+        for empty in [
+            json!({"type": "number", "minimum": edge + 1, "maximum": edge}),
+            json!({"type": "number", "exclusiveMinimum": edge + 1, "maximum": edge + 1}),
+        ] {
+            assert!(CompiledSchema::compile(&empty).unwrap_err().to_string().contains("never be satisfied"), "{empty}");
+        }
+        CompiledSchema::compile(&json!({"oneOf": [{"type": "number", "maximum": edge}, {"type": "number", "minimum": edge + 1}]})).unwrap();
+        CompiledSchema::compile(&json!({"oneOf": [{"type": "number", "maximum": edge}, {"const": edge + 1}]})).unwrap();
+        assert!(CompiledSchema::compile(&json!({"oneOf": [{"type": "number", "exclusiveMaximum": edge + 1}, {"type": "number", "minimum": edge}]})).is_err());
+    }
+
+    #[test]
+    fn whole_number_limits_agree_with_integer_arithmetic() {
+        let mut state = 0x2545_F491_4F6C_DD1Du64;
+        let mut random = move |n: i128| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            i128::from(state >> 20) % n
+        };
+        for _ in 0..4000 {
+            let centre = [0, 1 << 53, -(1 << 53), 1 << 60, i128::from(i64::MIN) + 8, i128::from(u64::MAX) - 8][random(6) as usize];
+            let mut number = || centre + random(9) - 4;
+            let (low, high, v) = (number(), number(), number());
+            let json = |v: i128| i64::try_from(v).map_or_else(|_| json!(u64::try_from(v).unwrap()), |v| json!(v));
+            let (open_low, open_high) = (random(2) == 1, random(2) == 1);
+            let schema = json!({"type": "number", if open_low { "exclusiveMinimum" } else { "minimum" }: json(low),
+                if open_high { "exclusiveMaximum" } else { "maximum" }: json(high)});
+            let inside = low + i128::from(open_low) <= v && v <= high - i128::from(open_high);
+            let accepted = CompiledSchema::compile(&schema).is_ok_and(|s| {
+                let mut fsm = JsonFsm::from_schema(s);
+                fsm.advance_bytes(v.to_string().as_bytes()) && fsm.is_complete()
+            });
+            assert_eq!(accepted, inside, "{schema} {v}");
+        }
+    }
+
+    #[test]
+    fn malformed_keywords_are_refused_wherever_they_are() {
+        for bad in [
+            json!({"properties": 1}), json!({"properties": {"a": 1}}), json!({"required": [7]}), json!({"required": "a"}),
+            json!({"uniqueItems": "yes"}), json!({"type": false}), json!({"type": "text"}), json!({"type": []}), json!({"type": ["string", 1]}),
+            json!({"items": 3}), json!({"prefixItems": [1]}), json!({"additionalProperties": "no"}), json!({"unevaluatedProperties": 0}),
+            json!({"minLength": "1"}), json!({"maxItems": -1}), json!({"minProperties": 1.5}), json!({"minimum": "1"}), json!({"maximum": true}),
+            json!({"exclusiveMinimum": "1"}), json!({"multipleOf": 0}), json!({"anyOf": [1]}), json!({"enum": 5}), json!({"$ref": 5}),
+        ] {
+            let mut with_enum = bad.clone();
+            with_enum.as_object_mut().unwrap().entry("enum").or_insert(json!([5, "a", {"b": 2}]));
+            let mut beside_ref = bad.clone();
+            beside_ref.as_object_mut().unwrap().entry("$ref").or_insert(json!("#/$defs/x"));
+            for schema in [
+                bad.clone(), with_enum, json!({"allOf": [bad]}), json!({"type": "object", "allOf": [bad, {"properties": {"b": {}}}]}),
+                json!({"allOf": [{"allOf": [bad]}, {}]}), json!({"anyOf": [bad, {"type": "null"}]}), json!({"type": "null", "anyOf": [bad, {}]}),
+                json!({"properties": {"a": bad}}), json!({"$ref": "#/$defs/y", "type": "object", "$defs": {"y": bad}}),
+                json!({"allOf": [beside_ref, {}], "$defs": {"x": {}}}),
+            ] {
+                let err = CompiledSchema::compile(&schema).map(|_| ()).expect_err(&schema.to_string()).to_string();
+                assert!(err.contains("invalid JSON Schema") && err.contains("must be"), "{schema}: {err}");
+                let lenient = SchemaOptions { lenient: true, ..Default::default() };
+                let _ = CompiledSchema::compile_with(&schema, lenient);
+            }
+        }
+        // Values that several alternatives match have only the keys of one of them. The README says so.
+        let either = json!({"type": "object", "unevaluatedProperties": false, "anyOf": [{"properties": {"a": {}}}, {"properties": {"b": {}}}]});
+        let mut fsm = JsonFsm::from_schema(CompiledSchema::compile(&either).unwrap());
+        assert!(fsm.advance_bytes(br#"{"a":1"#) && !fsm.can_accept_bytes(br#","b":2}"#) && fsm.can_accept_bytes(b"}"));
     }
 
     #[test]

@@ -111,10 +111,71 @@ impl StrRange {
     }
 }
 
+/// The number `mant * 10^exp`, without rounding.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Decimal {
+    pub mant: i128,
+    pub exp: i32,
+}
+
+impl Decimal {
+    /// Whole numbers up to 64 bits are exact. JSON parsing has already turned any other number into an `f64`: that
+    /// is the shortest decimal number with the same `f64`, which is what the schema says if it uses 15 digits or fewer.
+    pub fn new(v: &Value) -> Option<Self> {
+        if let Some(mant) = exact_integer(v) {
+            return Some(Self { mant, exp: 0 });
+        }
+        let text = format!("{:e}", v.as_f64().filter(|f| f.is_finite())?);
+        let (digits, exp) = text.split_once('e')?;
+        let places = digits.split_once('.').map_or(0, |(_, d)| d.len() as i32);
+        Some(Self { mant: digits.replace('.', "").parse().ok()?, exp: exp.parse::<i32>().ok()? - places })
+    }
+
+    pub fn compare(self, other: Self) -> Ordering {
+        let (a, b) = (self.mant, other.mant);
+        if a.signum() != b.signum() || a == 0 {
+            return a.signum().cmp(&b.signum());
+        }
+        if self.exp < other.exp {
+            return other.compare(self).reverse();
+        }
+        let scaled = 10i128.checked_pow((self.exp - other.exp) as u32).and_then(|p| a.checked_mul(p));
+        // Too large for an `i128` is beyond whatever the other one is.
+        scaled.map_or(a.cmp(&0), |a| a.cmp(&b))
+    }
+
+    /// The largest whole number up to `self * 10^places`, and whether it is exactly that. Limited to what an `i128` holds.
+    pub fn floor_at(self, places: u32) -> (i128, bool) {
+        let exp = self.exp + places as i32;
+        let power = 10i128.checked_pow(exp.unsigned_abs());
+        if self.mant == 0 {
+            return (0, true);
+        }
+        match (exp >= 0, power) {
+            (true, Some(p)) if self.mant.checked_mul(p).is_some() => (self.mant * p, true),
+            (true, _) => (if self.mant > 0 { i128::MAX } else { i128::MIN }, false),
+            (false, Some(p)) => (self.mant.div_euclid(p), self.mant.rem_euclid(p) == 0),
+            (false, None) => (if self.mant > 0 { 0 } else { -1 }, false),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Bound {
+    pub exact: Decimal,
+    /// The same, rounded.
     pub value: f64,
     pub exclusive: bool,
+}
+
+impl Bound {
+    fn new(v: &Value, exclusive: bool) -> Option<Self> {
+        Some(Self { exact: Decimal::new(v)?, value: v.as_f64()?, exclusive })
+    }
+
+    pub fn negated(self) -> Self {
+        Self { exact: Decimal { mant: -self.exact.mant, ..self.exact }, value: -self.value, ..self }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -156,22 +217,13 @@ impl NumberSpec {
             };
         }
         let outside = |bound: Option<Bound>, beyond: Ordering| {
-            bound.is_some_and(|b| match f.partial_cmp(&b.value) {
-                // Above 2^53, two different numbers can round to the same value.
-                Some(Ordering::Equal) => b.exclusive && f.abs() < EXACT_F64,
-                order => order == Some(beyond),
+            bound.zip(Decimal::new(v)).is_some_and(|(b, v)| match v.compare(b.exact) {
+                Ordering::Equal => b.exclusive,
+                order => order == beyond,
             })
         };
         outside(self.min, Ordering::Less) || outside(self.max, Ordering::Greater)
     }
-}
-
-pub(crate) fn above(v: f64, min: Option<Bound>) -> bool {
-    min.is_none_or(|b| if b.exclusive { v > b.value } else { v >= b.value })
-}
-
-pub(crate) fn below(v: f64, max: Option<Bound>) -> bool {
-    max.is_none_or(|b| if b.exclusive { v < b.value } else { v <= b.value })
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -292,6 +344,11 @@ const STRING_KEYWORDS: &[&str] = &["minLength", "maxLength", "pattern"];
 const NUMBER_KEYWORDS: &[&str] = &[
     "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf",
 ];
+
+const COUNT_KEYWORDS: &[&str] = &[
+    "minLength", "maxLength", "minItems", "maxItems", "minContains", "maxContains", "minProperties", "maxProperties",
+];
+const TYPES: &[&str] = &["null", "boolean", "integer", "number", "string", "array", "object"];
 
 /// Keywords that restrict values. Everything else (`title`, `format`, `x-...`, unknown names) is an
 /// annotation, which JSON Schema 2020-12 says to ignore.
@@ -427,14 +484,33 @@ impl<'a> Compiler<'a> {
     }
 
     /// Refuse keywords with a value of the wrong type. Reading them as if they were not there would accept anything.
+    /// This runs on every schema as it was written, because combining schemas can drop such a keyword.
     fn check_shapes(&self, m: &Map<String, Value>) -> Result<()> {
         if self.opts.lenient {
             return Ok(());
         }
+        let is_schema = |v: &Value| v.is_object() || v.is_boolean();
+        let list_of = |v: &Value, test: &dyn Fn(&Value) -> bool| v.as_array().is_some_and(|x| x.iter().all(test));
+        let is_type = |v: &Value| v.as_str().is_some_and(|t| TYPES.contains(&t));
         for (k, v) in m {
             let (ok, expected) = match k.as_str() {
-                "allOf" | "anyOf" | "oneOf" | "enum" | "required" | "prefixItems" => (v.is_array(), "a list"),
-                "$ref" => (v.is_string(), "a string"),
+                "$ref" | "pattern" => (v.is_string(), "a string"),
+                "enum" => (v.is_array(), "a list"),
+                "required" => (list_of(v, &Value::is_string), "a list of strings"),
+                "type" => (
+                    is_type(v) || list_of(v, &is_type) && v != &Value::Array(Vec::new()),
+                    "the name of a JSON type or a list of them",
+                ),
+                "allOf" | "anyOf" | "oneOf" | "prefixItems" => (list_of(v, &is_schema), "a list of schemas"),
+                "items" => (is_schema(v) || list_of(v, &is_schema), "a schema or a list of schemas"),
+                "additionalItems" | "additionalProperties" | "unevaluatedItems" | "unevaluatedProperties"
+                | "contains" | "propertyNames" | "not" | "if" | "then" | "else" => (is_schema(v), "a schema"),
+                "properties" => (v.as_object().is_some_and(|p| p.values().all(is_schema)), "an object of schemas"),
+                "uniqueItems" => (v.is_boolean(), "true or false"),
+                "exclusiveMinimum" | "exclusiveMaximum" => (v.is_number() || v.is_boolean(), "a number"),
+                "minimum" | "maximum" => (v.is_number(), "a number"),
+                "multipleOf" => (v.as_f64().is_some_and(|x| x > 0.0), "a number above 0"),
+                k if COUNT_KEYWORDS.contains(&k) => (get_count(m, k).is_ok(), "a whole number, 0 or more"),
                 _ => continue,
             };
             ensure!(ok, "invalid JSON Schema: `{k}` must be {expected}");
@@ -626,26 +702,17 @@ impl<'a> Compiler<'a> {
         let flag = |k: &str| m.get(k).and_then(Value::as_bool) == Some(true);
         let tighter = |a: Option<Bound>, b: Option<Bound>, want_max: bool| match (a, b) {
             (Some(x), Some(y)) => {
-                let y_tighter = if y.value == x.value {
-                    y.exclusive
-                } else {
-                    (y.value > x.value) == want_max
+                let y_tighter = match y.exact.compare(x.exact) {
+                    Ordering::Equal => y.exclusive,
+                    order => (order == Ordering::Greater) == want_max,
                 };
                 Some(if y_tighter { y } else { x })
             }
             (x, y) => x.or(y),
         };
-        let incl = |v: Option<f64>, exclusive: bool| v.map(|value| Bound { value, exclusive });
-        let min = tighter(
-            incl(num("minimum")?, flag("exclusiveMinimum")),
-            incl(num("exclusiveMinimum")?, true),
-            true,
-        );
-        let max = tighter(
-            incl(num("maximum")?, flag("exclusiveMaximum")),
-            incl(num("exclusiveMaximum")?, true),
-            false,
-        );
+        let limit = |k: &str, exclusive: bool| -> Result<Option<Bound>> { Ok(num(k)?.and_then(|_| Bound::new(&m[k], exclusive))) };
+        let min = tighter(limit("minimum", flag("exclusiveMinimum"))?, limit("exclusiveMinimum", true)?, true);
+        let max = tighter(limit("maximum", flag("exclusiveMaximum"))?, limit("exclusiveMaximum", true)?, false);
         let step = num("multipleOf")?;
         ensure!(step.is_none_or(|s| s > 0.0), "JSON Schema `multipleOf` must be positive");
 
@@ -654,8 +721,8 @@ impl<'a> Compiler<'a> {
                 self.reject_keywords(m, &["multipleOf"])?;
             }
             if let (Some(lo), Some(hi)) = (min, max) {
-                let empty = lo.value > hi.value || (lo.value == hi.value && (lo.exclusive || hi.exclusive));
-                if empty {
+                let order = lo.exact.compare(hi.exact);
+                if order == Ordering::Greater || (order == Ordering::Equal && (lo.exclusive || hi.exclusive)) {
                     return Err(Unsatisfiable("`minimum` is above `maximum`".into()).into());
                 }
             }
@@ -729,7 +796,8 @@ impl<'a> Compiler<'a> {
             entries.insert(k.clone().into_bytes(), (id, false));
         }
         // By the time this runs, `allOf` and siblings are merged, so nothing is left "unevaluated"
-        // except what `additionalProperties` would cover.
+        // except what `additionalProperties` would cover. `anyOf` is stricter than the standard here: each
+        // alternative allows only its own keys, even if a value matches several of them.
         let additional = match m.get("additionalProperties").or_else(|| m.get("unevaluatedProperties")) {
             Some(v) => self.compile_optional(v)?,
             None if self.opts.closed_by_default && m.contains_key("properties") => None,
@@ -898,6 +966,9 @@ impl<'a> Compiler<'a> {
     fn inline_ref(&mut self, v: &Value) -> Result<Value> {
         self.spend()?;
         ensure!(self.depth < MAX_COMPILE_DEPTH, "JSON Schema is nested too deeply");
+        if let Some(m) = v.as_object() {
+            self.check_shapes(m)?;
+        }
         let Some(r) = v.get("$ref").and_then(Value::as_str) else { return Ok(v.clone()) };
         let target = self.lookup_ref(r)?;
         let rest = constraints_without(v.as_object().unwrap(), "$ref");
@@ -916,7 +987,6 @@ impl<'a> Compiler<'a> {
     fn part(&mut self, v: &Value) -> Result<Value> {
         let mut v = self.inline_ref(v)?;
         let Some(m) = v.as_object_mut() else { return Ok(v) };
-        self.check_shapes(m)?;
         if m.contains_key("unevaluatedProperties") {
             if ["allOf", "anyOf", "oneOf"].iter().any(|k| m.contains_key(*k)) {
                 self.reject_keywords(m, &["unevaluatedProperties"])?;
@@ -1307,19 +1377,18 @@ impl<'a> Compiler<'a> {
                     return p.max < q.min || q.max < p.min;
                 }
                 let range = |s: &NumberSpec| match s.int {
-                    Some(i) => (
-                        Some(Bound { value: i.min as f64, exclusive: false }),
-                        Some(Bound { value: i.max as f64, exclusive: false }),
-                    ),
+                    Some(i) => {
+                        let whole = |mant| Some(Bound { exact: Decimal { mant, exp: 0 }, value: mant as f64, exclusive: false });
+                        (whole(i.min), whole(i.max))
+                    }
                     None => (s.min, s.max),
                 };
                 let ((xl, xh), (yl, yh)) = (range(x), range(y));
                 let before = |hi: Option<Bound>, lo: Option<Bound>| match (hi, lo) {
-                    (Some(h), Some(l)) => {
-                        h.value < l.value
-                            // Above 2^53, two different limits can round to the same value.
-                            || (h.value == l.value && (h.exclusive || l.exclusive) && h.value.abs() < EXACT_F64)
-                    }
+                    (Some(h), Some(l)) => match h.exact.compare(l.exact) {
+                        Ordering::Less => true,
+                        order => order == Ordering::Equal && (h.exclusive || l.exclusive),
+                    },
                     _ => false,
                 };
                 before(xh, yl) || before(yh, xl)
@@ -1488,15 +1557,8 @@ fn with_numeric_limits(mut schema: Value) -> Result<Value> {
 /// The stricter of two limits.
 fn pick_number(a: &Value, b: &Value, want_max: bool) -> Result<Value> {
     ensure!(a.is_number() && b.is_number(), "JSON Schema limits must be numbers, not {a} and {b}");
-    let whole = |v: &Value| {
-        let exact = |f: &f64| f.fract() == 0.0 && f.abs() < 1e30;
-        exact_integer(v).or_else(|| v.as_f64().filter(exact).map(|f| f as i128))
-    };
-    if let (Some(x), Some(y)) = (whole(a), whole(b)) {
-        return Ok(if (y > x) == want_max { b.clone() } else { a.clone() });
-    }
-    let (x, y) = (a.as_f64().unwrap_or(0.0), b.as_f64().unwrap_or(0.0));
-    Ok(if (y > x) == want_max { b.clone() } else { a.clone() })
+    let (Some(x), Some(y)) = (Decimal::new(a), Decimal::new(b)) else { bail!("JSON Schema limits must be finite") };
+    Ok(if (y.compare(x) == Ordering::Greater) == want_max { b.clone() } else { a.clone() })
 }
 
 fn intersect_types(a: &Value, b: &Value) -> Result<Value> {

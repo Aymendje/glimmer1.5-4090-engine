@@ -56,6 +56,10 @@ struct Args {
     #[arg(long, requires = "paged_prompt_tokens")]
     paged_prefix_tokens: Option<usize>,
 
+    /// Also compare the replies without drafts in every parity case, not only after a difference. Takes half as long again.
+    #[arg(long, requires = "paged_parity")]
+    paged_controls: bool,
+
     #[arg(long, default_value_t = 3)]
     repeats: usize,
 
@@ -200,6 +204,14 @@ fn first_difference(a: &[u32], b: &[u32]) -> Option<usize> {
 }
 
 /// Print reply text as it arrives: the answer to stdout, reasoning to stderr.
+/// The last line of the parity suite. `drifted` lists the differences that `--allow-parity-drift` let pass.
+fn suite_result(drifted: &[String]) -> String {
+    match drifted.len() {
+        0 => "ALL PARITY, PREFILL, CUDA-GRAPH & DDR4 KV PARKING CHECKS PASSED!".into(),
+        n => format!("NO STRICT PARITY: {n} allowed difference{} ({}). The other checks passed.", if n == 1 { "" } else { "s" }, drifted.join("; ")),
+    }
+}
+
 fn print_deltas(deltas: Vec<StreamDelta>) {
     for d in deltas {
         match d {
@@ -259,6 +271,7 @@ fn main() -> Result<()> {
     if paged { return paged::run(&mut engine, &args); }
 
     if args.parity_suite {
+        let mut drifted = Vec::new();
         println!("\n=== [1/4] Greedy 52-Layer Parity Check ===");
         let m1 = vec![user_message("What is 17 * 23? Answer with just the number.")];
         let ChatRun { reply: r1, stats: s1, .. } = run_chat(&mut engine, "long", &m1, "low", 128)?;
@@ -345,6 +358,7 @@ fn main() -> Result<()> {
                     print_scores(&mut engine, &code_msg, &t_pl[..at], ids)?;
                     ensure!(args.allow_parity_drift, "DFLASH 2 PARITY FAIL: {report}");
                     println!("  -> WARNING (--allow-parity-drift): {report}");
+                    drifted.push(format!("DFlash 2 against plain decoding, from token {at}"));
                 }
             }
         }
@@ -434,9 +448,10 @@ fn main() -> Result<()> {
             let warm = engine.tokenizer.decode(&warm, true);
             ensure!(args.allow_parity_drift, "REWIND FAIL: token {at} differs from a fresh start: {warm:?}");
             println!("  -> WARNING (--allow-parity-drift): token {at} differs from a fresh start: {warm:?}");
+            drifted.push(format!("rewinding against a fresh start, from token {at}"));
         }
 
-        println!("\n=== [4/4] ALL PARITY, PREFILL, CUDA-GRAPH & DDR4 KV PARKING CHECKS PASSED! ===");
+        println!("\n=== [4/4] {} ===", suite_result(&drifted));
         return Ok(());
     }
 
@@ -555,6 +570,13 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn allowed_drift_shows_in_the_last_line_of_the_suite() {
+        assert!(suite_result(&[]).contains("PASSED"));
+        let two = suite_result(&["one".into(), "two".into()]);
+        assert!(two.contains("NO STRICT PARITY: 2 allowed differences (one; two)") && !two.contains("PASSED"), "{two}");
+    }
 
     #[test]
     fn a_reply_that_stops_early_is_a_difference() {

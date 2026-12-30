@@ -173,7 +173,7 @@ On the RTX 4090:
 - `glimmer-cli --model-dir /models --check-decisions` writes short constrained replies and works out every token choice again from the same scores, by the definition of the sampler. It takes about two minutes. `GLIMMER_DFLASH_TREE=0` and `--no-cuda-graph` check the other decoding paths. Where drafted and plain replies part, it prints both runs' scores. It does not cover the first token of a reply, penalties, logit bias, pictures, or pausing and restoring.
 - `glimmer-cli --model-dir /models --check-drafts` runs drafts that are known to be right and compares their scores with plain decoding, by position. Other drafts, other replies and leftovers in the cache must not change a bit, and mistakes put in on purpose show how far off a real one would be. A single row of scores too far from plain decoding fails it, and so does a clear favourite that is no longer the best token. It takes about two minutes.
 - `glimmer-cli --model-dir /models --parity-suite` compares drafted and plain decoding token by token. They can differ where two tokens have close scores; add `--allow-parity-drift` to go on after such a difference.
-- `GLIMMER_ZE=1 glimmer-cli --model-dir /models --paged-parity` compares whole replies as the server writes them (drafts, graphs, shared beginnings) with plain ones, for 1 to 16 replies at once. It lists every reply that differs, by how much each side preferred its token, and whether the difference is still there without drafts or with the same shared beginning. It fails if any reply differs, which is currently the case (see Next Steps in [ARCHITECTURE.md](ARCHITECTURE.md)). `--paged-batch` and `--paged-prompt-tokens` choose a single case.
+- `GLIMMER_ZE=1 glimmer-cli --model-dir /models --paged-parity` compares whole replies as the server writes them (drafts, graphs, shared beginnings) with plain ones, for 1 to 16 replies at once. It lists every reply that differs, by how much each side preferred its token, and whether the difference is still there without drafts or with the same shared beginning. It fails if any reply differs, which is currently the case (see Next Steps in [ARCHITECTURE.md](ARCHITECTURE.md)). `--paged-batch` and `--paged-prompt-tokens` choose a single case. With `--paged-controls`, it also finds replies that differ only without drafts.
 
 ### Push Vision Streaming CLI
 
@@ -242,6 +242,9 @@ With `reasoning_effort: "off"`, this model rarely calls a tool. It answers direc
 
 - A schema that can't be enforced exactly gets HTTP 400 and an explanation. This covers `pattern`, `patternProperties`, `uniqueItems`, `contains`, `not`, `if`, a fractional `multipleOf`, a `oneOf` whose options overlap, and schemas that nothing can satisfy.
 - Keys that the schema doesn't declare are allowed, as the JSON Schema standard says. Set `strict: true` or `additionalProperties: false` to forbid them.
+- A keyword with a value of the wrong type (`"properties": 1`, `"uniqueItems": "yes"`) gets HTTP 400, wherever it is in the schema.
+- Number limits are compared digit by digit. Whole limits up to 64 bits are exact, others are read as a 64-bit float, so write them with at most 15 digits.
+- With `unevaluatedProperties: false` next to `anyOf`, a reply has the keys of one alternative only, even if the standard would allow the keys of several.
 - A reply cut off by `max_tokens` can still be incomplete JSON. Check that `finish_reason` isn't `length`.
 
 ### Tool Calls, Stop Sequences and Cut-Off Replies

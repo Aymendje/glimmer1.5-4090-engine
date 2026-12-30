@@ -3,8 +3,8 @@
 #
 # Docker creates a missing bind-mounted folder as root, and earlier versions of this image wrote to it
 # as root. So when started as root, first give the snapshot folders and the files the server wrote there
-# to that user (GLIMMER_UID may have changed since), then give up root for good. Other files in the folder
-# are left alone. Started as another user (`docker run --user`), change nothing.
+# to that user (GLIMMER_UID may have changed since), then give up root for good. Everything else in the
+# folder is left alone, links included. Started as another user (`docker run --user`), change nothing.
 set -eu
 
 server=/usr/local/bin/glimmer-server
@@ -20,13 +20,19 @@ as_user() {
 }
 
 for dir in /slots /slots/paused; do
-    if [ -d "$dir" ] && ! as_user test -w "$dir"; then
-        chown "$uid:$gid" "$dir" || echo "warning: $dir is not writable for user $uid" >&2
+    if [ -d "$dir" ] && [ ! -L "$dir" ] && ! as_user test -w "$dir"; then
+        chown -h "$uid:$gid" "$dir" || echo "warning: $dir is not writable for user $uid" >&2
     fi
 done
-if [ -d /slots ]; then
-    find /slots -xdev -mindepth 1 -maxdepth 2 \( -path '/slots/radix*' -o -path '/slots/paused' -o -path '/slots/paused/job_*' \) \
-        ! -type l ! -user "$uid" -exec chown -h "$uid:$gid" {} + 2>/dev/null ||
+# The names that kv_cache.rs and scheduler.rs write, and no others.
+set_of_files='/slots/radix-[0-9a-fA-F]{32}'
+cache_file='radix_[0-9]{2,}\.kvpaged'
+files="/slots/(radix\\.current|$cache_file|paused/job_[0-9]+_(swa|global)\\.bin)"
+files="$files|$set_of_files/($cache_file|radix_[0-9]{2,}\\.part|new-manifest)"
+if [ -d /slots ] && [ ! -L /slots ]; then
+    find /slots -xdev -regextype posix-extended -mindepth 1 -maxdepth 2 ! -user "$uid" \
+        \( -type d -regex "$set_of_files|/slots/paused" -o -type f -regex "$files" \) \
+        -exec chown -h "$uid:$gid" {} + 2>/dev/null ||
         echo "warning: some saved cache files in /slots don't belong to user $uid" >&2
 fi
 

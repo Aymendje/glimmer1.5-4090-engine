@@ -1514,8 +1514,7 @@ fn pause_job(
         job.req.priority,
         global_offload.is_some(),
     );
-    let index = paused.partition_point(|p| p.job.req.priority >= job.req.priority);
-    paused.insert(index, PausedJob {
+    enqueue_paused(paused, PausedJob {
         job,
         was_decoding,
         swa_offload: OffloadedBuf::Pinned(swa_pinned),
@@ -1523,6 +1522,48 @@ fn pause_job(
         paused_at: Instant::now(),
     });
     Ok(())
+}
+
+/// The front resumes first: the highest priority, then whoever has waited longest.
+fn enqueue_paused(paused: &mut VecDeque<PausedJob>, pj: PausedJob) {
+    let index = paused.partition_point(|p| p.job.req.priority >= pj.job.req.priority);
+    paused.insert(index, pj);
+}
+
+/// Whether to continue with a paused job before the next new one, given their priorities.
+fn paused_goes_first(new: Option<u8>, paused: Option<u8>) -> bool {
+    paused.is_some_and(|p| new.is_none_or(|n| p >= n))
+}
+
+/// Who else wants the GPU while a prompt is being read.
+#[derive(Debug, Clone, Copy, Default)]
+struct Others {
+    running: bool,
+    paused: bool,
+    /// A prefix that several requests share is being read.
+    prewarm: bool,
+    /// The priority of the first request in the queue.
+    queued: Option<u8>,
+}
+
+#[derive(Debug, PartialEq)]
+enum NextChunk {
+    /// Read on, and start the budget of this round again.
+    Alone,
+    /// Read on within the budget of this round.
+    Same,
+    LetOthers,
+}
+
+/// What to do after one chunk of a prompt, if there is more of it.
+fn next_chunk(others: Others, is_short: bool) -> NextChunk {
+    let alone = !others.running && !others.paused && !others.prewarm;
+    match others.queued {
+        None if alone => NextChunk::Alone,
+        Some(_) if alone => NextChunk::LetOthers,
+        None | Some(0) if is_short => NextChunk::Same,
+        _ => NextChunk::LetOthers,
+    }
 }
 
 /// Cache the first `len` tokens of `job` with the state its slot is in now. `len` may lie a little behind
@@ -2292,13 +2333,7 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                     let top_pending_prio = next_pending.map(|i| pending[i].req.priority);
                     let top_paused_prio = paused.front().map(|p| p.job.req.priority);
 
-                    let should_resume_paused = match (top_pending_prio, top_paused_prio) {
-                        (Some(pp), Some(zp)) => zp >= pp, // Resume paused before new jobs of same/lower priority!
-                        (None, Some(_)) => true,
-                        _ => false,
-                    };
-
-                    if should_resume_paused {
+                    if paused_goes_first(top_pending_prio, top_paused_prio) {
                         let Some(mut pj) = paused.pop_front() else { break };
                         // Leave room to generate, or the job would be paused again right away.
                         let want_p = (pj.job.seq_len + PAGE_SIZE * 4).min(cfg.max_ctx).div_ceil(PAGE_SIZE);
@@ -2754,19 +2789,17 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                                 let _ = engine.wait_prefill_tail();
                                 let fast_running = fast || active_prefill.iter().chain(&active_decode).any(|j| j.req.priority > 0);
                                 drain_cmds(&mut inbox, fast_running, &mut cmd_rx, &mut engine, &mut pending, &mut next_job_id, &mut shutdown_ack);
-                                // A paused job or a prefix that is being read has to get its turn as well.
-                                let alone = active_decode.is_empty() && active_prefill.is_empty()
-                                    && paused.is_empty() && prewarm.is_none();
-                                let go_on = shutdown_ack.is_none()
-                                    && !job.req.cancel.load(Ordering::Relaxed)
-                                    && if alone {
-                                        pending.is_empty()
-                                    } else {
-                                        is_short && pending.front().is_none_or(|j| j.req.priority == 0)
-                                    };
-                                if go_on {
+                                let others = Others {
+                                    running: !active_decode.is_empty() || !active_prefill.is_empty(),
+                                    paused: !paused.is_empty(),
+                                    prewarm: prewarm.is_some(),
+                                    queued: pending.front().map(|j| j.req.priority),
+                                };
+                                let next = next_chunk(others, is_short);
+                                let stopped = shutdown_ack.is_some() || job.req.cancel.load(Ordering::Relaxed);
+                                if !stopped && next != NextChunk::LetOthers {
                                     active_prefill.push_front(job);
-                                    if alone {
+                                    if next == NextChunk::Alone {
                                         prefill_toks_this_tick = 0; // nobody else to take turns with
                                     }
                                     continue;
@@ -3433,6 +3466,47 @@ mod tests {
             event_tx,
         };
         (req, events)
+    }
+
+    #[test]
+    fn a_long_prompt_lets_paused_jobs_and_shared_prefixes_have_their_turn() {
+        let nobody = Others::default();
+        for is_short in [false, true] {
+            assert_eq!(next_chunk(nobody, is_short), NextChunk::Alone);
+            assert_eq!(next_chunk(Others { queued: Some(0), ..nobody }, is_short), NextChunk::LetOthers);
+        }
+        for busy in [
+            Others { paused: true, ..nobody },
+            Others { prewarm: true, ..nobody },
+            Others { running: true, ..nobody },
+            Others { paused: true, prewarm: true, running: true, queued: None },
+        ] {
+            for queued in [None, Some(0), Some(1)] {
+                let others = Others { queued, ..busy };
+                assert_eq!(next_chunk(others, false), NextChunk::LetOthers, "{others:?}");
+                // The rest of a short prompt goes first, except before a voice command.
+                let expected = if queued == Some(1) { NextChunk::LetOthers } else { NextChunk::Same };
+                assert_eq!(next_chunk(others, true), expected, "{others:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn paused_jobs_resume_by_priority_and_then_in_order() {
+        let mut paused = VecDeque::new();
+        for (id, priority) in [(1, 0), (2, 1), (3, 0), (4, 2), (5, 1), (6, 0)] {
+            let (mut req, _events) = test_request(None);
+            req.priority = priority;
+            let job = ActiveJob { id, ..test_job(req) };
+            enqueue_paused(&mut paused, PausedJob {
+                job, was_decoding: true, swa_offload: OffloadedBuf::default(), global_offload: None, paused_at: Instant::now(),
+            });
+        }
+        // Their memory is given up from the back of this list.
+        assert_eq!(paused.iter().map(|p| p.job.id).collect::<Vec<_>>(), [4, 2, 5, 1, 3, 6]);
+
+        assert!(paused_goes_first(None, Some(0)) && !paused_goes_first(None, None) && !paused_goes_first(Some(0), None));
+        assert!(paused_goes_first(Some(0), Some(0)) && paused_goes_first(Some(0), Some(1)) && !paused_goes_first(Some(1), Some(0)));
     }
 
     fn test_job(req: JobRequest) -> ActiveJob {

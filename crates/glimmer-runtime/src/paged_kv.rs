@@ -105,6 +105,7 @@ enum OffloadedInner {
     Nvme { path: PathBuf, len: usize },
 }
 
+#[derive(Default)]
 pub struct OffloadedBuf(Option<OffloadedInner>);
 
 impl OffloadedBuf {

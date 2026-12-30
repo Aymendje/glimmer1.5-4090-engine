@@ -225,6 +225,15 @@ fn same_as(plain: &Scored, candidate: &Scored, other: &Scored) -> &'static str {
     }
 }
 
+/// The leads for a difference at token `at`, from the runs that were repeated to get scores. Each side is the
+/// first run and its repetition. They have to have written the same up to there, or the scores belong to other text.
+fn leads_at(at: usize, plain: [&Scored; 2], candidate: [&Scored; 2]) -> std::result::Result<[f64; 2], &'static str> {
+    let same = |[first, again]: [&Scored; 2]| first_difference(&first.tokens, &again.tokens).is_none_or(|n| n > at);
+    if !same(plain) || !same(candidate) { return Err("a run did not repeat its reply"); }
+    if at == 0 { return Err("the first token has no list of scores"); }
+    leads(plain[1], candidate[1]).ok_or("a reply ends here, or a token is not among the best")
+}
+
 /// The leads where two greedy replies part: how far each run had its own token ahead of the other's.
 fn leads(plain: &Scored, candidate: &Scored) -> Option<[f64; 2]> {
     let at = first_difference(&plain.tokens, &candidate.tokens)?;
@@ -242,6 +251,10 @@ struct Parity {
     failed: Vec<String>,
     /// The largest lead of a greedy token that the other run did not choose, and where.
     clearest: Option<(f64, String)>,
+    /// Replies that came out differently when the same run was repeated to get its scores.
+    changed: usize,
+    /// Replies where plain and candidate agree, but the candidate without drafts does not (`--paged-controls`).
+    control_only: usize,
 }
 
 impl Parity {
@@ -253,14 +266,29 @@ impl Parity {
         ensure!(prompts.len() > MAX_DFLASH_SLOTS || test.verify_rows > 0, "all rows stopped before verification");
         let apart = differences(&plain.outputs, &test.outputs)?;
         self.note(&name, prompts.len(), apart.len());
+        let graphs = if args.no_cuda_graph { "without graphs" } else { "with graphs" };
+        if args.paged_controls {
+            let undrafted = run(Mode::NoDrafts, false)?.outputs;
+            for (i, at) in differences(&plain.outputs, &undrafted)? {
+                if apart.iter().any(|a| a.0 == i) { continue; }
+                println!("CONTROL {name} slot={i}: only the candidate without drafts ({graphs}) differs, from token {at}");
+                self.control_only += 1;
+            }
+        }
         if apart.is_empty() {
             println!("PASS {name} prefix={} verification_rows={} steps={}", test.prefix, test.verify_rows, test.steps);
             return Ok(());
         }
-        println!("DIFFERENT {name}: {} of {} replies. Shared beginning: plain {}, candidate {} tokens",
+        println!("DIFFERENT {name}: {} of {} replies. Shared beginning: plain {}, candidate {} tokens, {graphs}",
             apart.len(), prompts.len(), plain.prefix, test.prefix);
         // The choices are checked on the way.
         let (scored, again) = (run(Mode::Plain, true)?.outputs, run(Mode::Production, true)?.outputs);
+        for (run, first, second) in [("plain", &plain.outputs, &scored), ("candidate", &test.outputs, &again)] {
+            for (i, at) in differences(first, second)? {
+                println!("  slot={i}: {run} wrote something else from token {at} when it ran again");
+                self.changed += 1;
+            }
+        }
         let undrafted = run(Mode::NoDrafts, true)?.outputs;
         let shared = if plain.prefix == test.prefix { None } else { Some(run(Mode::PlainShared, true)?) };
         if let Some(s) = &shared { ensure!(s.prefix == test.prefix, "the control shares another beginning"); }
@@ -269,9 +297,14 @@ impl Parity {
             println!("  slot={i} token={at} plain={:?} candidate={:?}", plain.outputs[i].tokens.get(at), test.outputs[i].tokens.get(at));
             println!("    Once more: {}", parting(p, c, ["plain", "candidate"], Some(("Candidate without drafts", &undrafted[i])))
                 .as_deref().unwrap_or("no difference"));
-            if let Some(found) = leads(p, c).filter(|_| sample.temperature == 0.0) {
-                println!("    Leads: plain {:.3}, candidate {:.3}", found[0], found[1]);
-                self.lead(found, &format!("{name} slot={i}"));
+            if sample.temperature == 0.0 {
+                match leads_at(at, [&plain.outputs[i], p], [&test.outputs[i], c]) {
+                    Ok(found) => {
+                        println!("    Leads: plain {:.3}, candidate {:.3}", found[0], found[1]);
+                        self.lead(found, &format!("{name} slot={i}"));
+                    }
+                    Err(why) => println!("    Leads: unavailable, {why}"),
+                }
             }
             println!("    Candidate without drafts: {}", same_as(p, c, &undrafted[i]));
             if let Some(s) = &shared { println!("    Plain with the same shared beginning: {}", same_as(p, c, &s.outputs[i])); }
@@ -294,6 +327,8 @@ impl Parity {
     fn finish(&self) -> Result<()> {
         println!("{} of {} cases and {} of {} replies differ", self.failed.len(), self.cases, self.different, self.replies);
         if let Some((lead, place)) = &self.clearest { println!("The clearest greedy difference has a lead of {lead:.3}: {place}"); }
+        if self.changed > 0 { println!("{} replies changed when the same run was repeated", self.changed); }
+        if self.control_only > 0 { println!("{} more replies differ only without drafts", self.control_only); }
         ensure!(self.failed.is_empty(), "paged parity failed in {} of {} cases: {}", self.failed.len(), self.cases, self.failed.join(", "));
         Ok(())
     }
@@ -403,6 +438,22 @@ mod tests {
         let mut parity = Parity::default();
         for (found, place) in [([0.1, 0.05], "x"), ([0.01, 0.3], "y"), ([0.2, 0.2], "z")] { parity.lead(found, place); }
         assert_eq!(parity.clearest, Some((0.3, "y".into())));
+    }
+
+    #[test]
+    fn leads_need_a_repeated_run_that_wrote_the_same() {
+        let a = reply(&[1, 3, 8], &[&[], &[(3, 7.5), (4, 7.25)], &[]]);
+        let b = reply(&[1, 4, 8], &[&[], &[(4, 7.5), (3, 7.0)], &[]]);
+        assert_eq!(leads_at(1, [&a, &a], [&b, &b]), Ok([0.25, 0.5]));
+        // A change after the difference doesn't matter, one up to it does.
+        assert_eq!(leads_at(1, [&reply(&[1, 3, 9], &[]), &a], [&b, &b]), Ok([0.25, 0.5]));
+        for other in [&[1, 5, 8][..], &[2, 3, 8], &[1]] {
+            assert!(leads_at(1, [&reply(other, &[]), &a], [&b, &b]).unwrap_err().contains("repeat"));
+            assert!(leads_at(1, [&a, &a], [&reply(other, &[]), &b]).unwrap_err().contains("repeat"));
+        }
+        let (x, y) = (reply(&[1], &[&[]]), reply(&[2], &[&[]]));
+        assert!(leads_at(0, [&x, &x], [&y, &y]).unwrap_err().contains("first token"));
+        assert!(leads_at(1, [&a, &a], [&x, &x]).unwrap_err().contains("ends here"));
     }
 
     #[test]
