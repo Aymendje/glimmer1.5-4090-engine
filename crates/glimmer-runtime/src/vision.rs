@@ -104,6 +104,29 @@ struct AsyncVisionStreamer {
     ev_h2d_done: [CudaEvent; 2],
     ev_compute_done: [CudaEvent; 2],
     slot_stride_bytes: usize,
+    /// The first layers, ready for the GPU. Copying them out of the model file for each picture takes longer than
+    /// sending them, and for small pictures longer than everything else.
+    kept: Vec<(PinnedHostBuf, PackedLayerOffsets)>,
+}
+
+impl AsyncVisionStreamer {
+    /// Send layer `il` to its half of `ws_wtmp`, after the layer that is there now has been used.
+    fn send_layer(&mut self, vis: &GlimmerVisionEncoder, il: usize, ws_wtmp: &GpuBuf) -> Result<PackedLayerOffsets> {
+        let slot = il & 1;
+        let packed = match self.kept.get(il) {
+            Some((_, offsets)) => *offsets,
+            None => {
+                // The copy before last must have left this buffer.
+                if il >= 2 { self.ev_h2d_done[slot].sync()?; }
+                vis.pack_layer_into_pinned(il, &mut self.pin_slots[slot])?
+            }
+        };
+        let source = self.kept.get(il).map_or(&self.pin_slots[slot], |k| &k.0);
+        self.copy_stream.wait_event(&self.ev_compute_done[slot])?;
+        ws_wtmp.copy_from_pinned_at(slot * self.slot_stride_bytes, source, packed.total_bytes, &self.copy_stream)?;
+        self.ev_h2d_done[slot].record(&self.copy_stream)?;
+        Ok(packed)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -452,6 +475,7 @@ impl GlimmerVisionEncoder {
             ev_h2d_done: [CudaEvent::new()?, CudaEvent::new()?],
             ev_compute_done: [CudaEvent::new()?, CudaEvent::new()?],
             slot_stride_bytes,
+            kept: Vec::new(),
         };
 
         eprintln!(
@@ -580,6 +604,29 @@ impl GlimmerVisionEncoder {
             up_w: offs[12], up_b: offs[13], down_w: offs[14], down_b: offs[15],
             total_bytes,
         })
+    }
+
+    /// Main memory that `keep_layer` fills in the end.
+    pub fn kept_bytes(&self) -> usize {
+        self.n_layers * self.streamer.lock().unwrap().slot_stride_bytes
+    }
+
+    /// Prepare one more layer for good. Returns false if there is none left, or no memory for it.
+    pub fn keep_layer(&self) -> bool {
+        let mut st = self.streamer.lock().unwrap();
+        let il = st.kept.len();
+        if il >= self.n_layers { return false; }
+        let kept = PinnedHostBuf::alloc(st.slot_stride_bytes).and_then(|mut buf| {
+            let offsets = self.pack_layer_into_pinned(il, &mut buf)?;
+            Ok((buf, offsets))
+        });
+        match kept {
+            Ok(layer) => { st.kept.push(layer); true }
+            Err(e) => {
+                eprintln!("[glimmer-vision] Kept {il} of {} layers ready in main memory: {e:#}", self.n_layers);
+                false
+            }
+        }
     }
 
     fn upload_f16_via_pinned(&self, name: &str, dst_w: &GpuBuf, stream: &CudaStream) -> Result<()> {
@@ -865,14 +912,10 @@ impl GlimmerVisionEncoder {
             st.ev_compute_done[1].record(stream)?;
 
             // Prime layer 0 into slot 0 (GPU-side wait on ev_compute_done[0], zero CPU stall!)
-            let mut cur_off = self.pack_layer_into_pinned(0, &mut st.pin_slots[0])?;
-            st.copy_stream.wait_event(&st.ev_compute_done[0])?;
-            ws_wtmp.copy_from_pinned_at(0, &st.pin_slots[0], cur_off.total_bytes, &st.copy_stream)?;
-            st.ev_h2d_done[0].record(&st.copy_stream)?;
+            let mut cur_off = st.send_layer(self, 0, ws_wtmp)?;
 
             for il in 0..self.n_layers {
                 let cur_slot = il & 1;
-                let next_slot = cur_slot ^ 1;
                 let base_off = cur_slot * slot_stride;
 
                 // Wait for layer `il` DMA to land in ws_wtmp[cur_slot], then queue ALL compute for layer `il`!
@@ -937,23 +980,9 @@ impl GlimmerVisionEncoder {
                 // Mark cur_slot free for next overwrite once compute finishes layer `il`
                 st.ev_compute_done[cur_slot].record(stream)?;
 
-                // Zero-stall async DMA: wait on CPU ONLY for previous H2D from `pin_slots[next_slot]`
-                // (already done long ago!), pack `il+1` in parallel with GPU compute, and defer the
-                // `ev_compute_done[next_slot]` wait to `copy_stream` on the GPU!
+                // Prepare and send the next layer while this one is computed.
                 if il + 1 < self.n_layers {
-                    if il >= 1 {
-                        st.ev_h2d_done[next_slot].sync()?;
-                    }
-                    let next_off = self.pack_layer_into_pinned(il + 1, &mut st.pin_slots[next_slot])?;
-                    st.copy_stream.wait_event(&st.ev_compute_done[next_slot])?;
-                    ws_wtmp.copy_from_pinned_at(
-                        next_slot * slot_stride,
-                        &st.pin_slots[next_slot],
-                        next_off.total_bytes,
-                        &st.copy_stream,
-                    )?;
-                    st.ev_h2d_done[next_slot].record(&st.copy_stream)?;
-                    cur_off = next_off;
+                    cur_off = st.send_layer(self, il + 1, ws_wtmp)?;
                 }
             }
             st.copy_stream.sync()?;

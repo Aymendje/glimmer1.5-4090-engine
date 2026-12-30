@@ -1878,15 +1878,22 @@ fn free_vram_pages_from_paused(
     enforce_paused_ddr4_budget(paused, budget, paused_dir);
 }
 
-/// Whether the machine has plenty of RAM for the whole prefix cache (about 7 GiB). If not, it is
-/// allocated only as entries are made.
-fn can_allocate_ahead(engine: &GlimmerEngine) -> bool {
-    let need = (MAX_SWA_SNAPSHOTS + 2) * (engine.kv.swa_slot_total_bytes() + engine.kv.ring_bytes);
+/// What to allocate while the server is idle: the whole prefix cache (about 7 GiB), and the picture encoder's
+/// layers (3.5 GiB). Only on a machine with plenty of RAM, otherwise as entries are made or not at all.
+fn allocate_ahead(engine: &GlimmerEngine) -> (bool, bool) {
+    let cache = (MAX_SWA_SNAPSHOTS + 2) * (engine.kv.swa_slot_total_bytes() + engine.kv.ring_bytes);
+    let layers = engine.vision.as_ref().map_or(0, |v| v.kept_bytes());
     let available = std::fs::read_to_string("/proc/meminfo").ok().and_then(|info| {
         let kb = info.lines().find_map(|l| l.strip_prefix("MemAvailable:"))?;
         kb.trim().strip_suffix("kB")?.trim().parse::<usize>().ok()
     });
-    engine.kv.max_batch > 1 && available.is_some_and(|kb| kb * 1024 >= 3 * need)
+    let plenty = |need: usize| engine.kv.max_batch > 1 && available.is_some_and(|kb| kb * 1024 >= 3 * need);
+    let keep_layers = match std::env::var("GLIMMER_VISION_KEEP").as_deref() {
+        Ok("0") => false,
+        Ok("1") => true,
+        _ => plenty(cache + layers),
+    };
+    (plenty(cache), keep_layers && layers > 0)
 }
 
 /// Paused jobs don't survive a restart, but after a crash their files do.
@@ -1951,7 +1958,7 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
             let mut pool = PagedKvPool::new(cfg.max_ctx, engine.kv.max_batch);
             pool.ring_slack = engine.kv.swa_ring - engine.weights.hparams.swa_window;
-            let allocate_ahead = can_allocate_ahead(&engine);
+            let (mut fill_cache, mut keep_layers) = allocate_ahead(&engine);
             if let Some(ref snap_dir) = cfg.slot_snapshot_dir {
                 if let Err(e) = engine.kv.load_paged_radix_from_dir(&mut pool, snap_dir, &engine.stream) {
                     eprintln!("[glimmer-server] Warning: could not restore cache snapshots: {e}");
@@ -2185,7 +2192,11 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                             break Some(cmd);
                         }
                         // One buffer at a time, so that a request never waits for more than one.
-                        if !allocate_ahead || !engine.kv.allocate_ahead(MAX_SWA_SNAPSHOTS) {
+                        fill_cache = fill_cache && engine.kv.allocate_ahead(MAX_SWA_SNAPSHOTS);
+                        if !fill_cache {
+                            keep_layers = keep_layers && engine.vision.as_ref().is_some_and(|v| v.keep_layer());
+                        }
+                        if !fill_cache && !keep_layers {
                             break cmd_rx.blocking_recv();
                         }
                     };
