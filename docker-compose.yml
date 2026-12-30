@@ -2,7 +2,7 @@ name: glimmer1.5-4090-engine
 
 services:
   glimmer:
-    image: glimmer1.5-4090-engine:2.20.1
+    image: glimmer1.5-4090-engine:2.20.2
     build:
       context: .
       dockerfile: Dockerfile

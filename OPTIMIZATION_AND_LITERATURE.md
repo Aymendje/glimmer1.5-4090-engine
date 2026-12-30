@@ -1,6 +1,6 @@
 # `glimmer1.5-4090-engine` — Optimization Ledger, Research Literature & Audit Tracker
 
-> **Version**: `v2.20.1`  
+> **Version**: `v2.20.2`  
 > **Companion Documents**: [README.md](README.md) (quickstart & flags) · [ARCHITECTURE.md](ARCHITECTURE.md) (kernels, memory layout & invariants)  
 > **Purpose**: Complete, auditable record of every optimization cycle (`v2.5.0 → v2.16.0`), rejected/refined experiments, research literature evaluation, and bug/security/optimization audit resolution status.
 

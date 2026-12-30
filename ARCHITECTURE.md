@@ -1,6 +1,6 @@
 # `glimmer1.5-4090-engine` — Technical Architecture & Engineering Reference
 
-> **Version**: `v2.20.1`  
+> **Version**: `v2.20.2`  
 > **Scope**: Complete technical blueprint of every kernel, memory layout, speculative decoding algorithm, KV cache invariant, streaming subsystem, security model, benchmark methodology, and lessons learned from Cycles 0–5 + `v2.11.x`–`v2.16.0`. See **[OPTIMIZATION_AND_LITERATURE.md](OPTIMIZATION_AND_LITERATURE.md)** for the full chronological A/B ledger, research literature survey, and audit resolution matrix.
 
 ---
@@ -344,6 +344,7 @@ Recording dead ends and subtle hardware findings saves contributors from re-runn
 | `v2.19.1` | Corrections to `v2.19.0`: the `top_p` cutoff no longer rounds very light tokens up, ordinary pictures get a turn every 3 s even if fast-lane pictures keep coming, requests that wait for their pictures count as queued, seeds beyond 64 bits are refused, temperatures below 0.00001 are used as they are. |
 | `v2.20.0` | Drafting for 5 to 8 replies at once, before only up to 4: about 57% more tokens per second with 5, 34% with 6 and 28% with 8, for about 200 MB more VRAM. `--check-drafts` has a limit for every single row and for a best token that changes, and `--paged-parity` runs every case. |
 | `v2.20.1` | Fixes: photos above about 24 megapixels were refused in `v2.20.0`, because the check for free memory counted their pixels twice and at the wrong moment. Password-protected and damaged Office files are refused, spreadsheets with prefixed tags are read, number limits in a schema never lead into a dead end, a damaged `radix.current` no longer stops the cache from being saved, a cancelled request stops its PDF and audio tools, and the job that resumes next is the last to leave the GPU. `--paged-parity` lists every reply that differs. |
+| `v2.20.2` | Photos up to 200 megapixels. Vision streams with tools think briefly by default, because without reasoning the model only claims to have used a tool. Malformed schemas and model files are refused, `2` and `2.0` are the same number, schemas with hundreds of alternatives are checked faster, a long prompt gives way to paused jobs, and the saved cache follows a changed `GLIMMER_UID`. `--check-kernels` covers the in-place, ABL and drafter kernels. |
 
 ---
 
