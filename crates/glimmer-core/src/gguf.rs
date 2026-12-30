@@ -322,6 +322,7 @@ impl GgufFile {
         ensure!(row_idx < rows, "row_idx {row_idx} >= rows {rows} for {name}");
         ensure!(out.len() == cols, "out len {} != cols {cols}", out.len());
         let (bs, bb) = info.dtype.block_size_and_bytes()?;
+        ensure!(cols % bs == 0, "a row of {name} has {cols} values, which is not a multiple of {bs}");
         let row_bytes = (cols / bs) * bb;
         let start = row_idx * row_bytes;
         dequantize_slice(info.dtype, &raw[start..start + row_bytes], out)
@@ -406,6 +407,11 @@ const KVALUES_IQ4NL: [i8; 16] = [
 ];
 
 pub fn dequantize_slice(dtype: GgmlType, raw: &[u8], out: &mut [f32]) -> Result<()> {
+    let (block, bytes) = dtype.block_size_and_bytes()?;
+    ensure!(
+        out.len() % block == 0 && raw.len() == out.len() / block * bytes,
+        "{} bytes do not hold {} values of type {dtype:?}", raw.len(), out.len()
+    );
     match dtype {
         GgmlType::F32 => {
             for (dst, chunk) in out.iter_mut().zip(raw.chunks_exact(4)) {
@@ -618,6 +624,16 @@ pub fn dequantize_slice(dtype: GgmlType, raw: &[u8], out: &mut [f32]) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn data_of_the_wrong_size_is_refused() {
+        let run = |dtype, bytes: usize, values: usize| dequantize_slice(dtype, &vec![0; bytes], &mut vec![0.0; values]).is_ok();
+        for (dtype, block, bytes) in [(GgmlType::F32, 1, 4), (GgmlType::F16, 1, 2), (GgmlType::Q2K, 256, 84), (GgmlType::Q6K, 256, 210)] {
+            assert!(run(dtype, 2 * bytes, 2 * block), "{dtype:?}");
+            assert!(!run(dtype, 2 * bytes - 1, 2 * block) && !run(dtype, bytes, 2 * block) && !run(dtype, 3 * bytes, 2 * block), "{dtype:?}");
+        }
+        assert!(!run(GgmlType::Q6K, 210, 255));
+    }
 
     #[test]
     fn f16_roundtrip_normal_and_zero() {

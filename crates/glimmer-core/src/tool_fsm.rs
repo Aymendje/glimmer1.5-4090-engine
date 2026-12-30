@@ -145,11 +145,17 @@ fn text_choices(doc: &Value, schema: &Value, depth: usize) -> Option<Vec<String>
         Value::String(t) => t.clone(),
         other => other.to_string(),
     };
+    // `type` next to the list can rule out some of its values.
+    let types = s.get("type").map_or(TypeSet::ALL, |t| schema_types(doc, &serde_json::json!({ "type": t })));
+    let of_type = |v: &&Value| types.0 & TypeSet::of_value(v).0 != 0;
     if let Some(c) = s.get("const") {
         return Some(vec![raw(c)]);
     }
-    if let Some(vals) = s.get("enum").and_then(Value::as_array).filter(|v| !v.is_empty()) {
-        return Some(vals.iter().map(raw).collect());
+    if let Some(vals) = s.get("enum").and_then(Value::as_array) {
+        let vals: Vec<String> = vals.iter().filter(of_type).map(raw).collect();
+        if !vals.is_empty() {
+            return Some(vals);
+        }
     }
     if s.get("type").and_then(Value::as_str) == Some("null") {
         return Some(vec!["null".to_string()]);
@@ -508,6 +514,18 @@ mod tests {
     fn fsm(params: Value) -> ToolCallFsm {
         let tool = json!({ "type": "function", "function": { "name": "t", "parameters": params } });
         ToolCallFsm::new(ToolParamSchema::from_tool_json(&tool).unwrap().1)
+    }
+
+    #[test]
+    fn listed_values_of_another_type_are_left_out() {
+        let one = |schema: Value, value: &str| call(json!({"type": "object", "properties": {"p": schema}}), &[("p", value)]);
+        let mixed = json!({"type": "string", "enum": ["a", 1, null]});
+        assert!(one(mixed.clone(), "a") && !one(mixed.clone(), "1") && !one(mixed, "null"));
+        let either = json!({"type": ["string", "null"], "enum": ["a", null, 1]});
+        assert!(one(either.clone(), "a") && one(either.clone(), "null") && !one(either, "1"));
+        assert!(one(json!({"enum": ["a", 1]}), "1"));
+        // A list without any value of its type says nothing useful.
+        assert!(one(json!({"type": "string", "enum": [1]}), "anything"));
     }
 
     /// Whether a whole call with these raw parameters is accepted and may end.

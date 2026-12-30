@@ -138,6 +138,7 @@ impl Exl3Blob {
         };
         let k = rec.k as usize;
         let n = rec.n as usize;
+        ensure!(k % 16 == 0 && n % 16 == 0 && k > 0 && n > 0 && rec.k2 > 0, "EXL3 tensor {name} has an invalid shape: {k} x {n}, k2 {}", rec.k2);
         // Sizes come from the file, so compute in u128: it can't overflow.
         let suh_start = u128::from(rec.offset) + 16;
         let suh_end = suh_start + 2 * k as u128;
@@ -159,5 +160,28 @@ impl Exl3Blob {
             svh_f16: &self.mmap[suh_end..svh_end],
             trellis: &self.mmap[svh_end..tr_end],
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn impossible_shapes_are_refused() {
+        let path = std::env::temp_dir().join(format!("glimmer-exl3-{}", std::process::id()));
+        std::fs::write(&path, [0u8; 4096]).unwrap();
+        let get = |k: u32, n: u32, k2: u16| {
+            let rec = Exl3Record { name: "w".into(), offset: 0, bytes: 0, groups: 0, k2, cb: 2, k, n };
+            let mmap = unsafe { Mmap::map(&File::open(&path).unwrap()).unwrap() };
+            let blob = Exl3Blob { mmap, records: HashMap::from([("w".to_string(), rec)]) };
+            blob.get("w").map(|t| t.unwrap().trellis.len()).map_err(|e| e.to_string())
+        };
+        assert_eq!(get(32, 64, 8), Ok(2 * 4 * 8 * 16));
+        for (k, n, k2) in [(40, 64, 8), (32, 65, 8), (32, 64, 0), (0, 64, 8), (32, 0, 8)] {
+            assert!(get(k, n, k2).unwrap_err().contains("invalid shape"), "{k} x {n}, {k2}");
+        }
+        assert!(get(1 << 16, 1 << 16, 8).unwrap_err().contains("out of bounds"));
+        std::fs::remove_file(path).unwrap();
     }
 }

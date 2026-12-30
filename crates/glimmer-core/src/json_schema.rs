@@ -410,7 +410,7 @@ impl<'a> Compiler<'a> {
         let out = match schema {
             Value::Bool(true) => Ok(ANY),
             Value::Bool(false) => Err(Unsatisfiable("schema is `false`".into()).into()),
-            Value::Object(m) => self.compile_map(m),
+            Value::Object(m) => self.check_shapes(m).and_then(|()| self.compile_map(m)),
             _ => Err(anyhow!("JSON Schema must be an object or a boolean")),
         };
         self.depth -= 1;
@@ -426,6 +426,22 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    /// Refuse keywords with a value of the wrong type. Reading them as if they were not there would accept anything.
+    fn check_shapes(&self, m: &Map<String, Value>) -> Result<()> {
+        if self.opts.lenient {
+            return Ok(());
+        }
+        for (k, v) in m {
+            let (ok, expected) = match k.as_str() {
+                "allOf" | "anyOf" | "oneOf" | "enum" | "required" | "prefixItems" => (v.is_array(), "a list"),
+                "$ref" => (v.is_string(), "a string"),
+                _ => continue,
+            };
+            ensure!(ok, "invalid JSON Schema: `{k}` must be {expected}");
+        }
+        Ok(())
+    }
+
     fn compile_map(&mut self, m: &Map<String, Value>) -> Result<NodeId> {
         if let Some(r) = m.get("$ref").and_then(Value::as_str) {
             let rest = constraints_without(m, "$ref");
@@ -435,7 +451,8 @@ impl<'a> Compiler<'a> {
             let Ok(target) = self.lookup_ref(r) else {
                 return self.unsupported(format!("cannot resolve $ref {r}"));
             };
-            let merged = self.merge(target, &Value::Object(rest))?;
+            let target = self.part(target)?;
+            let merged = self.merge(&target, &Value::Object(rest))?;
             return self.compile(&merged);
         }
         for kw in ["$dynamicRef", "$recursiveRef", "not", "if"] {
@@ -446,7 +463,7 @@ impl<'a> Compiler<'a> {
         if let Some(parts) = m.get("allOf").and_then(Value::as_array) {
             let mut merged = Value::Object(constraints_without(m, "allOf"));
             for p in parts {
-                merged = match self.merge(&merged, p) {
+                merged = match self.part(p).and_then(|p| self.merge(&merged, &p)) {
                     Ok(v) => v,
                     Err(_) if self.opts.lenient => merged,
                     Err(e) => return Err(e),
@@ -463,7 +480,7 @@ impl<'a> Compiler<'a> {
                 let compiled = if base.is_empty() {
                     self.compile(p)
                 } else {
-                    self.merge(&Value::Object(base.clone()), p).and_then(|v| self.compile(&v))
+                    self.part(p).and_then(|p| self.merge(&Value::Object(base.clone()), &p)).and_then(|v| self.compile(&v))
                 };
                 match compiled {
                     Ok(id) => ids.push(id),
@@ -482,7 +499,7 @@ impl<'a> Compiler<'a> {
         }
 
         if let Some(v) = m.get("const") {
-            if m.get("enum").and_then(Value::as_array).is_some_and(|e| !e.contains(v)) {
+            if m.get("enum").and_then(Value::as_array).is_some_and(|e| !e.iter().any(|x| same_value(x, v))) {
                 return Err(Unsatisfiable("`const` is not listed in `enum`".into()).into());
             }
             return self.compile_literals(m, std::slice::from_ref(v));
@@ -686,8 +703,10 @@ impl<'a> Compiler<'a> {
         // Keep generated multiples in the portable exact range for floating-point JSON clients.
         if step > (1 << 53) { bail!("unsupported JSON Schema multipleOf above 2^53"); }
         let exact = if step > 1 { 1 << 53 } else { INT_LIMIT };
+        let possible = first_multiple(lo, step) <= hi;
         let (lo, hi) = (lo.max(-exact), hi.min(exact));
         if first_multiple(lo, step) > hi {
+            ensure!(!possible, "unsupported JSON Schema limits: only numbers beyond the exact range of a float satisfy them");
             return Err(Unsatisfiable("no integer satisfies the numeric limits".into()).into());
         }
         Ok(NumberSpec { integer, min: None, max: None, int: Some(IntSpec { min: lo, max: hi, step }) })
@@ -886,10 +905,27 @@ impl<'a> Compiler<'a> {
         let out = if rest.is_empty() {
             self.inline_ref(target)
         } else {
-            self.merge(target, &Value::Object(rest))
+            self.part(target).and_then(|target| self.merge(&target, &Value::Object(rest)))
         };
         self.depth -= 1;
         out
+    }
+
+    /// A schema that is about to be combined with its parent. Its `unevaluatedProperties` only knows the keys it
+    /// lists itself, not those of the parent, so here it means the same as `additionalProperties`.
+    fn part(&mut self, v: &Value) -> Result<Value> {
+        let mut v = self.inline_ref(v)?;
+        let Some(m) = v.as_object_mut() else { return Ok(v) };
+        self.check_shapes(m)?;
+        if m.contains_key("unevaluatedProperties") {
+            if ["allOf", "anyOf", "oneOf"].iter().any(|k| m.contains_key(*k)) {
+                self.reject_keywords(m, &["unevaluatedProperties"])?;
+            }
+            if let Some(rule) = m.remove("unevaluatedProperties") {
+                m.entry("additionalProperties").or_insert(rule);
+            }
+        }
+        Ok(v)
     }
 
     /// A schema that accepts exactly the values both `a` and `b` accept.
@@ -963,7 +999,7 @@ impl<'a> Compiler<'a> {
                         .as_array()
                         .into_iter()
                         .flatten()
-                        .filter(|x| theirs.contains(x))
+                        .filter(|x| theirs.iter().any(|y| same_value(x, y)))
                         .cloned()
                         .collect();
                     if both.is_empty() {
@@ -971,6 +1007,7 @@ impl<'a> Compiler<'a> {
                     }
                     Value::Array(both)
                 }
+                "const" if same_value(va, vb) => continue,
                 "const" => return Err(Unsatisfiable("combined `const` values differ".into()).into()),
                 "minimum" | "minLength" | "minItems" | "minProperties" => pick_number(va, vb, true)?,
                 "maximum" | "maxLength" | "maxItems" | "maxProperties" => pick_number(va, vb, false)?,
@@ -1415,6 +1452,18 @@ fn compare_numbers(a: &Value, b: &Value) -> Result<Ordering> {
     let tie_is_real = [whole_a, whole_b].into_iter().flatten().all(|w| w == x as i128);
     ensure!(x != y || tie_is_real, "JSON Schema compares {a} with {b}, which is too close to decide");
     x.partial_cmp(&y).ok_or_else(|| anyhow!("JSON Schema limits must be finite"))
+}
+
+/// Equality of JSON values. `2` and `2.0` are the same number.
+fn same_value(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Number(_), Value::Number(_)) => a == b || matches!(compare_numbers(a, b), Ok(Ordering::Equal)),
+        (Value::Array(x), Value::Array(y)) => x.len() == y.len() && x.iter().zip(y).all(|(a, b)| same_value(a, b)),
+        (Value::Object(x), Value::Object(y)) => {
+            x.len() == y.len() && x.iter().all(|(k, a)| y.get(k).is_some_and(|b| same_value(a, b)))
+        }
+        _ => a == b,
+    }
 }
 
 fn exact_integer(v: &Value) -> Option<i128> {

@@ -287,7 +287,7 @@ impl JsonFsm {
     pub fn allowed_first_byte_mask(&self) -> [u64; 4] {
         let mut mask = [0u64; 4];
         let mut probe = self.clone();
-        for b in 0u8..=255 {
+        for b in (0u8..=255).filter(|&b| self.branches.iter().any(|st| may_follow(&st.lex, b))) {
             probe.branches.clone_from(&self.branches);
             if probe.step(b) {
                 mask[usize::from(b >> 6)] |= 1u64 << (b & 63);
@@ -526,6 +526,8 @@ impl CompiledSchema {
                 });
                 b == b'"'
             }
+            Node::Array(_) if b != b'[' => false,
+            Node::Object(_) if b != b'{' => false,
             Node::Array(_) => {
                 self.open(st, Frame::Arr { node: leaf, count: 0, phase: ArrPhase::ValueOrEnd });
                 b == b'['
@@ -857,6 +859,18 @@ enum Overlap {
     None,
     Some,
     All,
+}
+
+/// A quick look at whether `b` could come next. It only rules out what no schema allows there: a full step copies
+/// the state, and with hundreds of alternatives that takes a millisecond or more for all 256 bytes.
+fn may_follow(lex: &Lex, b: u8) -> bool {
+    match lex {
+        Lex::Ready => is_ws(b) || b.is_ascii_digit() || b"\"{}[],:-tfn".contains(&b),
+        Lex::Done => is_ws(b),
+        Lex::Literal { text, pos } => text.get(usize::from(*pos)) == Some(&b),
+        Lex::Number(_) => is_ws(b) || b.is_ascii_digit() || b"+-.eE,}]".contains(&b),
+        Lex::NumberLiteral { .. } | Lex::Str(_) => true,
+    }
 }
 
 /// How the 16-bit values starting with the hex digits `acc` relate to `lo..=hi`.
@@ -1471,6 +1485,89 @@ mod tests {
     fn legal(fsm: &JsonFsm) -> Vec<u8> {
         let mask = fsm.allowed_first_byte_mask();
         (0..=255).filter(|b| mask[usize::from(b >> 6)] >> (b & 63) & 1 == 1).collect()
+    }
+
+    #[test]
+    fn the_mask_holds_exactly_the_bytes_that_can_follow() {
+        let mut state = 88_172_645_463_325_252u64;
+        let mut random = move |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 33) as usize % n
+        };
+        let kinds: Vec<Value> = (0..30).map(|i| json!({"type": "object", "required": ["kind", "v"], "properties": {
+            "kind": {"const": format!("k{i}")}, "v": {"type": "number", "minimum": i}}})).collect();
+        let schemas = [
+            json!({"type": "array", "items": {"anyOf": kinds}}),
+            json!({"anyOf": [{"type": "null"}, {"type": "boolean"}, {"enum": [1.5, -2, "x", "\u{e9}"]}, {"type": "string", "maxLength": 3}]}),
+            json!({"type": ["integer", "array", "object"], "minimum": -5, "maximum": 1200, "maxItems": 3}),
+            json!(true),
+        ];
+        for schema in schemas {
+            let start = JsonFsm::from_schema(CompiledSchema::compile(&schema).unwrap());
+            for _ in 0..60 {
+                let mut fsm = start.clone();
+                for _ in 0..40 {
+                    let tried: Vec<u8> = (0..=255).filter(|b| fsm.can_accept_bytes(&[*b])).collect();
+                    assert_eq!(legal(&fsm), tried, "{schema}");
+                    if tried.is_empty() { break; }
+                    assert!(fsm.advance_bytes(&[tried[random(tried.len())]]));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn keywords_of_the_wrong_type_are_refused() {
+        for schema in [
+            json!({"type": "object", "required": "a"}), json!({"allOf": "bad"}), json!({"anyOf": {}}), json!({"$ref": 42}),
+            json!({"enum": 1}), json!({"type": "array", "prefixItems": true}), json!({"allOf": [{"required": "a"}, {"required": ["b"]}]}),
+            json!({"anyOf": [{"$ref": 42}], "type": "string"}),
+        ] {
+            let err = CompiledSchema::compile(&schema).unwrap_err().to_string();
+            assert!(err.contains("invalid JSON Schema") && err.contains("must be"), "{schema}: {err}");
+            // Tool schemas are enforced as far as possible.
+            assert!(CompiledSchema::compile_with(&schema, SchemaOptions { lenient: true, ..Default::default() }).is_ok(), "{schema}");
+        }
+    }
+
+    #[test]
+    fn equal_numbers_match_however_they_are_written() {
+        let accepts = |schema: Value, text: &str| {
+            let mut fsm = JsonFsm::from_schema(CompiledSchema::compile(&schema).unwrap());
+            fsm.advance_bytes(text.as_bytes()) && fsm.is_complete()
+        };
+        assert!(accepts(json!({"allOf": [{"enum": [1, 2]}, {"enum": [2.0, 3]}]}), "2"));
+        assert!(accepts(json!({"allOf": [{"const": 2}, {"const": 2.0}]}), "2"));
+        assert!(accepts(json!({"const": [2, {"a": 1.0}], "enum": [[2.0, {"a": 1}]]}), "[2,{\"a\":1.0}]"));
+        refused(json!({"allOf": [{"const": 2}, {"const": 2.5}]}));
+        refused(json!({"allOf": [{"enum": ["2"]}, {"enum": [2]}]}));
+        // There is no such number that every client reads exactly, but the schema is not impossible.
+        let far = json!({"type": "integer", "minimum": 9_007_199_254_740_993i64, "multipleOf": 2});
+        assert!(refused(far.clone()).contains("unsupported"));
+        assert!(refused(json!({"anyOf": [far, {"type": "string"}]})).contains("unsupported"), "not dropped in silence");
+        assert!(accepts(json!({"anyOf": [{"type": "integer", "minimum": 3, "maximum": 3, "multipleOf": 2}, {"type": "string"}]}), "\"x\""));
+    }
+
+    #[test]
+    fn a_part_only_closes_the_keys_it_knows() {
+        let accepts = |schema: &Value, text: &str| {
+            let mut fsm = JsonFsm::from_schema(CompiledSchema::compile(schema).unwrap());
+            fsm.advance_bytes(text.as_bytes()) && fsm.is_complete()
+        };
+        // The first part allows no key but `a`, whatever the second one lists.
+        let part = json!({"type": "object", "allOf": [
+            {"properties": {"a": {"type": "integer"}}, "unevaluatedProperties": false}, {"properties": {"b": {"type": "integer"}}}]});
+        assert!(accepts(&part, r#"{"a":1}"#) && !accepts(&part, r#"{"a":1,"b":2}"#));
+        // Next to `allOf` it knows the keys of all parts.
+        let whole = json!({"type": "object", "unevaluatedProperties": false, "allOf": [
+            {"properties": {"a": {"type": "integer"}}}, {"properties": {"b": {"type": "integer"}}}]});
+        assert!(accepts(&whole, r#"{"a":1,"b":2}"#) && !accepts(&whole, r#"{"c":1}"#));
+        let by_ref = json!({"$defs": {"p": {"properties": {"a": {}}, "unevaluatedProperties": false}}, "$ref": "#/$defs/p",
+            "type": "object", "properties": {"b": {}}});
+        assert!(accepts(&by_ref, r#"{"a":1}"#) && !accepts(&by_ref, r#"{"b":1}"#));
+        assert!(refused(json!({"allOf": [{"unevaluatedProperties": false, "anyOf": [{"properties": {"a": {}}}]}]})).contains("unsupported"));
     }
 
     #[test]
