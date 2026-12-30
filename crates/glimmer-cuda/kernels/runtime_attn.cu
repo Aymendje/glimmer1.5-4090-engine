@@ -783,21 +783,19 @@ __device__ __forceinline__ void rt_dequant_u4_to_h2(uint4 q4, float sc, __half* 
     __half2 sc2 = __float2half2_rn(sc);
     __half2* lo_h2 = reinterpret_cast<__half2*>(dst_32);
     __half2* hi_h2 = reinterpret_cast<__half2*>(dst_32 + 16);
+    // 0x6400 is 1024 in FP16, where the last bits count in ones: 1024 + n - 1032 is exactly n - 8.
+    auto pair = [&](uint32_t two) {
+        uint32_t bits = (two & 0x000F000Fu) | 0x64006400u;
+        return __hmul2(__hsub2(*reinterpret_cast<__half2*>(&bits), __halves2half2(__ushort_as_half(0x6408), __ushort_as_half(0x6408))), sc2);
+    };
     #pragma unroll
     for (int w = 0; w < 4; ++w) {
-        uint32_t p = words[w];
-        int lo0 = static_cast<int>(p & 0xFu) - 8;
-        int hi0 = static_cast<int>((p >> 4) & 0xFu) - 8;
-        int lo1 = static_cast<int>((p >> 8) & 0xFu) - 8;
-        int hi1 = static_cast<int>((p >> 12) & 0xFu) - 8;
-        int lo2 = static_cast<int>((p >> 16) & 0xFu) - 8;
-        int hi2 = static_cast<int>((p >> 20) & 0xFu) - 8;
-        int lo3 = static_cast<int>((p >> 24) & 0xFu) - 8;
-        int hi3 = static_cast<int>((p >> 28) & 0xFu) - 8;
-        lo_h2[w * 2 + 0] = __hmul2(__floats2half2_rn(static_cast<float>(lo0), static_cast<float>(lo1)), sc2);
-        lo_h2[w * 2 + 1] = __hmul2(__floats2half2_rn(static_cast<float>(lo2), static_cast<float>(lo3)), sc2);
-        hi_h2[w * 2 + 0] = __hmul2(__floats2half2_rn(static_cast<float>(hi0), static_cast<float>(hi1)), sc2);
-        hi_h2[w * 2 + 1] = __hmul2(__floats2half2_rn(static_cast<float>(hi2), static_cast<float>(hi3)), sc2);
+        // One byte in each half: its low digit goes to the first 16 values, its high digit to the others.
+        uint32_t b01 = __byte_perm(words[w], 0u, 0x4140u), b23 = __byte_perm(words[w], 0u, 0x4342u);
+        lo_h2[w * 2 + 0] = pair(b01);
+        lo_h2[w * 2 + 1] = pair(b23);
+        hi_h2[w * 2 + 0] = pair(b01 >> 4);
+        hi_h2[w * 2 + 1] = pair(b23 >> 4);
     }
 }
 

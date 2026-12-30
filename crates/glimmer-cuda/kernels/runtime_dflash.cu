@@ -443,6 +443,13 @@ __global__ void __launch_bounds__(128, 6) df_kquant_xmma_tc_kernel(
                 *reinterpret_cast<float2*>(&Y[static_cast<size_t>(group_id + 8) * N_out + out_n]) = make_float2(c2, c3);
             }
         } else {
+            // The parts arrive in any order. Two parts add up to the same either way, but with more the last bits
+            // depend on the order, and then the drafter proposes something else from time to time. Multiples of
+            // 1/8192 add up exactly in FP32 (up to 2048), so the order does not matter.
+            if (k_splits > 2) {
+                c0 = rintf(c0 * 8192.0f) * (1.0f / 8192.0f); c1 = rintf(c1 * 8192.0f) * (1.0f / 8192.0f);
+                c2 = rintf(c2 * 8192.0f) * (1.0f / 8192.0f); c3 = rintf(c3 * 8192.0f) * (1.0f / 8192.0f);
+            }
             if (group_id < M) {
                 atomicAdd(&Y[static_cast<size_t>(group_id) * N_out + out_n],     c0);
                 atomicAdd(&Y[static_cast<size_t>(group_id) * N_out + out_n + 1], c1);

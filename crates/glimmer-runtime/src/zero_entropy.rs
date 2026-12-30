@@ -38,14 +38,11 @@ impl Race {
         winner.0
     }
 
-    // Transform the entire local proposal support BEFORE truncating to branch width.
-    // Beta = 0.25. Both the cap and the global frontier operate on these weights.
+    /// Turn the drafter's probabilities into the chances that the shared race picks each token, before the tree
+    /// is cut to its branch width.
     pub(crate) fn transform(self, depth: usize, ids: &[u32], weights: &mut [f32]) {
-        let mut sum = 0.0;
-        for (&id, w) in ids.iter().zip(weights.iter_mut()) {
-            *w = self.score(depth, id, *w).sqrt().sqrt() as f32;
-            sum += *w;
-        }
+        for (&id, w) in ids.iter().zip(weights.iter_mut()) { *w = self.score(depth, id, *w) as f32; }
+        let sum: f32 = weights.iter().sum();
         if sum > 0.0 {
             for w in weights { *w /= sum; }
         }

@@ -1448,30 +1448,7 @@ impl DFlash2Drafter {
             score: 1.0,
         });
 
-        // Drafter runs raw output_head without target's logit_scale (~0.196116), so scale raw
-        // drafter score gaps properly to match target sharpness for both greedy & sampled decoding!
-        static TREE_GREEDY_SCALE: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
-        static TREE_SAMPLE_MULT: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
-        let greedy_scale = *TREE_GREEDY_SCALE.get_or_init(|| {
-            std::env::var("GLIMMER_TREE_GREEDY_SCALE")
-                .ok()
-                .and_then(|v| v.parse::<f32>().ok())
-                .filter(|&v| v > 0.0 && v.is_finite())
-                .unwrap_or(0.50)
-        });
-        let sample_mult = *TREE_SAMPLE_MULT.get_or_init(|| {
-            std::env::var("GLIMMER_TREE_SAMPLE_MULT")
-                .ok()
-                .and_then(|v| v.parse::<f32>().ok())
-                .filter(|&v| v > 0.0 && v.is_finite())
-                .unwrap_or(1.0)
-        });
-        let ls = if logit_scale > 0.0 { logit_scale } else { 1.0 };
-        let tree_inv_t = if temperature > 0.0 {
-            (ls * sample_mult) / temperature.max(0.15)
-        } else {
-            greedy_scale
-        };
+        let tree_inv_t = tree_sharpness(temperature, logit_scale);
 
         if cap_nodes > 1 && max_depth > 0 {
             // (cum_prob, parent_idx, cand_token)
@@ -2200,27 +2177,7 @@ impl DFlash2Drafter {
         logit_scale: f32,
         races: &[Option<Race>],
     ) -> Result<Vec<DraftTree>> {
-        static TREE_GREEDY_SCALE: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
-        static TREE_SAMPLE_MULT: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
-        let greedy_scale = *TREE_GREEDY_SCALE.get_or_init(|| {
-            std::env::var("GLIMMER_TREE_GREEDY_SCALE")
-                .ok()
-                .and_then(|v| v.parse::<f32>().ok())
-                .filter(|&v| v > 0.0 && v.is_finite())
-                .unwrap_or(0.50)
-        });
-        let sample_mult = *TREE_SAMPLE_MULT.get_or_init(|| {
-            std::env::var("GLIMMER_TREE_SAMPLE_MULT")
-                .ok()
-                .and_then(|v| v.parse::<f32>().ok())
-                .filter(|&v| v > 0.0 && v.is_finite())
-                .unwrap_or(1.0)
-        });
-        let ls = if logit_scale > 0.0 { logit_scale } else { 1.0 };
-        let inv_ts: Vec<f32> = temperatures
-            .iter()
-            .map(|&t| if t > 0.0 { (ls * sample_mult) / t.max(0.15) } else { greedy_scale })
-            .collect();
+        let inv_ts: Vec<f32> = temperatures.iter().map(|&t| tree_sharpness(t, logit_scale)).collect();
         let max_depths: Vec<usize> = max_offers.iter().map(|&o| o.min(offer_per_seq)).collect();
         let branch_cap = max_branch.clamp(1, self.top_k);
         let mut g_row = [0.0f32; SELECTOR_MAX_RANK];
@@ -2389,6 +2346,21 @@ impl DFlash2Drafter {
         }
         Ok(())
     }
+}
+
+/// What to multiply the drafter's raw scores by before they become probabilities in the draft tree. Too little gives
+/// a wide and shallow tree, too much a single chain.
+///
+/// The drafter's scores are flatter than the model's, so for sampled replies they are doubled before they are divided
+/// by the temperature, up to a limit. Measured in OPTIMIZATION_AND_LITERATURE.md, section 7.
+fn tree_sharpness(temperature: f32, logit_scale: f32) -> f32 {
+    fn setting(name: &str, default: f32) -> f32 {
+        std::env::var(name).ok().and_then(|v| v.parse::<f32>().ok()).filter(|v| *v > 0.0 && v.is_finite()).unwrap_or(default)
+    }
+    static SETTINGS: std::sync::OnceLock<(f32, f32)> = std::sync::OnceLock::new();
+    let &(greedy, sampled) = SETTINGS.get_or_init(|| (setting("GLIMMER_TREE_GREEDY_SCALE", 0.5), setting("GLIMMER_TREE_SAMPLE_MULT", 2.0)));
+    let scale = if logit_scale > 0.0 { logit_scale } else { 1.0 };
+    if temperature > 0.0 { (scale * sampled / temperature).min(0.7) } else { greedy }
 }
 
 /// Pure testable joint-frontier allocator for Dynamic 16-Row Batched Mini-DDTrees (Perf #1).
@@ -2840,6 +2812,14 @@ mod tests {
                 (name.clone(), GgufTensorInfo { name, dims, dtype: GgmlType::F16, offset: 0 })
             })
             .collect()
+    }
+
+    #[test]
+    fn hotter_replies_get_wider_draft_trees() {
+        let scale = 0.196_116;
+        let at = |t| tree_sharpness(t, scale);
+        assert_eq!((at(0.0), at(0.01), at(0.3)), (0.5, 0.7, 0.7));
+        assert!((at(0.6) - 0.6537).abs() < 1e-3 && (at(1.0) - 0.3922).abs() < 1e-3 && (at(2.0) - 0.1961).abs() < 1e-3);
     }
 
     #[test]
