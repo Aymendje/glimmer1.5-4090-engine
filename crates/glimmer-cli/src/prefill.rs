@@ -37,6 +37,43 @@ fn shift(reference: &[f32], other: &[f32], next: usize) -> Shift {
     }
 }
 
+/// Name, FP16 sums, and tokens at once.
+const RUNS: [(&str, bool, usize); 4] =
+    [("FP32 sums", false, STEP), ("FP32 sums, chunks of 256", false, 256), ("FP16 sums", true, STEP), ("FP16 sums, chunks of 256", true, 256)];
+
+/// A few places tip over with the slightest change, so the average alone says little.
+#[derive(Debug, Clone, Default)]
+struct Summary { kl: f64, median: f64, most: f64, next: f64, error: f64, worse: usize, best: usize }
+
+impl Summary {
+    fn of(shifts: &[Shift]) -> Self {
+        let n = shifts.len() as f64;
+        let mean = |f: &dyn Fn(&Shift) -> f64| shifts.iter().map(f).sum::<f64>() / n;
+        let mut kl: Vec<f64> = shifts.iter().map(|s| s.kl).collect();
+        kl.sort_by(f64::total_cmp);
+        let next = mean(&|s| s.next);
+        Self {
+            kl: mean(&|s| s.kl), median: kl[kl.len() / 2], most: kl[kl.len() - 1], next, error: (mean(&|s| (s.next - next).powi(2)) / n).sqrt(),
+            worse: shifts.iter().filter(|s| s.next < 0.0).count(), best: shifts.iter().filter(|s| s.best).count(),
+        }
+    }
+
+    fn show(&self) -> String {
+        format!("KL {:.2e} on average, {:.2e} median, {:.2e} at most, next token {:+.4} on average (standard error {:.4}), worse in {} places, another best token in {}",
+            self.kl, self.median, self.most, self.next, self.error, self.worse, self.best)
+    }
+
+    /// What is worse than `rounding` explains. `speed` is relative to FP32 sums.
+    fn problems(&self, rounding: &Summary, speed: f64) -> Vec<String> {
+        let mut out = Vec::new();
+        if !(self.kl <= (2.0 * rounding.kl).max(1e-3)) { out.push(format!("KL {:.2e}, against {:.2e} from rounding", self.kl, rounding.kl)); }
+        if !(self.most <= (4.0 * rounding.most).max(0.1)) { out.push(format!("KL {:.2e} in one place, against {:.2e} from rounding", self.most, rounding.most)); }
+        if !(self.next >= -3.0 * self.error - 0.01) { out.push(format!("the next token is {:.4} less likely, with a standard error of {:.4}", -self.next, self.error)); }
+        if !(speed > 1.0) { out.push(format!("{speed:.2} times the speed of FP32 sums")); }
+        out
+    }
+}
+
 pub(super) fn run(e: &mut GlimmerEngine, args: &Args) -> Result<()> {
     let file = args.check_prefill.as_ref().context("no text")?;
     let text = std::fs::read_to_string(file).with_context(|| format!("cannot read {}", file.display()))?;
@@ -62,30 +99,32 @@ pub(super) fn run(e: &mut GlimmerEngine, args: &Args) -> Result<()> {
         }
         Ok((scores, (places * STEP) as f64 * 1000.0 / ms))
     };
-    let (reference, speed) = read(false, STEP)?;
-    let loss = |scores: &[Vec<f32>]| -> f64 {
-        scores.iter().enumerate().map(|(i, s)| -log_softmax(s)[tokens[(i + 1) * STEP] as usize]).sum::<f64>() / places as f64
-    };
-    println!("FP32 sums: {speed:.0} tokens/s, loss {:.4}", loss(&reference));
-    let mut average = Vec::new();
-    for (name, f16_sums, chunk) in [("FP32 sums, chunks of 256 (control)", false, 256), ("FP16 sums", true, STEP), ("FP16 sums, chunks of 256", true, 256)] {
+    let next = |i: usize| tokens[(i + 1) * STEP] as usize;
+    let mut runs = Vec::new();
+    for (name, f16_sums, chunk) in RUNS {
         let (scores, speed) = read(f16_sums, chunk)?;
-        let shifts: Vec<Shift> = reference.iter().zip(&scores).enumerate()
-            .map(|(i, (a, b))| shift(a, b, tokens[(i + 1) * STEP] as usize)).collect();
-        let mean = |f: &dyn Fn(&Shift) -> f64| shifts.iter().map(f).sum::<f64>() / places as f64;
-        let mut kl: Vec<f64> = shifts.iter().map(|s| s.kl).collect();
-        kl.sort_by(f64::total_cmp);
-        // A few places tip over with the slightest change, so the average alone says little.
-        let next = mean(&|s| s.next);
-        let error = (mean(&|s| (s.next - next).powi(2)) / places as f64).sqrt();
-        let worse = shifts.iter().filter(|s| s.next < 0.0).count();
-        println!("{name}: {speed:.0} tokens/s, loss {:.4}. Against the reference: KL {:.2e} on average, {:.2e} median, {:.2e} at most, \
-                  next token {next:+.4} on average (standard error {error:.4}), worse in {worse} places, another best token in {}",
-            loss(&scores), mean(&|s| s.kl), kl[places / 2], kl[places - 1], shifts.iter().filter(|s| s.best).count());
-        average.push(mean(&|s| s.kl));
+        ensure!(scores.iter().flatten().all(|s| s.is_finite()), "{name}: a score is not a finite number");
+        println!("{name}: {speed:.0} tokens/s, loss {:.4}", scores.iter().enumerate().map(|(i, s)| -log_softmax(s)[next(i)]).sum::<f64>() / places as f64);
+        runs.push((name, speed, scores));
     }
     rt_set_f16_sums(None);
-    ensure!(average[1] <= (average[0] * 2.0).max(1e-3), "FP16 sums change the predictions more than ordinary rounding does");
+    let against = |of: usize, reference: usize| -> Summary {
+        let shifts: Vec<Shift> = runs[reference].2.iter().zip(&runs[of].2).enumerate().map(|(i, (a, b))| shift(a, b, next(i))).collect();
+        let s = Summary::of(&shifts);
+        println!("{} against {}: {}", runs[of].0, runs[reference].0, s.show());
+        let mut order: Vec<usize> = (0..places).collect();
+        order.sort_by(|&a, &b| shifts[b].kl.total_cmp(&shifts[a].kl));
+        println!("    furthest off: {}", order.iter().take(3).map(|&i| format!("token {} (KL {:.3}, next token {:+.3})", (i + 1) * STEP, shifts[i].kl, shifts[i].next))
+            .collect::<Vec<_>>().join(", "));
+        s
+    };
+    // Each kernel is compared with exact sums at its own chunk size, and with what the chunk size alone changes.
+    let rounding = against(1, 0);
+    let mut problems = Vec::new();
+    for (of, reference) in [(2, 0), (3, 1)] {
+        problems.extend(against(of, reference).problems(&rounding, runs[of].1 / runs[reference].1).into_iter().map(|p| format!("{}: {p}", runs[of].0)));
+    }
+    ensure!(problems.is_empty(), "FP16 sums change more than ordinary rounding does: {}", problems.join("; "));
     println!("PASS");
     Ok(())
 }
@@ -93,6 +132,21 @@ pub(super) fn run(e: &mut GlimmerEngine, args: &Args) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_limit_counts_by_itself() {
+        let shifts = |kl: f64, next: f64| [kl, 0.0, kl, 0.0].map(|kl| Shift { kl, next, best: false });
+        let rounding = Summary::of(&shifts(0.02, 0.001));
+        assert_eq!((rounding.kl, rounding.most, rounding.next, rounding.error), (0.01, 0.02, 0.001, 0.0));
+        let problems = |s: &Summary, speed: f64| s.problems(&rounding, speed).len();
+        assert_eq!(problems(&rounding, 1.3), 0);
+        assert_eq!(problems(&Summary { kl: 0.021, ..rounding.clone() }, 1.3), 1);
+        assert_eq!(problems(&Summary { most: 0.11, ..rounding.clone() }, 1.3), 1);
+        assert_eq!(problems(&Summary { next: -0.02, ..rounding.clone() }, 1.3), 1);
+        assert_eq!(problems(&Summary { next: -0.02, error: 0.01, ..rounding.clone() }, 1.3), 0);
+        assert_eq!(problems(&rounding, 0.9), 1);
+        assert_eq!(problems(&Summary { kl: f64::NAN, most: f64::NAN, next: f64::NAN, ..rounding.clone() }, f64::NAN), 4);
+    }
 
     #[test]
     fn shifts_are_measured_against_the_reference() {

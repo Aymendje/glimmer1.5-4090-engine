@@ -14,7 +14,7 @@
 use anyhow::{anyhow, bail, ensure, Result};
 use serde_json::{Map, Value};
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 pub(crate) type NodeId = u32;
@@ -306,6 +306,7 @@ impl CompiledSchema {
     /// Compile `schema`, resolving local `$ref`s against `document`.
     pub fn compile_within(document: &Value, schema: &Value, opts: SchemaOptions) -> Result<Arc<Self>> {
         let mut c = Compiler::new(document, opts);
+        c.check_shapes(schema, 0)?;
         let root = if std::ptr::eq(document, schema) {
             c.compile_ref("#")?
         } else {
@@ -348,6 +349,12 @@ const NUMBER_KEYWORDS: &[&str] = &[
 const COUNT_KEYWORDS: &[&str] = &[
     "minLength", "maxLength", "minItems", "maxItems", "minContains", "maxContains", "minProperties", "maxProperties",
 ];
+/// Keywords with one schema as their value, and with an object that has a schema for each name.
+const ONE_SCHEMA: &[&str] = &[
+    "additionalItems", "additionalProperties", "unevaluatedItems", "unevaluatedProperties", "contains", "propertyNames",
+    "not", "if", "then", "else",
+];
+const NAMED_SCHEMAS: &[&str] = &["properties", "patternProperties", "dependentSchemas", "$defs", "definitions"];
 const TYPES: &[&str] = &["null", "boolean", "integer", "number", "string", "array", "object"];
 
 /// Keywords that restrict values. Everything else (`title`, `format`, `x-...`, unknown names) is an
@@ -368,6 +375,8 @@ struct Compiler<'a> {
     opts: SchemaOptions,
     nodes: Vec<Node>,
     refs: HashMap<String, NodeId>,
+    /// The `$ref`s whose targets have been checked by `check_shapes`.
+    checked: HashSet<String>,
     one_ofs: Vec<Vec<NodeId>>,
     budget: usize,
     depth: usize,
@@ -398,6 +407,7 @@ impl<'a> Compiler<'a> {
             opts,
             nodes,
             refs: HashMap::new(),
+            checked: HashSet::new(),
             one_ofs: Vec::new(),
             budget: MAX_SCHEMA_NODES,
             depth: 0,
@@ -428,7 +438,7 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    fn lookup_ref(&self, r: &str) -> Result<&'a Value> {
+    fn lookup_ref(&mut self, r: &str) -> Result<&'a Value> {
         let Some(ptr) = r.strip_prefix('#') else {
             bail!("unsupported non-local JSON Schema $ref: {r}");
         };
@@ -436,9 +446,14 @@ impl<'a> Compiler<'a> {
             return Ok(self.document);
         }
         ensure!(ptr.starts_with('/'), "unsupported JSON Schema $ref (only `#/...` pointers): {r}");
-        self.document
+        let target = self.document
             .pointer(&percent_decode(ptr))
-            .ok_or_else(|| anyhow!("unresolved JSON Schema $ref: {r}"))
+            .ok_or_else(|| anyhow!("unresolved JSON Schema $ref: {r}"))?;
+        // It may point to a place where no schema is expected, so nothing has looked at it yet.
+        if self.checked.insert(r.to_string()) {
+            self.check_shapes(target, 0)?;
+        }
+        Ok(target)
     }
 
     /// Compile the target of a local `$ref` once; recursive uses link back to the same node.
@@ -467,7 +482,7 @@ impl<'a> Compiler<'a> {
         let out = match schema {
             Value::Bool(true) => Ok(ANY),
             Value::Bool(false) => Err(Unsatisfiable("schema is `false`".into()).into()),
-            Value::Object(m) => self.check_shapes(m).and_then(|()| self.compile_map(m)),
+            Value::Object(m) => self.compile_map(m),
             _ => Err(anyhow!("JSON Schema must be an object or a boolean")),
         };
         self.depth -= 1;
@@ -483,29 +498,33 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    /// Refuse keywords with a value of the wrong type. Reading them as if they were not there would accept anything.
-    /// This runs on every schema as it was written, because combining schemas can drop such a keyword.
-    fn check_shapes(&self, m: &Map<String, Value>) -> Result<()> {
+    /// Refuse a schema if a keyword anywhere in it has a value of the wrong type. Reading such a keyword as if it were
+    /// not there would accept anything.
+    ///
+    /// This looks at the schema as it was written, before anything is combined: a part that turns out to be impossible
+    /// is dropped, and a mistake in it would go unnoticed. Only places where a schema belongs are visited, so what is in
+    /// `enum`, `const`, `default` or `examples` stays plain data.
+    fn check_shapes(&self, schema: &Value, depth: usize) -> Result<()> {
         if self.opts.lenient {
             return Ok(());
         }
+        ensure!(depth < MAX_COMPILE_DEPTH, "JSON Schema is nested too deeply");
+        let Some(m) = schema.as_object() else { return Ok(()) };
         let is_schema = |v: &Value| v.is_object() || v.is_boolean();
         let list_of = |v: &Value, test: &dyn Fn(&Value) -> bool| v.as_array().is_some_and(|x| x.iter().all(test));
+        let some_of = |v: &Value, test: &dyn Fn(&Value) -> bool| list_of(v, test) && v != &Value::Array(Vec::new());
         let is_type = |v: &Value| v.as_str().is_some_and(|t| TYPES.contains(&t));
         for (k, v) in m {
             let (ok, expected) = match k.as_str() {
                 "$ref" | "pattern" => (v.is_string(), "a string"),
                 "enum" => (v.is_array(), "a list"),
                 "required" => (list_of(v, &Value::is_string), "a list of strings"),
-                "type" => (
-                    is_type(v) || list_of(v, &is_type) && v != &Value::Array(Vec::new()),
-                    "the name of a JSON type or a list of them",
-                ),
-                "allOf" | "anyOf" | "oneOf" | "prefixItems" => (list_of(v, &is_schema), "a list of schemas"),
+                "type" => (is_type(v) || some_of(v, &is_type), "the name of a JSON type or a list of them"),
+                "allOf" | "anyOf" | "oneOf" | "prefixItems" => (some_of(v, &is_schema), "a list of at least one schema"),
+                // Generators write `items: []` for the empty tuple. The old drafts don't allow it, but it is clear.
                 "items" => (is_schema(v) || list_of(v, &is_schema), "a schema or a list of schemas"),
-                "additionalItems" | "additionalProperties" | "unevaluatedItems" | "unevaluatedProperties"
-                | "contains" | "propertyNames" | "not" | "if" | "then" | "else" => (is_schema(v), "a schema"),
-                "properties" => (v.as_object().is_some_and(|p| p.values().all(is_schema)), "an object of schemas"),
+                k if ONE_SCHEMA.contains(&k) => (is_schema(v), "a schema"),
+                k if NAMED_SCHEMAS.contains(&k) => (v.as_object().is_some_and(|p| p.values().all(is_schema)), "an object of schemas"),
                 "uniqueItems" => (v.is_boolean(), "true or false"),
                 "exclusiveMinimum" | "exclusiveMaximum" => (v.is_number() || v.is_boolean(), "a number"),
                 "minimum" | "maximum" => (v.is_number(), "a number"),
@@ -514,6 +533,16 @@ impl<'a> Compiler<'a> {
                 _ => continue,
             };
             ensure!(ok, "invalid JSON Schema: `{k}` must be {expected}");
+            match k.as_str() {
+                "allOf" | "anyOf" | "oneOf" | "prefixItems" | "items" if v.is_array() => {
+                    v.as_array().into_iter().flatten().try_for_each(|part| self.check_shapes(part, depth + 1))?
+                }
+                k if NAMED_SCHEMAS.contains(&k) => {
+                    v.as_object().into_iter().flatten().try_for_each(|(_, part)| self.check_shapes(part, depth + 1))?
+                }
+                k if k == "items" || ONE_SCHEMA.contains(&k) => self.check_shapes(v, depth + 1)?,
+                _ => {}
+            }
         }
         Ok(())
     }
@@ -966,9 +995,6 @@ impl<'a> Compiler<'a> {
     fn inline_ref(&mut self, v: &Value) -> Result<Value> {
         self.spend()?;
         ensure!(self.depth < MAX_COMPILE_DEPTH, "JSON Schema is nested too deeply");
-        if let Some(m) = v.as_object() {
-            self.check_shapes(m)?;
-        }
         let Some(r) = v.get("$ref").and_then(Value::as_str) else { return Ok(v.clone()) };
         let target = self.lookup_ref(r)?;
         let rest = constraints_without(v.as_object().unwrap(), "$ref");

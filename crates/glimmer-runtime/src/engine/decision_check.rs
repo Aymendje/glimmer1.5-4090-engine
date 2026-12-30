@@ -9,7 +9,8 @@ use super::{dist_from_top64, target_dist_guarded, GlimmerEngine, JsonChannelGuar
 use anyhow::{ensure, Context, Result};
 use crate::dflash::DraftTree;
 use glimmer_core::tokenizer::{GlimmerTokenizer, EOS_ID, EOT_ID, MESSAGE_ID};
-use glimmer_cuda::runtime::{rt_batch_top64, CudaStream, GpuBuf, VocabOrder};
+use crate::paged_kv::PAGE_SIZE;
+use glimmer_cuda::runtime::{rt_batch_top64, CudaStream, GpuBuf, PinnedHostBuf, VocabOrder};
 
 /// What one row of a step was given. Its scores are for the token after that.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -231,6 +232,114 @@ impl GlimmerEngine {
             })).collect();
             running.into_iter().map(|t| t.join().expect("a check panicked")).collect()
         })
+    }
+}
+
+/// Everything a slot has in the cache, copied to the CPU: its sliding-window rings, and its pages of the other layers.
+pub struct CacheCopy {
+    rings: PinnedHostBuf,
+    pages: PinnedHostBuf,
+    ring: usize,
+    n_pages: usize,
+}
+
+/// Keys and values of some positions as numbers, `[position][layer]`: first the sliding-window layers, then the others.
+pub type CacheRows = Vec<Vec<Vec<f32>>>;
+
+/// Bytes per position of the 4-bit codes and of their scales, for one head.
+const CODES: usize = 4 * 16;
+const SCALES: usize = 4 * 2;
+
+impl CacheCopy {
+    /// The places of a position in `rings`, two heads each of keys and values for every layer. Each is 256 bytes.
+    fn ring_places(&self, position: usize) -> impl Iterator<Item = usize> {
+        let (half, ring) = (self.ring * 256, self.ring);
+        (0..self.rings.len_bytes() / half).map(move |head| head * half + position % ring * 256)
+    }
+
+    /// The places of a position in `pages` and their lengths: codes and scales in turn.
+    fn page_places(&self, position: usize) -> impl Iterator<Item = (usize, usize)> {
+        let plane = self.n_pages * PAGE_SIZE;
+        let one = 2 * plane * (CODES + SCALES); // the keys or the values of one layer
+        (0..self.pages.len_bytes() / one).flat_map(move |part| (0..2).flat_map(move |head| {
+            let codes = part * one + head * plane * CODES + position * CODES;
+            let scales = part * one + 2 * plane * CODES + head * plane * SCALES + position * SCALES;
+            [(codes, CODES), (scales, SCALES)]
+        }))
+    }
+
+    /// Do what `keep_drafts` does on the GPU: the rows `path` after `position` move together.
+    pub fn keep(&mut self, position: usize, path: &[usize]) {
+        for (to, &from) in path.iter().enumerate() {
+            let (to, from) = (position + to, position + from);
+            let ring: Vec<_> = self.ring_places(from).zip(self.ring_places(to)).collect();
+            let page: Vec<_> = self.page_places(from).zip(self.page_places(to)).collect();
+            for (a, b) in ring { self.rings.as_mut_slice().copy_within(a..a + 256, b); }
+            for ((a, n), (b, _)) in page { self.pages.as_mut_slice().copy_within(a..a + n, b); }
+        }
+    }
+
+    /// Whether every single byte is the same.
+    pub fn same(&mut self, other: &mut CacheCopy) -> bool {
+        !self.rings.as_mut_slice().is_empty() && !self.pages.as_mut_slice().is_empty()
+            && self.rings.as_mut_slice() == other.rings.as_mut_slice() && self.pages.as_mut_slice() == other.pages.as_mut_slice()
+    }
+
+    pub fn rows(&mut self, positions: std::ops::Range<usize>) -> CacheRows {
+        // FP16. Multiplying puts the exponent right, for numbers too small for a leading 1 as well.
+        let half = |b: &[u8]| {
+            let bits = u32::from(u16::from_le_bytes([b[0], b[1]]));
+            f32::from_bits((bits & 0x7FFF) << 13 | (bits & 0x8000) << 16) * f32::from_bits(0x7780_0000)
+        };
+        positions.map(|at| {
+            let (ring, page): (Vec<_>, Vec<_>) = (self.ring_places(at).collect(), self.page_places(at).collect());
+            let rings = self.rings.as_mut_slice();
+            // Two heads of keys and two of values make a layer.
+            let mut layers: Vec<Vec<f32>> = ring.chunks(4)
+                .map(|heads| heads.iter().flat_map(|&p| rings[p..p + 256].chunks(2).map(half)).collect()).collect();
+            let pages = self.pages.as_mut_slice();
+            layers.extend(page.chunks(8).map(|layer| layer.chunks(2).flat_map(|p| {
+                let (codes, scales) = (&pages[p[0].0..][..CODES], &pages[p[1].0..][..SCALES]);
+                (0..128).map(|d| {
+                    let byte = codes[d / 32 * 16 + d % 16];
+                    let code = if d % 32 < 16 { byte & 15 } else { byte >> 4 };
+                    (f32::from(code) - 8.0) * half(&scales[d / 32 * 2..])
+                }).collect::<Vec<_>>()
+            }).collect()));
+            layers
+        }).collect()
+    }
+}
+
+#[cfg(test)]
+mod cache_copy_tests {
+    use super::*;
+
+    #[test]
+    fn every_place_of_a_position_is_found_once() {
+        let copy = |ring: usize, n_pages: usize| CacheCopy { rings: PinnedHostBuf::empty_for_test(), pages: PinnedHostBuf::empty_for_test(), ring, n_pages };
+        // The buffers are empty here, so there is nothing to find, and two such copies are never taken for equal.
+        let (mut a, mut b) = (copy(2560, 3), copy(2560, 3));
+        assert_eq!((a.ring_places(5).count(), a.page_places(5).count()), (0, 0));
+        assert!(!a.same(&mut b));
+    }
+}
+
+impl GlimmerEngine {
+    /// Copy what slot `slot` has in the cache. `table` lists its pages.
+    pub fn copy_cache(&self, slot: usize, table: &[i32]) -> Result<CacheCopy> {
+        ensure!(!self.kv.swa_q8, "only for FP16 rings");
+        Ok(CacheCopy {
+            rings: self.kv.snapshot_swa_slot(slot, &self.stream)?, pages: self.kv.park_global_pages(table, &self.stream)?,
+            ring: self.kv.swa_ring, n_pages: table.len(),
+        })
+    }
+
+    pub fn put_cache(&self, slot: usize, table: &[i32], copy: &CacheCopy) -> Result<()> {
+        ensure!(table.len() == copy.n_pages, "another number of pages");
+        self.kv.restore_swa_slot(slot, &copy.rings, &self.stream)?;
+        self.kv.restore_global_pages(table, &copy.pages, &self.stream)?;
+        self.stream.sync()
     }
 }
 

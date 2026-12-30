@@ -1555,8 +1555,12 @@ enum NextChunk {
     LetOthers,
 }
 
-/// What to do after one chunk of a prompt, if there is more of it.
-fn next_chunk(others: Others, is_short: bool) -> NextChunk {
+/// What to do after one chunk of a prompt, if there is more of it. `stopped`: its client has given up, or the server is
+/// shutting down. Then the round ends here, so that this is dealt with first.
+fn next_chunk(others: Others, is_short: bool, stopped: bool) -> NextChunk {
+    if stopped {
+        return NextChunk::LetOthers;
+    }
     let alone = !others.running && !others.paused && !others.prewarm;
     match others.queued {
         None if alone => NextChunk::Alone,
@@ -1564,6 +1568,15 @@ fn next_chunk(others: Others, is_short: bool) -> NextChunk {
         None | Some(0) if is_short => NextChunk::Same,
         _ => NextChunk::LetOthers,
     }
+}
+
+/// The next prompt to read a chunk of, and whether its client has given up. Then nothing more of it may be read.
+/// While the fast lane may hold up the others (`hold`), only its prompts are read. After that, everyone takes turns.
+fn next_prompt(reading: &mut VecDeque<ActiveJob>, hold: bool) -> Option<(ActiveJob, bool)> {
+    let next = reading.iter().position(|j| !hold || j.req.priority > 0)?;
+    let job = reading.remove(next)?;
+    let given_up = job.req.cancel.load(Ordering::Relaxed);
+    Some((job, given_up))
 }
 
 /// Cache the first `len` tokens of `job` with the state its slot is in now. `len` may lie a little behind
@@ -1878,16 +1891,25 @@ fn free_vram_pages_from_paused(
     enforce_paused_ddr4_budget(paused, budget, paused_dir);
 }
 
+/// Bytes that can still be allocated: what the machine has, or what is left of the container's limit if that is less.
+/// The arguments are the contents of `/proc/meminfo`, and of the container's `memory.max` and `memory.current`.
+fn free_memory(meminfo: Option<&str>, limit: Option<&str>, used: Option<&str>) -> Option<usize> {
+    let kb = meminfo?.lines().find_map(|l| l.strip_prefix("MemAvailable:"))?;
+    let machine = kb.trim().strip_suffix("kB")?.trim().parse::<usize>().ok()?.checked_mul(1024)?;
+    let number = |text: Option<&str>| text?.trim().parse::<usize>().ok();
+    // Without a limit it says "max". Then the machine decides.
+    let container = number(limit).map(|limit| limit.saturating_sub(number(used).unwrap_or(0)));
+    Some(machine.min(container.unwrap_or(usize::MAX)))
+}
+
 /// What to allocate while the server is idle: the whole prefix cache (about 7 GiB), and the picture encoder's
 /// layers (3.5 GiB). Only on a machine with plenty of RAM, otherwise as entries are made or not at all.
 fn allocate_ahead(engine: &GlimmerEngine) -> (bool, bool) {
     let cache = (MAX_SWA_SNAPSHOTS + 2) * (engine.kv.swa_slot_total_bytes() + engine.kv.ring_bytes);
     let layers = engine.vision.as_ref().map_or(0, |v| v.kept_bytes());
-    let available = std::fs::read_to_string("/proc/meminfo").ok().and_then(|info| {
-        let kb = info.lines().find_map(|l| l.strip_prefix("MemAvailable:"))?;
-        kb.trim().strip_suffix("kB")?.trim().parse::<usize>().ok()
-    });
-    let plenty = |need: usize| engine.kv.max_batch > 1 && available.is_some_and(|kb| kb * 1024 >= 3 * need);
+    let read = |path: &str| std::fs::read_to_string(path).ok();
+    let available = free_memory(read("/proc/meminfo").as_deref(), read("/sys/fs/cgroup/memory.max").as_deref(), read("/sys/fs/cgroup/memory.current").as_deref());
+    let plenty = |need: usize| engine.kv.max_batch > 1 && available.is_some_and(|bytes| bytes >= 3 * need);
     let keep_layers = match std::env::var("GLIMMER_VISION_KEEP").as_deref() {
         Ok("0") => false,
         Ok("1") => true,
@@ -2624,15 +2646,9 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                 let mut prefill_toks_this_tick = 0usize;
                 let max_prefill_toks_this_tick = 2048usize;
 
-                // While the fast lane may hold up the others, only its prompts are read. After that, everyone
-                // takes turns.
-                while let Some(mut job) = active_prefill
-                    .iter()
-                    .position(|j| !hold || j.req.priority > 0)
-                    .and_then(|next| active_prefill.remove(next))
-                {
+                while let Some((mut job, given_up)) = next_prompt(&mut active_prefill, hold) {
                     let fast = job.req.priority > 0;
-                    if job.req.cancel.load(Ordering::Relaxed) {
+                    if given_up {
                         // A client that gave up on a long prompt often sends it again. Keep what was read.
                         if job.all_tokens.len() >= job.stats.cached_tokens + CACHE_PROMPT_AT_ONCE {
                             cache_state(&job, job.all_tokens.len(), Some(job.swa_slot), &mut engine, &mut pool);
@@ -2806,9 +2822,9 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                                     prewarm: prewarm.is_some(),
                                     queued: pending.front().map(|j| j.req.priority),
                                 };
-                                let next = next_chunk(others, is_short);
                                 let stopped = shutdown_ack.is_some() || job.req.cancel.load(Ordering::Relaxed);
-                                if !stopped && next != NextChunk::LetOthers {
+                                let next = next_chunk(others, is_short, stopped);
+                                if next != NextChunk::LetOthers {
                                     active_prefill.push_front(job);
                                     if next == NextChunk::Alone {
                                         prefill_toks_this_tick = 0; // nobody else to take turns with
@@ -3480,11 +3496,22 @@ mod tests {
     }
 
     #[test]
+    fn a_container_limit_counts_when_it_is_lower() {
+        let info = Some("MemTotal: 131072 kB\nMemAvailable:   65536 kB\n");
+        let mb = 1024 * 1024;
+        assert_eq!(free_memory(info, None, None), Some(64 * mb));
+        assert_eq!(free_memory(info, Some("max\n"), Some("5\n")), Some(64 * mb));
+        assert_eq!(free_memory(info, Some("33554432\n"), Some("8388608\n")), Some(24 * mb));
+        assert_eq!(free_memory(info, Some("8388608"), Some("33554432")), Some(0));
+        assert_eq!(free_memory(None, Some("33554432"), Some("0")), None);
+    }
+
+    #[test]
     fn a_long_prompt_lets_paused_jobs_and_shared_prefixes_have_their_turn() {
         let nobody = Others::default();
         for is_short in [false, true] {
-            assert_eq!(next_chunk(nobody, is_short), NextChunk::Alone);
-            assert_eq!(next_chunk(Others { queued: Some(0), ..nobody }, is_short), NextChunk::LetOthers);
+            assert_eq!(next_chunk(nobody, is_short, false), NextChunk::Alone);
+            assert_eq!(next_chunk(Others { queued: Some(0), ..nobody }, is_short, false), NextChunk::LetOthers);
         }
         for busy in [
             Others { paused: true, ..nobody },
@@ -3494,12 +3521,56 @@ mod tests {
         ] {
             for queued in [None, Some(0), Some(1)] {
                 let others = Others { queued, ..busy };
-                assert_eq!(next_chunk(others, false), NextChunk::LetOthers, "{others:?}");
+                assert_eq!(next_chunk(others, false, false), NextChunk::LetOthers, "{others:?}");
                 // The rest of a short prompt goes first, except before a voice command.
                 let expected = if queued == Some(1) { NextChunk::LetOthers } else { NextChunk::Same };
-                assert_eq!(next_chunk(others, true), expected, "{others:?}");
+                assert_eq!(next_chunk(others, true, false), expected, "{others:?}");
             }
         }
+    }
+
+    #[test]
+    fn a_prompt_given_up_between_two_chunks_is_not_read_on() {
+        let mut pool = PagedKvPool::new(64 * 64, 3);
+        let mut rings = VecDeque::from([7]);
+        let pages = pool.free_page_count();
+        let mut reading = VecDeque::new();
+        for id in 0..3 {
+            let (req, _events) = test_request(None);
+            let mut job = ActiveJob { id, prompt_tokens: vec![1; 640], swa_slot: pool.alloc_swa_slot().unwrap(), ..test_job(req) };
+            pool.ensure_pages(&mut job.block_table, 640).unwrap();
+            reading.push_back(job);
+        }
+        reading[0].dflash_slot = rings.pop_front();
+        assert_eq!(pool.free_page_count(), pages - 30);
+        // One round after another, as in the scheduler. The first client leaves while its second chunk is computed.
+        let mut read = Vec::new();
+        while let Some((mut job, given_up)) = next_prompt(&mut reading, false) {
+            if given_up {
+                release_job(&mut job, &mut pool, &mut rings);
+                continue;
+            }
+            job.prefill_pos += 128;
+            read.push(job.id);
+            if job.id == 0 && job.prefill_pos == 256 { job.req.cancel.store(true, Ordering::Relaxed); }
+            let stopped = job.req.cancel.load(Ordering::Relaxed);
+            let others = Others { running: !reading.is_empty(), ..Default::default() };
+            if stopped { assert_eq!(next_chunk(others, true, stopped), NextChunk::LetOthers); }
+            if job.prefill_pos < 640 { reading.push_back(job) } else { release_job(&mut job, &mut pool, &mut rings) }
+        }
+        assert_eq!([0, 1, 2].map(|id| read.iter().filter(|&&r| r == id).count()), [2, 5, 5], "{read:?}");
+        assert_eq!((pool.free_page_count(), rings), (pages, VecDeque::from([7])), "everything it held is free again");
+        for _ in 0..3 { pool.alloc_swa_slot().unwrap(); }
+
+        // Even alone, and even the rest of a short prompt, is not read on. The fast lane's own prompts go first.
+        for is_short in [false, true] { assert_eq!(next_chunk(Others::default(), is_short, true), NextChunk::LetOthers); }
+        for (id, priority) in [(1, 0), (2, 1)] {
+            let (mut req, _events) = test_request(None);
+            req.priority = priority;
+            reading.push_back(ActiveJob { id, ..test_job(req) });
+        }
+        assert_eq!(next_prompt(&mut reading, true).map(|(j, _)| j.id), Some(2));
+        assert!(next_prompt(&mut reading, true).is_none() && reading.len() == 1);
     }
 
     #[test]

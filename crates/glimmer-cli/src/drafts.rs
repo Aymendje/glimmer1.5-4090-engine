@@ -7,7 +7,7 @@
 
 use super::{paged::prefill, user_message, Args};
 use anyhow::{ensure, Result};
-use glimmer_runtime::{DraftTree, DraftTreeNode, GlimmerEngine, PagedKvPool, SampleParams};
+use glimmer_runtime::{CacheCopy, CacheRows, DraftTree, DraftTreeNode, GlimmerEngine, PagedKvPool, SampleParams};
 use std::collections::HashMap;
 use std::ops::Range;
 
@@ -24,6 +24,10 @@ const WORST: f64 = 0.04;
 /// where the best token led the second by less than 1, that lead shifted by 0.16 at most, and the clearest of 11 changes
 /// had a lead of 0.03.
 const LEAD: f64 = 0.25;
+/// Limits for what drafts leave in the cache, relative to its size: per reply on average, and in the worst layer of any
+/// row. Rounding gave up to 0.02 and 0.15, and one wrong row of nine gives about 0.08 and 1.
+const CACHE_MEAN: f64 = 0.04;
+const CACHE_WORST: f64 = 0.4;
 
 /// Stands for a wrong token in the shape of a draft tree.
 const WRONG: usize = usize::MAX;
@@ -140,7 +144,14 @@ impl Gap {
 
     /// Whether every single row is as close as rounding leaves it.
     fn all_close(&self) -> bool {
-        self.is_finite() && self.most < MOST && self.worst < WORST && (self.turns == 0 || self.turn.lead() < LEAD)
+        self.most < MOST && self.keeps_order()
+    }
+
+    /// The same without `MOST`, the limit for a single score. That one depends on the text: for tokens that are never
+    /// drawn, rounding alone moves scores by more than some mistakes do. So this is only enough where something else
+    /// proves that there is no mistake.
+    fn keeps_order(&self) -> bool {
+        self.is_finite() && self.worst < WORST && (self.turns == 0 || self.turn.lead() < LEAD)
     }
 
     fn show(&self) -> String {
@@ -183,32 +194,131 @@ fn plain(e: &mut GlimmerEngine, slot: usize, table: &[i32], start: usize, first:
     Ok((fed, scores))
 }
 
-/// Go on without drafts after some were accepted, and compare with plain decoding from the start.
-fn go_on_plain(e: &mut GlimmerEngine, slot: usize, table: &[i32], prompt: usize, fed: &[u32], truth: &Scores, next: Range<usize>)
-    -> Result<Gap> {
-    let scores = plain(e, slot, table, prompt + next.start, 0, Some(&fed[next.clone()]), next.len())?.1;
-    ensure!(scores.len() == next.len() && truth.len() >= next.end, "not every token has its scores");
-    let mut gap = Gap::default();
-    scores.iter().zip(&truth[next]).for_each(|(got, want)| gap.add(Gap::of(want, got)));
-    Ok(gap)
+/// One reply: where it is, the tokens that plain decoding fed after its prompt, their scores, and what plain decoding
+/// left in the cache for the first nine.
+struct Reply { slot: usize, table: Vec<i32>, pos: usize, fed: Vec<u32>, truth: Scores, cache: CacheRows }
+
+impl Reply {
+    fn new(e: &mut GlimmerEngine, pool: &mut PagedKvPool, slot: usize, p: &[u32]) -> Result<Self> {
+        let mut table = Vec::new();
+        pool.ensure_pages(&mut table, p.len() + 16)?;
+        prefill(e, slot, &table, p, 0, true, false)?;
+        let first = best(e.last_scores()?);
+        let (fed, truth) = plain(e, slot, &table, p.len(), first, None, 16)?;
+        let cache = e.copy_cache(slot, &table)?.rows(p.len()..p.len() + 9);
+        Ok(Self { slot, table, pos: p.len(), fed, truth, cache })
+    }
+
+    /// Go on without drafts after some were accepted, and compare with plain decoding from the start.
+    fn go_on(&self, e: &mut GlimmerEngine, next: Range<usize>) -> Result<(Gap, Scores)> {
+        let scores = plain(e, self.slot, &self.table, self.pos + next.start, 0, Some(&self.fed[next.clone()]), next.len())?.1;
+        ensure!(scores.len() == next.len() && self.truth.len() >= next.end, "not every token has its scores");
+        let mut gap = Gap::default();
+        scores.iter().zip(&self.truth[next]).for_each(|(got, want)| gap.add(Gap::of(want, got)));
+        Ok((gap, scores))
+    }
+
+    /// How far the first `n` rows in the cache are from those of plain decoding.
+    fn cache_gap(&self, copy: &mut CacheCopy, n: usize) -> CacheGap {
+        CacheGap::of(&self.cache[..n], &copy.rows(self.pos..self.pos + n))
+    }
+}
+
+/// How far keys and values in the cache are apart, relative to their size: on average, and in the worst layer of any row.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct CacheGap { mean: f64, worst: f64 }
+
+impl CacheGap {
+    fn of(want: &[Vec<Vec<f32>>], got: &[Vec<Vec<f32>>]) -> Self {
+        let mut all = Vec::new();
+        for (a, b) in want.iter().flatten().zip(got.iter().flatten()) {
+            let sum = |f: &dyn Fn(f64, f64) -> f64| a.iter().zip(b).map(|(&x, &y)| f(f64::from(x), f64::from(y))).sum::<f64>();
+            let gap = (sum(&|x, y| (x - y).powi(2)) / sum(&|x, _| x * x)).sqrt();
+            all.push(if gap.is_finite() && a.len() == b.len() { gap } else { f64::INFINITY });
+        }
+        let same_shape = want.len() == got.len() && want.iter().zip(got).all(|(a, b)| a.len() == b.len());
+        if all.is_empty() || !same_shape { return Self { mean: f64::INFINITY, worst: f64::INFINITY }; }
+        Self { mean: all.iter().sum::<f64>() / all.len() as f64, worst: all.iter().copied().fold(0.0, f64::max) }
+    }
+}
+
+/// What happens when plain decoding goes on after accepted drafts: after a path that was moved together, after a chain
+/// that was in place already, and after a path that was not moved, by mistake.
+struct Accepted { moved: Gap, straight: Gap, unmoved: Gap, cache: [CacheGap; 3], problems: Vec<String> }
+
+/// Accept the rows `path` of `trees`, or the first rows of `chains`, for each reply.
+fn accept(e: &mut GlimmerEngine, replies: &[&Reply], trees: &[DraftTree], path: &[usize], chains: &[DraftTree], junk: &DraftTree)
+    -> Result<Vec<Accepted>> {
+    let slots: Vec<usize> = replies.iter().map(|r| r.slot).collect();
+    let tables: Vec<&[i32]> = replies.iter().map(|r| r.table.as_slice()).collect();
+    let positions: Vec<usize> = replies.iter().map(|r| r.pos).collect();
+    let junk = vec![junk.clone(); replies.len()];
+    let next = path.len()..path.len() + 3;
+    let mut after: [Vec<(Gap, CacheGap)>; 3] = Default::default();
+    let mut problems = vec![Vec::new(); replies.len()];
+    for (kind, drafts) in [trees, chains, trees].into_iter().enumerate() {
+        e.score_drafts(&slots, &tables, &positions, &junk)?;
+        let table_at = e.score_drafts(&slots, &tables, &positions, drafts)?.1;
+        // The scores after moving a path depend on rounding, but the move itself is exact. So do it on the CPU as well:
+        // the whole cache of the slot has to be the same to the last byte, and so do the scores that follow from it.
+        let mut by_hand = Vec::new();
+        for (k, r) in replies.iter().enumerate() {
+            let mut copy = e.copy_cache(r.slot, &r.table)?;
+            if kind == 0 {
+                copy.keep(r.pos, path);
+                e.keep_drafts(r.slot, table_at[k], r.pos, path)?;
+            }
+            by_hand.push(copy);
+        }
+        for (k, r) in replies.iter().enumerate().filter(|_| kind == 0) {
+            if !by_hand[k].same(&mut e.copy_cache(r.slot, &r.table)?) {
+                problems[k].push("the cache is not the one that moving the accepted path by hand gives".to_string());
+            }
+        }
+        let mut scores = Vec::new();
+        for (k, r) in replies.iter().enumerate() {
+            let (gap, rows) = r.go_on(e, next.clone())?;
+            after[kind].push((gap, r.cache_gap(&mut by_hand[k], path.len())));
+            scores.push(rows);
+        }
+        if kind == 0 {
+            for (k, r) in replies.iter().enumerate() {
+                e.put_cache(r.slot, &r.table, &by_hand[k])?;
+                if !same(&scores[k], &r.go_on(e, next.clone())?.1) {
+                    problems[k].push("the scores are not those after moving the accepted path by hand".to_string());
+                }
+            }
+        }
+    }
+    let [moved, straight, unmoved] = after;
+    Ok(moved.into_iter().zip(straight).zip(unmoved).zip(problems).map(|(((m, s), u), problems)| Accepted {
+        moved: m.0, straight: s.0, unmoved: u.0, cache: [m.1, s.1, u.1], problems,
+    }).collect())
 }
 
 /// The cache has to be as good after moving an accepted path together as after drafts that were in place
-/// already, and much better than if nothing had been moved.
-fn check_moved(what: &str, moved: &Gap, straight: &Gap, unmoved: &Gap) -> Result<()> {
-    let [m, s, u] = [moved, straight, unmoved].map(Gap::average);
-    ensure!([moved, straight, unmoved].iter().all(|g| g.is_finite() && g.rows == moved.rows),
-        "scores are missing or not finite: {what}");
-    ensure!(
-        m < 0.1 + 3.0 * s && 4.0 * m < u,
-        "the cache is wrong after accepting drafts ({what}): {m:.4} away from plain decoding, against {s:.4} after a \
-         chain and {u:.4} if the accepted path is not moved"
-    );
-    // An average can hide one bad row. The chain has to keep to the same limits, as it is what the path is measured by.
-    for (path, g) in [("a moved path", moved), ("a chain", straight)] {
-        ensure!(g.all_close(), "one row is wrong after {path} ({what}): {}", g.explain());
+/// already, and much better than if nothing had been moved. Returns what is wrong.
+///
+/// `fixed`: these are the texts that `MOST` was measured on.
+fn check_moved(a: &Accepted, fixed: bool) -> Vec<String> {
+    let mut wrong = a.problems.clone();
+    let [m, s, u] = [&a.moved, &a.straight, &a.unmoved].map(Gap::average);
+    if ![&a.moved, &a.straight, &a.unmoved].iter().all(|g| g.is_finite() && g.rows == a.moved.rows) {
+        wrong.push("scores are missing or not finite".into());
+        return wrong;
     }
-    Ok(())
+    if !(m < 0.1 + 3.0 * s && 4.0 * m < u) {
+        wrong.push(format!("{m:.4} away from plain decoding, against {s:.4} after a chain and {u:.4} if the accepted path is not moved"));
+    }
+    let [m, s, u] = a.cache;
+    if !(m.mean.max(s.mean) < CACHE_MEAN && m.worst.max(s.worst) < CACHE_WORST && 4.0 * m.mean < u.mean) {
+        wrong.push(format!("the cache itself is too far from that of plain decoding: {m:?}, against {s:?} after a chain and {u:?} if the path is not moved"));
+    }
+    // An average can hide one bad row. The chain has to keep to the same limits, as it is what the path is measured by.
+    for (path, g, close) in [("a moved path", &a.moved, a.moved.keeps_order()), ("a chain", &a.straight, if fixed { a.straight.all_close() } else { a.straight.keeps_order() })] {
+        if !close { wrong.push(format!("one row is wrong after {path}: {}", g.explain())); }
+    }
+    wrong
 }
 
 /// The engine's order: the best score first, and the lower token first among equal scores. -0 and +0 are equal there,
@@ -219,6 +329,36 @@ fn by_rank(row: &[f32], x: usize, y: usize) -> std::cmp::Ordering {
 
 fn best(row: &[f32]) -> u32 {
     (0..row.len()).min_by(|&x, &y| by_rank(row, x, y)).unwrap() as u32
+}
+
+/// Group `group` of five random texts from `seed`: numbers, coin tosses, letters, dice and animals.
+fn random_texts(e: &GlimmerEngine, seed: u64, group: usize) -> Result<Vec<Vec<u32>>> {
+    let mut state = seed;
+    let mut next = |n: u64| { state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407); (state >> 33) % n };
+    let filler = e.tokenizer.encode_plain("The harbour master wrote down every ship, its cargo and the weather.\n")?;
+    let animals = ["cat", "owl", "horse", "ant", "whale", "crow", "goat", "eel", "fox", "newt"];
+    let mut texts = Vec::new();
+    for g in 0..=group {
+        texts.clear();
+        for kind in 0..5 {
+            let n = 8 + next(40);
+            let items: Vec<String> = (0..n).map(|_| match kind {
+                0 => format!("{:03}", next(1000)),
+                1 => ["heads", "tails"][next(2) as usize].into(),
+                2 => char::from(b'a' + next(26) as u8).to_string(),
+                3 => (1 + next(6)).to_string(),
+                _ => animals[next(10) as usize].into(),
+            }).collect();
+            let (start, sep) = [
+                ("Here is a list of random three digit numbers:\n", ", "), ("I tossed a coin many times and wrote down each result:\n", ", "),
+                ("Random letters:\n", " "), ("Rolls of a die:\n", "\n"), ("Animals in no particular order:\n- ", "\n- "),
+            ][kind];
+            let own = e.tokenizer.encode_plain(&format!("{start}{}{sep}", items.join(sep)))?;
+            let len = [40, 120, 700, 2100][g % 4].max(own.len());
+            texts.push(filler.iter().copied().cycle().take(len - own.len()).chain(own).collect());
+        }
+    }
+    Ok(texts)
 }
 
 pub(super) fn run(e: &mut GlimmerEngine, args: &Args) -> Result<()> {
@@ -240,6 +380,8 @@ pub(super) fn run(e: &mut GlimmerEngine, args: &Args) -> Result<()> {
     let mut check = |ok: bool, what: String| { exact += 1; if !ok { wrong_bits.push(what); } };
     let mut by_depth = [[Gap::default(); 5]; 16]; // chain, tree, reading, chain against reading, several replies
     let mut kinds: Vec<(&str, Gap)> = Vec::new();
+    let mut problems: Vec<String> = Vec::new();
+    let mut caches: Vec<[CacheGap; 3]> = Vec::new();
     let mut note = |name: &'static str, gap: Gap| match kinds.iter_mut().find(|k| k.0 == name) {
         Some(k) => k.1.add(gap),
         None => kinds.push((name, gap)),
@@ -249,21 +391,15 @@ pub(super) fn run(e: &mut GlimmerEngine, args: &Args) -> Result<()> {
         // Eight times 40,000 tokens would take too long.
         let replies = if len < 10_000 { 8 } else { 4 };
         let mut pool = PagedKvPool::new(e.kv.max_ctx, replies);
-        let (mut tables, mut prompts, mut fed, mut truth) = (vec![], vec![], vec![], vec![]);
+        let (mut all, mut prompts) = (Vec::new(), Vec::new());
         for (slot, text) in texts.iter().take(replies).enumerate() {
             let p = prompt(e, text, len)?;
-            let mut table = Vec::new();
-            pool.ensure_pages(&mut table, p.len() + 16)?;
-            prefill(e, slot, &table, &p, 0, true, false)?;
-            let first = best(e.last_scores()?);
-            let (tokens, scores) = plain(e, slot, &table, p.len(), first, None, 16)?;
-            tables.push(table);
+            all.push(Reply::new(e, &mut pool, slot, &p)?);
             prompts.push(p);
-            fed.push(tokens);
-            truth.push(scores);
         }
         for s in 0..4 {
-            let (table, pos, right, a) = (&tables[s], prompts[s].len(), &fed[s], &truth[s]);
+            let Reply { table, pos, fed: right, truth: a, .. } = &all[s];
+            let pos = *pos;
             let what = |w: &str| format!("{w}, prompt {s}, {pos} tokens");
             let score = |e: &mut GlimmerEngine, t: &DraftTree| -> Result<Scores> {
                 Ok(e.score_drafts(&[s], &[table], &[pos], std::slice::from_ref(t))?.0.remove(0))
@@ -300,19 +436,10 @@ pub(super) fn run(e: &mut GlimmerEngine, args: &Args) -> Result<()> {
             }
 
             // Moving the accepted path together, then going on without drafts.
-            score(e, &junk(3))?;
-            score(e, &t)?;
-            e.keep_drafts(s, 0, pos, &path)?;
-            let next = 9..12;
-            let go_on = |e: &mut GlimmerEngine| -> Result<Gap> { go_on_plain(e, s, table, pos, right, a, next.clone()) };
-            let moved = go_on(e)?;
-            score(e, &junk(3))?;
-            score(e, &chain(right))?;
-            let straight = go_on(e)?;
-            score(e, &junk(3))?;
-            score(e, &t)?;
-            let unmoved = go_on(e)?;
-            check_moved(&what("one reply"), &moved, &straight, &unmoved)?;
+            let accepted = accept(e, &[&all[s]], std::slice::from_ref(&t), &path, &[chain(right)], &junk(3))?.remove(0);
+            problems.extend(check_moved(&accepted, true).into_iter().map(|w| format!("{}: {w}", what("one reply"))));
+            let Accepted { moved, straight, unmoved, cache, .. } = accepted;
+            caches.push(cache);
             note("Plain decoding after a tree whose path was moved together", moved);
             note("Plain decoding after a chain", straight);
             note(MISTAKES[3], unmoved);
@@ -344,49 +471,56 @@ pub(super) fn run(e: &mut GlimmerEngine, args: &Args) -> Result<()> {
             groups.extend((6..=8).map(|n| ((0..n).rev().collect(), &eight[..], vec![0, 1])));
         }
         for (order, shape, rows) in groups {
-            let (n, kept) = (order.len(), rows.len());
+            let kept = rows.len();
+            let picked: Vec<&Reply> = order.iter().map(|&s| &all[s]).collect();
             let trees = |wrong: u32, others: bool| -> Vec<DraftTree> {
                 order.iter().enumerate().map(|(k, &s)| {
                     let token = |i: usize| match i {
                         WRONG => wrong,
                         i if others && k > 0 => 7000 + 100 * i as u32 + 7 * k as u32,
-                        i => fed[s][i],
+                        i => all[s].fed[i],
                     };
                     tree(&shape.iter().map(|&(i, parent)| (token(i), parent)).collect::<Vec<_>>())
                 }).collect()
             };
             let positions: Vec<usize> = order.iter().map(|&s| prompts[s].len()).collect();
-            let bts: Vec<&[i32]> = order.iter().map(|&s| tables[s].as_slice()).collect();
+            let bts: Vec<&[i32]> = order.iter().map(|&s| all[s].table.as_slice()).collect();
             let one = e.score_drafts(&order, &bts, &positions, &trees(3000, false))?.0;
             let two = e.score_drafts(&order, &bts, &positions, &trees(90_000, true))?.0;
             let pick = |x: &Scores| rows.iter().map(|&r| x[r].clone()).collect::<Scores>();
             check(same(&pick(&one[0]), &pick(&two[0])), format!("other replies, {order:?}, {len}"));
             for (k, &s) in order.iter().enumerate() {
-                for (j, &r) in rows.iter().enumerate() { by_depth[j][4].add(Gap::of(&truth[s][j], &one[k][r])); }
+                for (j, &r) in rows.iter().enumerate() { by_depth[j][4].add(Gap::of(&all[s].truth[j], &one[k][r])); }
             }
             // Accept the path of each reply, and go on without drafts. The later replies start further down.
             // With eight replies there is nothing to move, so that group ends here.
             if rows.iter().enumerate().all(|(j, &r)| j == r) { continue; }
-            let junk = vec![chain(&[7000, 7100, 7200, 7300, 7400][..shape.len()]); n];
-            let chains: Vec<DraftTree> = order.iter().map(|&s| chain(&fed[s][..kept])).collect();
-            let mut after = Vec::new();
-            for (drafts, move_path) in [(trees(3000, false), true), (chains, false), (trees(3000, false), false)] {
-                e.score_drafts(&order, &bts, &positions, &junk)?;
-                let table_at = e.score_drafts(&order, &bts, &positions, &drafts)?.1;
-                if move_path {
-                    for k in 0..n { e.keep_drafts(order[k], table_at[k], positions[k], &rows)?; }
-                }
-                let next = kept..kept + 3;
-                let gaps = order.iter().map(|&s| go_on_plain(e, s, &tables[s], prompts[s].len(), &fed[s], &truth[s], next.clone()));
-                after.push(gaps.collect::<Result<Vec<_>>>()?);
-            }
-            for k in 0..n {
-                let [moved, straight, unmoved] = [after[0][k], after[1][k], after[2][k]];
-                check_moved(&format!("reply {k} of {order:?}, {} tokens", positions[k]), &moved, &straight, &unmoved)?;
+            let junk = chain(&[7000, 7100, 7200, 7300, 7400][..shape.len()]);
+            let chains: Vec<DraftTree> = order.iter().map(|&s| chain(&all[s].fed[..kept])).collect();
+            for (k, accepted) in accept(e, &picked, &trees(3000, false), &rows, &chains, &junk)?.into_iter().enumerate() {
+                problems.extend(check_moved(&accepted, true).into_iter().map(|w| format!("reply {k} of {order:?}, {} tokens: {w}", positions[k])));
+                let Accepted { moved, straight, unmoved, cache, .. } = accepted;
+                caches.push(cache);
                 note("The same for several replies: path moved together", moved);
                 note("The same for several replies: after a chain", straight);
                 note(MISTAKES[4], unmoved);
             }
+        }
+    }
+
+    // Texts that end in something random, where many tokens are about equally likely.
+    for group in [5, 6] {
+        let mut pool = PagedKvPool::new(e.kv.max_ctx, 5);
+        let mut all = Vec::new();
+        for (slot, p) in random_texts(e, 777, group)?.iter().enumerate() { all.push(Reply::new(e, &mut pool, slot, p)?); }
+        for r in &all {
+            let (t, path) = branches(&r.fed, 3000);
+            let junk = chain(&(0..16).map(|j| 3331 + 31 * j).collect::<Vec<_>>());
+            let accepted = accept(e, &[r], &[t], &path, &[chain(&r.fed)], &junk)?.remove(0);
+            problems.extend(check_moved(&accepted, false).into_iter().map(|w| format!("random text {group}/{}: {w}", r.slot)));
+            note("Random texts: path moved together", accepted.moved);
+            note("Random texts: after a chain", accepted.straight);
+            caches.push(accepted.cache);
         }
     }
 
@@ -400,9 +534,23 @@ pub(super) fn run(e: &mut GlimmerEngine, args: &Args) -> Result<()> {
     for (name, g) in &kinds { println!("  {name}: {}", g.explain()); }
     let column = |c: usize| by_depth.iter().fold(Gap::default(), |mut sum, g| { sum.add(g[c]); sum });
     println!("  Reading at once: {}", column(2).explain());
+    let mut cache_means = Vec::new();
+    for (k, name) in ["after moving a path together", "after a chain", "if the path is not moved"].iter().enumerate() {
+        let of = |f: &dyn Fn(&CacheGap) -> f64| caches.iter().map(|c| f(&c[k])).collect::<Vec<_>>();
+        let (means, most) = (of(&|g| g.mean), |v: Vec<f64>| v.into_iter().fold(0.0, f64::max));
+        let mean = means.iter().sum::<f64>() / means.len() as f64;
+        println!("  The cache {name}: {mean:.5} avg, {:.4} for one reply, {:.4} for one layer of a row, relative to plain decoding",
+            most(means), most(of(&|g| g.worst)));
+        cache_means.push(mean);
+    }
+    // Rounding differs from reply to reply, but on average a moved path has to be as good as one that was in place.
+    if !(cache_means[0] < 1.25 * cache_means[1]) { problems.push("moved paths leave a worse cache than chains do".into()); }
+    println!("  {} caches moved by the GPU and by hand, with the scores that follow", caches.len());
     println!("  {} exact comparisons, {} with a difference", exact, wrong_bits.len());
     wrong_bits.iter().for_each(|w| println!("    {w}"));
+    problems.iter().for_each(|w| println!("  WRONG after accepting drafts: {w}"));
     ensure!(wrong_bits.is_empty(), "something a draft must not see changes its scores");
+    ensure!(problems.is_empty(), "{} comparisons after accepting drafts failed. The first: {}", problems.len(), problems[0]);
     let all = || by_depth.iter().flatten().filter(|g| g.rows > 0.0).chain(kinds.iter().map(|k| &k.1));
     ensure!(all().all(Gap::is_finite), "some scores are missing or not finite");
     // The smallest of the mistakes is about four times as far off as the right drafts.
@@ -420,15 +568,38 @@ pub(super) fn run(e: &mut GlimmerEngine, args: &Args) -> Result<()> {
 mod tests {
     use super::*;
 
+    fn accepted(moved: Gap, straight: Gap, unmoved: Gap) -> Accepted {
+        let cache = [(0.01, 0.05), (0.01, 0.05), (0.9, 1.4)].map(|(mean, worst)| CacheGap { mean, worst });
+        Accepted { moved, straight, unmoved, cache, problems: Vec::new() }
+    }
+
+    #[test]
+    fn differences_in_the_cache_are_relative_to_its_size() {
+        let rows = |v: f32| vec![vec![vec![3.0, 4.0], vec![v, 0.0]]; 2];
+        assert_eq!(CacheGap::of(&rows(2.0), &rows(2.0)), CacheGap { mean: 0.0, worst: 0.0 });
+        assert_eq!(CacheGap::of(&rows(2.0), &rows(3.0)), CacheGap { mean: 0.25, worst: 0.5 });
+        for bad in [CacheGap::of(&rows(2.0), &rows(f32::NAN)), CacheGap::of(&rows(2.0), &rows(2.0)[..1]), CacheGap::of(&[], &[])] {
+            assert!(bad.mean.is_infinite() && bad.worst.is_infinite());
+        }
+    }
+
     #[test]
     fn a_path_that_was_not_moved_does_not_pass() {
         let gap = |mean: f64| Gap { rows: 3.0, mean: 3.0 * mean, most: mean, ..Default::default() };
-        let check = |m, s, u| check_moved("test", &gap(m), &gap(s), &gap(u)).is_ok();
+        let check = |m, s, u| check_moved(&accepted(gap(m), gap(s), gap(u)), true).is_empty();
         assert!(check(0.0257, 0.0273, 4.775));
         assert!(!check(4.775, 0.0273, 4.775), "nothing was moved at all");
         assert!(!check(0.9, 0.0273, 4.775), "moved to the wrong place");
         assert!(!check(0.03, 0.03, 0.03), "the control shows no difference, so the check proves nothing");
-        assert!(!check(f64::NAN, 0.03, 4.0) && check_moved("test", &Gap::default(), &gap(0.03), &gap(4.0)).is_err());
+        assert!(!check(f64::NAN, 0.03, 4.0) && !check_moved(&accepted(Gap::default(), gap(0.03), gap(4.0)), true).is_empty());
+        // What is in the cache counts by itself, whatever the scores are.
+        let caches = |m: (f64, f64), s: (f64, f64), u: f64| {
+            let cache = [m, s, (u, 1.0)].map(|(mean, worst)| CacheGap { mean, worst });
+            check_moved(&Accepted { cache, ..accepted(gap(0.03), gap(0.03), gap(4.0)) }, true).is_empty()
+        };
+        assert!(caches((0.02, 0.15), (0.01, 0.05), 0.9));
+        assert!(!caches((0.05, 0.05), (0.01, 0.05), 0.9) && !caches((0.01, 0.6), (0.01, 0.05), 0.9) && !caches((0.01, 0.05), (0.01, 0.6), 0.9));
+        assert!(!caches((0.01, 0.05), (0.01, 0.05), 0.03) && !caches((f64::NAN, 0.05), (0.01, 0.05), 0.9));
         let row = |v: f32| vec![v; 3];
         assert!(same(&[row(1.0)], &[row(1.0)]) && !same(&[row(1.0)], &[row(1.0), row(1.0)]) && !same(&[row(0.0)], &[row(-0.0)]));
     }
@@ -440,7 +611,8 @@ mod tests {
         let rows = |rows: &[&[f32]]| rows.iter().fold(Gap::default(), |mut g, row| { g.add(Gap::of(&plain, row)); g });
         let (fine, tied) = (&with(0, 0.05)[..], &with(19, 0.0)[..]);
         let unmoved = rows(&[&[9.0; 20][..]; 3]);
-        let check = |bad: &[f32]| check_moved("test", &rows(&[fine, bad, fine]), &rows(&[fine; 3]), &unmoved).is_ok();
+        let check = |bad: &[f32]| check_moved(&accepted(rows(&[fine, bad, fine]), rows(&[fine; 3]), unmoved), true).is_empty();
+        let check_chain = |bad: &[f32], fixed| check_moved(&accepted(rows(&[fine; 3]), rows(&[fine, bad, fine]), unmoved), fixed).is_empty();
         assert!(check(fine) && check(&plain));
         // Two tokens that are almost tied may change places.
         assert!(Gap::of(&[1.0, 0.98, -9.0], &[0.98, 1.0, -9.0]).all_close());
@@ -450,7 +622,11 @@ mod tests {
         // Each limit alone: an unlikely token far off changes hardly any draw, and the best one a little off many.
         let (score, share) = (&with(7, -8.5)[..], &with(0, 0.3)[..]);
         let [g, h] = [score, share].map(|row| Gap::of(&plain, row));
-        assert!(g.worst < WORST && h.most < MOST && !check(score) && !check(share));
+        assert!(g.worst < WORST && h.most < MOST && !g.all_close() && !h.all_close() && !check(share));
+        // The first one is rounding, if moving the path by hand gives the very same scores, and a mistake if not.
+        assert!(check(score) && !check_chain(score, true) && check_chain(score, false) && !check_chain(share, false));
+        let differs = Accepted { problems: vec!["other scores by hand".into()], ..accepted(rows(&[fine, score, fine]), rows(&[fine; 3]), unmoved) };
+        assert_eq!(check_moved(&differs, true), ["other scores by hand"]);
         // The best token lost its lead, and a row that is too short, too long or empty.
         assert!(!check(&with(0, -1.0)));
         for bad in [&plain[..19], &[&plain[..], &[-20.0]].concat(), &[]] { assert!(!check(bad), "{} scores", bad.len()); }
@@ -463,8 +639,8 @@ mod tests {
             assert!(many.average() < 0.01 && !many.all_close());
         }
         // The chain is held to the same limits, and all three need the same number of rows.
-        assert!(check_moved("test", &rows(&[fine; 3]), &rows(&[fine, tied, fine]), &unmoved).is_err());
-        assert!(check_moved("test", &rows(&[fine; 2]), &rows(&[fine; 3]), &unmoved).is_err());
+        assert!(!check_chain(tied, true) && !check_chain(tied, false));
+        assert!(!check_moved(&accepted(rows(&[fine; 2]), rows(&[fine; 3]), unmoved), true).is_empty());
         // Rows of different width are not the same, whichever is wider.
         assert!(!same(&[plain.clone()], &[plain[..19].to_vec()]) && !same(&[plain[..19].to_vec()], &[plain.clone()]));
     }

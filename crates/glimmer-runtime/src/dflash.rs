@@ -1,4 +1,3 @@
-use crate::kv_cache::RingSpan;
 use crate::weights::{positive_number, whole_number, ModelHparams, ModelWeights};
 use crate::zero_entropy::Race;
 use anyhow::{bail, ensure, Context, Result};
@@ -251,8 +250,6 @@ pub struct DFlash2Drafter {
     d_batch_seq_base_pos: GpuBuf, // 8 x i32 per-seq base_pos for single-pass B=2..8 draft!
     d_batch_seq_min_pos: GpuBuf,  // 8 x i32 per-seq earliest valid tap position for single-pass B=2..8 draft!
     slot_valid_start: [usize; DFLASH_RING_SLOTS],
-    /// What slot 0's ring holds when it is filled through `inject_taps`.
-    solo_taps: RingSpan,
     ws_taps_stage: GpuBuf,   // [16, 5 * d_model] f32 staging for per-sequence slice inject in B=2..8!
     draft_graphs: HashMap<(usize, usize), CudaGraphExec>,         // (df_slot, offer)
     inject_graphs: HashMap<(usize, usize), CudaGraphExec>,        // (df_slot, seq_len)
@@ -686,7 +683,6 @@ impl DFlash2Drafter {
             d_batch_seq_base_pos,
             d_batch_seq_min_pos,
             slot_valid_start: [0usize; DFLASH_RING_SLOTS],
-            solo_taps: RingSpan::default(),
             ws_taps_stage,
             draft_graphs: HashMap::new(),
             inject_graphs: HashMap::new(),
@@ -943,26 +939,6 @@ impl DFlash2Drafter {
             )?;
         }
         Ok(())
-    }
-
-    /// Tap injection into slot 0 for the single-request path, which also keeps account of what the ring
-    /// holds: after a rewind or a gap, the drafter must not read rows of another conversation.
-    pub fn inject_taps(
-        &mut self,
-        stream: &CudaStream,
-        cublas: &CublasHandle,
-        start_pos: usize,
-        seq_len: usize,
-        ws_w16: &GpuBuf,
-        use_cuda_graphs: bool,
-    ) -> Result<()> {
-        self.solo_taps.write(start_pos, seq_len, self.ring_size);
-        self.slot_valid_start[0] = self.solo_taps.start;
-        self.inject_taps_slot(0, stream, cublas, start_pos, seq_len, ws_w16, use_cuda_graphs)
-    }
-
-    pub fn solo_taps(&self) -> RingSpan {
-        self.solo_taps
     }
 
     /// Fuse tapped residual streams `[seq_len, 33280]` and inject into drafter slot `df_slot`!
@@ -2321,13 +2297,6 @@ impl DFlash2Drafter {
             off += half;
         }
         Ok(())
-    }
-
-    /// Bring back slot 0's ring, which held `taps` when it was saved.
-    pub fn restore_solo_rings(&mut self, buf: &PinnedHostBuf, taps: RingSpan, stream: &CudaStream) -> Result<()> {
-        self.solo_taps = taps;
-        self.slot_valid_start[0] = taps.start;
-        self.restore_rings_slot(0, buf, stream)
     }
 
     pub fn restore_rings_slot(&self, df_slot: usize, buf: &PinnedHostBuf, stream: &CudaStream) -> Result<()> {

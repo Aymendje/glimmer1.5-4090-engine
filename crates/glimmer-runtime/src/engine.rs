@@ -1,5 +1,5 @@
 mod decision_check;
-pub use decision_check::{check_cutoffs, CheckedDecision, Decision, Expected, FedRow, Trace};
+pub use decision_check::{check_cutoffs, CacheCopy, CacheRows, CheckedDecision, Decision, Expected, FedRow, Trace};
 
 use crate::abl::AblSwitch;
 use crate::zero_entropy::Race;
@@ -7,7 +7,7 @@ use crate::dflash::{
     find_suffix_continuation, graft_suffix_into_tree, suffix_draft_enabled, DFlash2Drafter,
     DraftTree,
 };
-use crate::kv_cache::{HybridKvCache, LayerKv, SwaLayerKv, SwaStorage};
+use crate::kv_cache::{drafter_needs, HybridKvCache, LayerKv, SlotPlan, SwaLayerKv, SwaStorage};
 use crate::paged_kv::MediaSpanIdentity;
 use crate::vision::{
     compute_media_identity, hash_bytes_128, DecodedImage, EncodedMediaChunk, ExtractedVideoFrames,
@@ -1601,49 +1601,45 @@ impl GlimmerEngine {
         prompt_tokens: &[u32],
     ) -> Result<(usize, f64, f64)> {
         self.kv.evict_expired();
-        let mut park_ms = 0.0;
-        let mut restore_ms = 0.0;
 
-        // 1. Check active GPU slot first
-        let active_lcp = self.kv.safe_prefix_len(&self.kv.active_tokens, self.kv.active_written, prompt_tokens);
-        if self.kv.active_slot_id == slot_id && active_lcp > 0 {
-            self.kv.active_tokens.truncate(active_lcp);
-            return Ok((active_lcp, 0.0, 0.0));
-        }
-
-        // 2. Check parked DDR4 slots for a better prefix match (or exact slot_id!)
-        let best_parked = self
-            .kv
-            .parked
-            .iter()
-            .map(|(k, slot)| (k.clone(), self.kv.safe_prefix_len(&slot.tokens, slot.written, prompt_tokens)))
-            .filter(|(k, lcp)| *lcp > active_lcp || (k == slot_id && *lcp > 0))
-            .max_by_key(|(_, lcp)| *lcp);
-
-        if let Some((target_id, target_lcp)) = best_parked {
-            // Park current active GPU slot to DDR4 before switching if it has substantial context!
-            if !self.kv.active_tokens.is_empty() && self.kv.active_slot_id != target_id {
-                let prev_id = self.kv.active_slot_id.clone();
-                park_ms = self.kv.park_active(&prev_id, self.dflash.as_ref(), &self.stream)?;
+        match self.kv.plan(slot_id, prompt_tokens) {
+            SlotPlan::Continue(len) => {
+                self.kv.rewind_active(len);
+                self.kv.active_slot_id = slot_id.to_string();
+                Ok((len, 0.0, 0.0))
             }
-            restore_ms = self.kv.restore_slot(&target_id, self.dflash.as_mut(), &self.stream)?;
-            self.kv.active_tokens.truncate(target_lcp);
-            return Ok((target_lcp, park_ms, restore_ms));
+            SlotPlan::Restore { id, len, park } => {
+                let park_ms = if park { self.park_active(Some(&id))? } else { 0.0 };
+                let restore_ms = self.kv.restore_slot(&id, self.dflash.as_ref(), &self.stream)?;
+                self.kv.rewind_active(len);
+                Ok((len, park_ms, restore_ms))
+            }
+            SlotPlan::ParkAndStart => {
+                let park_ms = self.park_active(None)?;
+                self.kv.clear_active();
+                self.kv.active_slot_id = slot_id.to_string();
+                Ok((0, park_ms, 0.0))
+            }
         }
+    }
 
-        // 3. No parked match; if switching away from a large active session (e.g. long chat -> short request),
-        //    park the active session in DDR4 so it isn't wiped!
-        if self.kv.active_slot_id != slot_id && self.kv.active_tokens.len() >= 256 {
-            let prev_id = self.kv.active_slot_id.clone();
-            park_ms = self.kv.park_active(&prev_id, self.dflash.as_ref(), &self.stream)?;
-            self.kv.clear_active();
-            self.kv.active_slot_id = slot_id.to_string();
-            return Ok((0, park_ms, 0.0));
+    fn park_active(&mut self, keep: Option<&str>) -> Result<f64> {
+        let id = self.kv.active_slot_id.clone();
+        self.kv.park_active(&id, keep, self.dflash.as_ref(), &self.stream)
+    }
+
+    /// Feed the residual streams of the `rows` rows just computed to the drafter. Call it before they are added to the
+    /// active tokens: if it fails, neither the drafter nor the next request may count on them.
+    fn inject_solo_taps(&mut self, rows: usize) -> Result<()> {
+        let Some(df) = self.dflash.as_mut() else { return Ok(()) };
+        let first = self.kv.before_taps(rows, df.ring_size);
+        df.set_slot_valid_start(0, first);
+        let pos = self.kv.seq_len();
+        let done = df.inject_taps_slot(0, &self.stream, &self.cublas, pos, rows, &self.ws.ws_wtmp, self.opts.use_cuda_graphs);
+        if done.is_err() {
+            self.kv.forget_taps();
         }
-
-        self.kv.active_tokens.truncate(active_lcp);
-        self.kv.active_slot_id = slot_id.to_string();
-        Ok((active_lcp, park_ms, restore_ms))
+        done
     }
 
     fn vision_cache_get(&mut self, key: VisionCacheKey) -> Option<Vec<EncodedMediaChunk>> {
@@ -2097,9 +2093,7 @@ impl GlimmerEngine {
             let use_tc_v2 = (start_pos + chunk_len) > 32_768;
             // Only tap & inject into DFlash 2 for chunks inside its sliding window of the prompt end!
             let need_taps = self.opts.use_dflash
-                && self.dflash.as_ref().is_some_and(|df| {
-                    start_pos + chunk_len > total_end.saturating_sub(df.swa_window)
-                });
+                && self.dflash.as_ref().is_some_and(|df| drafter_needs(start_pos + chunk_len, total_end, df.swa_window));
             self.record_forward(
                 chunk_len,
                 start_pos,
@@ -2112,10 +2106,7 @@ impl GlimmerEngine {
                 is_last && eval_abl_gate,
             )?;
             if need_taps {
-                let use_cg = self.opts.use_cuda_graphs;
-                if let Some(ref mut df) = self.dflash {
-                    df.inject_taps(&self.stream, &self.cublas, start_pos, chunk_len, &self.ws.ws_wtmp, use_cg)?;
-                }
+                self.inject_solo_taps(chunk_len)?;
             }
             self.kv.active_tokens.extend_from_slice(&new_tokens[off..off + chunk_len]);
             off += chunk_len;
@@ -2205,10 +2196,7 @@ impl GlimmerEngine {
             let need_taps = self.dflash_active();
             self.record_forward(1, pos, false, use_tc_v2, true, need_taps, false, abl_on, false)?;
             if need_taps {
-                let use_cg = self.opts.use_cuda_graphs;
-                if let Some(ref mut df) = self.dflash {
-                    df.inject_taps(&self.stream, &self.cublas, pos, 1, &self.ws.ws_wtmp, use_cg)?;
-                }
+                self.inject_solo_taps(1)?;
             }
         }
 
@@ -4125,11 +4113,8 @@ impl GlimmerEngine {
 
                 // 4. Commit [next_tok, drafts[0..accept]] to target KV + inject their residual taps into DFlash 2!
                 let n_commit = accept + 1;
+                self.inject_solo_taps(n_commit)?;
                 self.kv.active_tokens.extend_from_slice(&batch[..n_commit]);
-                let use_cg = self.opts.use_cuda_graphs;
-                if let Some(ref mut df) = self.dflash {
-                    df.inject_taps(&self.stream, &self.cublas, pos, n_commit, &self.ws.ws_wtmp, use_cg)?;
-                }
                 stats.dflash_verify_ms += self.verify_ms(t_vf)?;
                 stats.dflash_steps += 1;
                 stats.dflash_drafted += proposals.len();

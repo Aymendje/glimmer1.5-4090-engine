@@ -241,6 +241,6 @@ One story prompt ran at 105.6 against 97.6 tok/s because the two versions wrote 
 | 9. Phrases from earlier replies | Not measured |
 | 10, 11. Rotated cache, SageAttention2 | The first needs a gap in recall, and none is known (see above). The second lowers precision |
 | 13. Cache hints | Not measured |
-| 14. Prompt and reply in one pass | Not built. Promising when long prompts and replies meet often |
+| 14. Prompt and reply in one pass ([arXiv:2403.02310](https://arxiv.org/abs/2403.02310)) | Not built. Measured what it could save: a chunk of 512 tokens takes 177 ms and checking a draft 22 ms, so at best 11% per round, not 20–40%. The 16 rows would have to replace prompt tokens, because 528 rows take 235 ms, more than both apart. That leaves about 9% for the prompt and 12% for the reply (11% and 19% with chunks of 256), and only while both run. Attention and the output layer of the check would still run apart, so less in practice. A reply's rounding would also depend on what others are reading |
 | 15. Prefix cache in main memory | The live server used 1,256 of 16,384 pages, so nothing is evicted |
 | 16. Fused norm before the weights | Those reads come from the L2 cache, not from memory. Estimated at about 1% |

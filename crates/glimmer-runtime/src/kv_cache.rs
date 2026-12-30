@@ -203,10 +203,49 @@ impl RingSpan {
         self.start = self.start.max(self.end.saturating_sub(size));
     }
 
+    /// The conversation goes back to its first `len` tokens. What came after belongs to a text that is gone, so a
+    /// write that starts where it ended must not continue it. The rows before `start` stay lost.
+    pub fn rewind(&mut self, len: usize) {
+        self.end = self.end.min(len);
+        self.start = self.start.min(self.end);
+    }
+
     /// Whether the row at position `at` can be computed, which reads the `window - 1` rows before it.
     fn reaches(&self, at: usize, window: usize) -> bool {
         at <= self.end && self.start <= (at + 1).saturating_sub(window)
     }
+}
+
+/// What to do with slot 0 before reading a prompt. See `HybridKvCache::plan`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SlotPlan {
+    /// Keep this many tokens of the active conversation.
+    Continue(usize),
+    /// Bring back the parked slot `id` and keep `len` of its tokens. `park`: save the active conversation first.
+    Restore { id: String, len: usize, park: bool },
+    /// Save the active conversation and start with an empty cache.
+    ParkAndStart,
+}
+
+/// Whether to feed the chunk that ends at `chunk_end` to the drafter. It only looks at the last `window` tokens of the
+/// prompt, which ends at `prompt_end`.
+pub fn drafter_needs(chunk_end: usize, prompt_end: usize, window: usize) -> bool {
+    chunk_end > prompt_end.saturating_sub(window)
+}
+
+/// Which parked slots `(id, bytes, last used)` to give up so that `need` more bytes fit into `max`: those that were
+/// used longest ago, but never `keep`. `None` if there is no room even without them.
+fn make_room(parked: &[(&str, usize, Instant)], need: usize, max: usize, keep: Option<&str>) -> Option<Vec<String>> {
+    let mut total = parked.iter().map(|p| p.1).sum::<usize>() + need;
+    let mut others: Vec<_> = parked.iter().filter(|p| Some(p.0) != keep).collect();
+    others.sort_by_key(|p| p.2);
+    let mut gone = Vec::new();
+    for (id, bytes, _) in others {
+        if total <= max { break; }
+        total -= bytes;
+        gone.push(id.to_string());
+    }
+    (total <= max).then_some(gone)
 }
 
 /// Snapshot of an active conversation's entire hybrid KV state parked in pinned DDR4 RAM.
@@ -221,6 +260,12 @@ pub struct ParkedSlot {
     pub swa_pinned: PinnedHostBuf,
     pub dflash_pinned: Option<PinnedHostBuf>,
     pub last_used: Instant,
+}
+
+impl ParkedSlot {
+    pub fn len_bytes(&self) -> usize {
+        self.global_pinned.len_bytes() + self.swa_pinned.len_bytes() + self.dflash_pinned.as_ref().map_or(0, |b| b.len_bytes())
+    }
 }
 
 /// Fixed-size header of a `.kvpaged` file. Followed by the tokens, the global pages, the sliding-window
@@ -414,6 +459,8 @@ pub struct HybridKvCache {
     pub active_tokens: Vec<u32>,
     /// What slot 0's sliding-window rings hold (same path; paged requests keep their own account).
     pub active_written: RingSpan,
+    /// What the drafter's ring holds of the active tokens. Unlike `active_written` it never reaches past them.
+    pub active_taps: RingSpan,
 
     /// Multi-slot DDR4 parked sessions (keyed by slot_id) so a short request never wipes a long session!
     pub parked: HashMap<String, ParkedSlot>,
@@ -520,6 +567,7 @@ impl HybridKvCache {
             active_slot_id: "default".to_string(),
             active_tokens: Vec::new(),
             active_written: RingSpan::default(),
+            active_taps: RingSpan::default(),
             parked: HashMap::new(),
             max_parked_bytes: 64 * 1024 * 1024 * 1024, // up to 64 GiB of the 128 GiB DDR4!
             slot_idle_ttl: Some(Duration::from_secs(7200)), // 2 hours default idle TTL
@@ -855,9 +903,7 @@ impl HybridKvCache {
             let mut freed_bytes = 0usize;
             for k in &expired {
                 if let Some(s) = self.parked.remove(k) {
-                    freed_bytes += s.global_pinned.len_bytes()
-                        + s.swa_pinned.len_bytes()
-                        + s.dflash_pinned.as_ref().map(|b| b.len_bytes()).unwrap_or(0);
+                    freed_bytes += s.len_bytes();
                 }
             }
             eprintln!(
@@ -873,8 +919,45 @@ impl HybridKvCache {
         self.active_tokens.len()
     }
 
+    /// Forget the active conversation. Nothing it left in the rings may be used for the next one.
     pub fn clear_active(&mut self) {
-        self.active_tokens.clear();
+        self.rewind_active(0);
+    }
+
+    /// Go back to the first `len` active tokens.
+    pub fn rewind_active(&mut self, len: usize) {
+        self.active_tokens.truncate(len);
+        self.active_taps.rewind(len);
+    }
+
+    /// Announce that `rows` rows are about to be written to the drafter's ring of `size` rows, after the active tokens.
+    /// Returns the first position it may read from then on. If the write fails, call `forget_taps`.
+    pub fn before_taps(&mut self, rows: usize, size: usize) -> usize {
+        self.active_taps.write(self.active_tokens.len(), rows, size);
+        self.active_taps.start
+    }
+
+    /// The drafter's ring holds nothing that can be relied on.
+    pub fn forget_taps(&mut self) {
+        self.active_taps = RingSpan::default();
+    }
+
+    /// Where to find most of `prompt` for a request in slot `slot_id`.
+    pub fn plan(&self, slot_id: &str, prompt: &[u32]) -> SlotPlan {
+        let here = self.safe_prefix_len(&self.active_tokens, self.active_written, prompt);
+        let mine = self.active_slot_id == slot_id;
+        if mine && here > 0 {
+            return SlotPlan::Continue(here);
+        }
+        let best = self.parked.iter()
+            .map(|(id, slot)| (id, self.safe_prefix_len(&slot.tokens, slot.written, prompt)))
+            .filter(|&(id, len)| len > here || (id == slot_id && len > 0))
+            .max_by_key(|&(_, len)| len);
+        if let Some((id, len)) = best {
+            return SlotPlan::Restore { id: id.clone(), len, park: !self.active_tokens.is_empty() && self.active_slot_id != *id };
+        }
+        // A short conversation is read again faster than it is saved.
+        if !mine && self.active_tokens.len() >= 256 { SlotPlan::ParkAndStart } else { SlotPlan::Continue(here) }
     }
 
     /// Announce that `rows` rows are about to be written after the active tokens.
@@ -886,21 +969,13 @@ impl HybridKvCache {
         seq_len * 288
     }
 
-    fn total_parked_bytes(&self) -> usize {
-        self.parked
-            .values()
-            .map(|p| {
-                p.global_pinned.len_bytes()
-                    + p.swa_pinned.len_bytes()
-                    + p.dflash_pinned.as_ref().map(|b| b.len_bytes()).unwrap_or(0)
-            })
-            .sum()
-    }
-
     /// Park the currently active GPU KV cache (slot 0 + optional DFlash 2 ring) into pinned DDR4 RAM over PCIe 4.0 x16!
+    /// `keep` is a parked slot that must stay, because it is needed next. If the budget has no room for this one next to
+    /// it, nothing is saved, and the conversation is read again when it comes back.
     pub fn park_active(
         &mut self,
         slot_id: &str,
+        keep: Option<&str>,
         dflash: Option<&crate::dflash::DFlash2Drafter>,
         stream: &CudaStream,
     ) -> Result<f64> {
@@ -915,17 +990,14 @@ impl HybridKvCache {
         let s_total = self.swa_slot_total_bytes();
         let d_total = dflash.map(|d| d.ring_total_bytes()).unwrap_or(0);
 
-        self.parked.remove(slot_id);
-        while self.total_parked_bytes() + g_total + s_total + d_total > self.max_parked_bytes {
-            let oldest = self
-                .parked
-                .iter()
-                .min_by_key(|(_, v)| v.last_used)
-                .map(|(k, _)| k.clone());
-            match oldest {
-                Some(k) => { self.parked.remove(&k); }
-                None => break,
-            }
+        // An older copy of the same conversation makes way for this one.
+        let others: Vec<_> = self.parked.iter().filter(|(id, _)| *id != slot_id)
+            .map(|(id, slot)| (id.as_str(), slot.len_bytes(), slot.last_used)).collect();
+        let Some(gone) = make_room(&others, g_total + s_total + d_total, self.max_parked_bytes, keep) else {
+            return Ok(0.0);
+        };
+        for id in gone.iter().map(String::as_str).chain([slot_id]) {
+            self.parked.remove(id);
         }
 
         let global_pinned = PinnedHostBuf::alloc(g_total)?;
@@ -960,7 +1032,7 @@ impl HybridKvCache {
                 tokens: self.active_tokens.clone(),
                 seq_len,
                 written: self.active_written,
-                taps: dflash.map(|d| d.solo_taps()).unwrap_or_default(),
+                taps: if dflash.is_some() { self.active_taps } else { RingSpan::default() },
                 global_pinned,
                 swa_pinned,
                 dflash_pinned,
@@ -974,7 +1046,7 @@ impl HybridKvCache {
     pub fn restore_slot(
         &mut self,
         slot_id: &str,
-        dflash: Option<&mut crate::dflash::DFlash2Drafter>,
+        dflash: Option<&crate::dflash::DFlash2Drafter>,
         stream: &CudaStream,
     ) -> Result<f64> {
         let t0 = Instant::now();
@@ -1013,10 +1085,12 @@ impl HybridKvCache {
             )
         };
         let _ = seq_len;
+        let mut taps = RingSpan::default();
         unsafe {
             self.restore_swa_slot(0, &*swa_ptr, stream)?;
             if let (Some(df), Some(df_ptr)) = (dflash, dflash_ptr) {
-                df.restore_solo_rings(&*df_ptr, self.parked[slot_id].taps, stream)?;
+                df.restore_rings_slot(0, &*df_ptr, stream)?;
+                taps = self.parked[slot_id].taps;
             }
         }
         stream.sync()?;
@@ -1027,6 +1101,7 @@ impl HybridKvCache {
         self.active_slot_id = slot_id.to_string();
         self.active_tokens = slot_mut.tokens.clone();
         self.active_written = slot_mut.written;
+        self.active_taps = taps;
         Ok(ms)
     }
 
@@ -1211,6 +1286,7 @@ impl HybridKvCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ops::Range;
 
     /// A ring buffer that remembers which position each row belongs to.
     #[derive(Clone)]
@@ -1260,6 +1336,218 @@ mod tests {
         let again = slot.tokens.clone();
         assert_eq!(kv.safe_prefix_len(&slot.tokens, slot.span, &again), 3696);
         assert_eq!(kv.safe_prefix_len(&slot.tokens, slot.span, &[]), 0);
+    }
+
+    /// Slot 0 without a GPU. Each row remembers the whole text up to its token, so a row of another conversation, or of
+    /// an earlier version of this one, is never mistaken for a right one.
+    struct Rig {
+        kv: HybridKvCache,
+        /// The target's ring and the drafter's.
+        rings: [Vec<u64>; 2],
+        saved: HashMap<String, [Vec<u64>; 2]>,
+        /// How many parked slots the budget has room for.
+        room: usize,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Stop { Never, Cancelled, TapsFail, RestoreFails }
+
+    impl Rig {
+        const RING: usize = 2560;
+
+        fn new(room: usize) -> Self {
+            let kv = HybridKvCache::new(&[], 16_384, Self::RING, 1, false).unwrap();
+            Self { kv, rings: [vec![0; Self::RING], vec![0; Self::RING]], saved: HashMap::new(), room }
+        }
+
+        fn row(text: &[u32], at: usize) -> u64 {
+            text[..=at].iter().fold(1, |h: u64, &t| (h ^ u64::from(t)).wrapping_mul(0x100_0000_01b3)) << 14 | at as u64
+        }
+
+        fn fill(&mut self, ring: usize, text: &[u32], rows: Range<usize>) {
+            let mut h = text[..rows.start].iter().fold(1, |h: u64, &t| (h ^ u64::from(t)).wrapping_mul(0x100_0000_01b3));
+            for at in rows {
+                h = (h ^ u64::from(text[at])).wrapping_mul(0x100_0000_01b3);
+                self.rings[ring][at % Self::RING] = h << 14 | at as u64;
+            }
+        }
+
+        /// The steps of `GlimmerEngine::prepare_slot_for_prompt`. Returns whether it worked.
+        fn prepare(&mut self, slot: &str, prompt: &[u32], stop: Stop) -> bool {
+            let plan = self.kv.plan(slot, prompt);
+            let (keep, park) = match &plan {
+                SlotPlan::Continue(_) => (None, false),
+                SlotPlan::Restore { id, park, .. } => (Some(id.clone()), *park),
+                SlotPlan::ParkAndStart => (None, true),
+            };
+            if park {
+                let mine = self.kv.active_slot_id.clone();
+                let others: Vec<_> = self.kv.parked.iter().filter(|(id, _)| **id != mine).map(|(id, p)| (id.as_str(), 1, p.last_used)).collect();
+                if let Some(gone) = make_room(&others, 1, self.room, keep.as_deref()) {
+                    for id in gone { self.kv.parked.remove(&id); }
+                    self.saved.insert(mine.clone(), self.rings.clone());
+                    self.kv.parked.insert(mine, ParkedSlot {
+                        tokens: self.kv.active_tokens.clone(), seq_len: self.kv.active_tokens.len(),
+                        written: self.kv.active_written, taps: self.kv.active_taps, global_pinned: PinnedHostBuf::empty_for_test(),
+                        swa_pinned: PinnedHostBuf::empty_for_test(), dflash_pinned: None, last_used: Instant::now(),
+                    });
+                }
+                assert!(self.kv.parked.len() <= self.room.max(usize::from(keep.is_some())));
+            }
+            match plan {
+                SlotPlan::Continue(len) => self.kv.rewind_active(len),
+                SlotPlan::Restore { id, len, .. } => {
+                    let parked = self.kv.parked.get(&id).expect("the slot that is needed next stays");
+                    let (tokens, written, taps) = (parked.tokens.clone(), parked.written, parked.taps);
+                    self.kv.clear_active();
+                    self.rings[0].clone_from(&self.saved[&id][0]);
+                    if stop == Stop::RestoreFails {
+                        self.rings[1][..900].copy_from_slice(&self.saved[&id][1][..900]);
+                        return false;
+                    }
+                    self.rings[1].clone_from(&self.saved[&id][1]);
+                    (self.kv.active_tokens, self.kv.active_written, self.kv.active_taps) = (tokens, written, taps);
+                    self.kv.active_slot_id = id;
+                    self.kv.rewind_active(len);
+                    return true;
+                }
+                SlotPlan::ParkAndStart => self.kv.clear_active(),
+            }
+            self.kv.active_slot_id = slot.into();
+            true
+        }
+
+        /// Write `rows` rows of `text` after the active tokens, and keep the first `kept`.
+        fn write(&mut self, text: &[u32], rows: usize, kept: usize, taps: bool, fails: bool) -> bool {
+            let pos = self.kv.seq_len();
+            self.kv.before_write(rows);
+            self.fill(0, text, pos..pos + rows);
+            if taps {
+                self.kv.before_taps(kept, Self::RING);
+                self.fill(1, text, pos..pos + if fails { kept / 2 } else { kept });
+                if fails {
+                    self.kv.forget_taps();
+                    return false;
+                }
+            }
+            self.kv.active_tokens.extend_from_slice(&text[pos..pos + kept]);
+            true
+        }
+
+        /// Every row that either model reads for the next token has to belong to exactly this text.
+        fn check(&self, what: &str) {
+            let (text, pos) = (&self.kv.active_tokens, self.kv.seq_len());
+            let first = (pos + 1).saturating_sub(2048);
+            let taps = self.kv.active_taps;
+            assert!(taps.start <= taps.end && taps.end <= pos, "{what}: {taps:?} of {pos}");
+            for (ring, first) in [(0, first), (1, first.max(taps.start))] {
+                for at in [first, (first + pos) / 2, pos.saturating_sub(1)].into_iter().chain((first..pos).step_by(97)).filter(|&at| at < pos) {
+                    assert_eq!(self.rings[ring][at % Self::RING], Self::row(text, at), "{what}: ring {ring}, row {at} of {pos}, {taps:?}");
+                }
+            }
+        }
+
+        /// The steps of `generate`. `steps` are the rows kept and rejected in each drafting step.
+        fn request(&mut self, slot: &str, prompt: &[u32], chunk: usize, steps: &[(usize, usize)], stop: Stop, at_chunk: usize) -> Option<usize> {
+            if !self.prepare(slot, prompt, stop) { return None; }
+            let cached = self.kv.seq_len();
+            for n in 0.. {
+                let pos = self.kv.seq_len();
+                if pos == prompt.len() { break; }
+                if stop == Stop::Cancelled && n == at_chunk { return None; }
+                let rows = chunk.min(prompt.len() - pos);
+                let taps = drafter_needs(pos + rows, prompt.len(), 2048);
+                if !self.write(prompt, rows, rows, taps, taps && stop == Stop::TapsFail) { return None; }
+            }
+            self.check("after reading");
+            let known = self.kv.active_taps.end - self.kv.active_taps.start;
+            assert_eq!(self.kv.active_taps.end, prompt.len());
+            assert!(cached > 0 || known >= prompt.len().min(2048), "a fresh prompt gives the drafter its whole window, not {known}");
+            for (i, &(kept, rejected)) in steps.iter().enumerate() {
+                let mut text = self.kv.active_tokens.clone();
+                text.extend((0..kept + rejected).map(|j| 1_000_000 + (i * 16 + j) as u32));
+                self.write(&text, kept + rejected, kept, true, false);
+                self.check("after a draft");
+            }
+            Some(cached)
+        }
+    }
+
+    #[test]
+    fn the_drafter_never_reads_rows_of_another_text() {
+        let text = |id: u32, n: usize| (0..n as u32).map(|i| id * 100_000 + i).collect::<Vec<_>>();
+        // The reported case: the old conversation ends exactly where the new one is first fed to the drafter.
+        let mut rig = Rig::new(8);
+        rig.request("a", &text(1, 2048), 512, &[], Stop::Never, 0);
+        rig.request("b", &text(2, 4096), 512, &[], Stop::Never, 0);
+        assert_eq!(rig.kv.active_taps, RingSpan { start: 2048, end: 4096 });
+        let back = [&text(2, 3696)[..], &text(3, 10)].concat();
+        assert_eq!(rig.request("b", &back, 512, &[(3, 5)], Stop::Never, 0), Some(3696));
+        assert_eq!(rig.kv.active_taps, RingSpan { start: 2048, end: 3709 });
+        // The same after going back within one conversation, whose old end is where the drafter starts again.
+        let mut rig = Rig::new(8);
+        rig.request("a", &text(1, 1024), 512, &[], Stop::Never, 0);
+        rig.request("a", &[&text(1, 512)[..], &text(4, 2560)].concat(), 512, &[(1, 0)], Stop::Never, 0);
+        assert_eq!(rig.kv.active_taps.start, 1024);
+        // And after a request that stopped before the drafter got anything.
+        let mut rig = Rig::new(8);
+        rig.request("a", &text(1, 1024), 512, &[], Stop::Never, 0);
+        rig.request("b", &text(2, 6000), 512, &[], Stop::Cancelled, 2);
+        assert_eq!((rig.kv.seq_len(), rig.kv.active_taps), (1024, RingSpan::default()));
+        rig.request("b", &text(2, 3072), 512, &[(1, 0)], Stop::Never, 0);
+    }
+
+    #[test]
+    fn any_order_of_requests_keeps_the_rings_apart() {
+        let mut rng = 0xA03u64;
+        let mut below = |n: usize| {
+            rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (rng >> 33) as usize % n
+        };
+        let (mut warm, mut cold, mut stopped, mut restored) = (0, 0, 0, 0);
+        for room in [0, 1, 2, 5] {
+            let mut rig = Rig::new(room);
+            let mut texts: Vec<Vec<u32>> = vec![Vec::new(); 4];
+            for turn in 0..350u32 {
+                let who = below(4);
+                // Go on, go back to somewhere, or start again. Lengths are often whole chunks, so that ends meet.
+                let keep = match below(5) {
+                    0 => 0,
+                    1 => texts[who].len(),
+                    2 => below(texts[who].len() + 1) / 256 * 256,
+                    _ => texts[who].len().saturating_sub(1 + below(600)), // the ring still has its rows
+                };
+                let more = match below(3) { 0 => 256 * (1 + below(16)), 1 => 1 + below(3000), _ => 1 + below(20) };
+                texts[who].truncate(keep.min(9000));
+                texts[who].extend((0..more as u32).map(|i| turn * 10_000 + i));
+                let stop = match below(8) { 0 => Stop::Cancelled, 1 => Stop::TapsFail, 2 => Stop::RestoreFails, _ => Stop::Never };
+                let steps: Vec<(usize, usize)> = (0..below(5)).map(|_| { let kept = 1 + below(16); (kept, below(17 - kept)) }).collect();
+                let was = rig.kv.active_slot_id.clone();
+                match rig.request(&format!("s{who}"), &texts[who], [256, 512][below(2)], &steps, stop, below(4)) {
+                    None => stopped += 1,
+                    Some(0) => cold += 1,
+                    Some(_) => { warm += 1; restored += usize::from(rig.kv.active_slot_id != was); }
+                }
+            }
+        }
+        assert!(warm > 200 && cold > 200 && stopped > 200 && restored > 50, "{warm} {cold} {stopped} {restored}");
+    }
+
+    #[test]
+    fn parking_never_gives_up_the_slot_that_is_needed_next() {
+        let start = Instant::now();
+        let at = |s: u64| start + Duration::from_secs(s);
+        let parked = [("old", 10, at(1)), ("mid", 10, at(2)), ("new", 10, at(3))];
+        let gone = |need, max, keep| make_room(&parked, need, max, keep);
+        assert_eq!(gone(10, 40, None), Some(vec![]));
+        assert_eq!(gone(10, 30, None), Some(vec!["old".to_string()]));
+        assert_eq!(gone(10, 30, Some("old")), Some(vec!["mid".to_string()]));
+        assert_eq!(gone(10, 20, Some("old")), Some(vec!["mid".to_string(), "new".to_string()]));
+        // With room for less than both, the active conversation is not saved, and nothing is given up for it.
+        for max in [0, 9, 10, 19] { assert_eq!(gone(10, max, Some("old")), None, "{max}"); }
+        assert_eq!(gone(10, 10, None).map(|g| g.len()), Some(3));
+        assert_eq!(gone(11, 10, None), None, "one that is larger than the budget is never saved");
+        assert_eq!(make_room(&[], 1, 0, None), None);
     }
 
     #[test]

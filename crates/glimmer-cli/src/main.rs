@@ -1,3 +1,4 @@
+mod cache;
 mod decisions;
 mod drafts;
 mod paged;
@@ -40,6 +41,10 @@ struct Args {
     /// Compare the scores of drafts that are known to be right with plain decoding (needs a GPU)
     #[arg(long, conflicts_with_all = ["check_decisions", "paged_parity", "paged_benchmark", "parity_suite", "no_dflash", "swa_q8"])]
     check_drafts: bool,
+
+    /// Check the cache for single conversations: going back, changing to another one, and little room (needs a GPU)
+    #[arg(long, conflicts_with_all = ["check_drafts", "check_decisions", "check_prefill", "paged_parity", "paged_benchmark", "parity_suite", "no_dflash"])]
+    check_cache: bool,
 
     /// Compare what the model predicts in this text with fast (FP16) and with FP32 sums while reading it (needs a GPU)
     #[arg(long, value_name = "FILE", conflicts_with_all = ["check_drafts", "check_decisions", "paged_parity", "paged_benchmark", "parity_suite"])]
@@ -252,7 +257,7 @@ fn main() -> Result<()> {
     let opts = EngineOptions {
         max_batch: if paged { 16 } else { 1 },
         // With a gated sidecar this path never continues from a cache, which the parity suite has to check.
-        use_abl: !paged && !args.parity_suite,
+        use_abl: !paged && !args.parity_suite && !args.check_cache,
         dflash_tree: !std::env::var("GLIMMER_DFLASH_TREE")
             .is_ok_and(|v| v == "0" || v.eq_ignore_ascii_case("false")),
         dflash_tree_branch: std::env::var("GLIMMER_DFLASH_TREE_BRANCH").ok()
@@ -272,6 +277,7 @@ fn main() -> Result<()> {
 
     let mut engine = GlimmerEngine::load(&args.model_dir, opts)?;
     if args.check_decisions { return decisions::run(&mut engine, &args); }
+    if args.check_cache { return cache::run(&mut engine, &args); }
     if args.check_drafts { return drafts::run(&mut engine, &args); }
     if args.check_prefill.is_some() { return prefill::run(&mut engine, &args); }
     if paged { return paged::run(&mut engine, &args); }
@@ -430,31 +436,11 @@ fn main() -> Result<()> {
             r4.reasoning_content
         );
 
-        println!("\n=== [3b/4] Rewinding Twice Past What the Sliding Window Still Holds ===");
-        let facts: String = (0..600).map(|i| format!("Box {i} holds {} marbles. ", (i * 7919 + 13) % 997)).collect();
-        let facts = engine.tokenizer.encode_plain(&facts)?;
-        ensure!(facts.len() >= 4096, "the text is too short for this check");
-        let ending = engine.tokenizer.encode_plain("\nIn short, the last three boxes above hold")?;
-        let prompt = |same: usize| [&facts[..same], &ending[..]].concat();
-        let one = SampleParams { max_tokens: 1, ..Default::default() };
-        let some = SampleParams { max_tokens: 48, ..Default::default() };
-        engine.kv.clear_active();
-        engine.kv.parked.clear();
-        engine.generate("rewind", &facts[..4096], &one, |_| true)?;
-        let (_, once) = engine.generate("rewind", &prompt(3696), &one, |_| true)?;
-        ensure!(once.cached_tokens == 3696, "the first rewind still has its rows, but reused {}", once.cached_tokens);
-        let (warm, twice) = engine.generate("rewind", &prompt(3296), &some, |_| true)?;
-        // It goes back past what the ring still holds, so nothing may be reused. Allowing drift doesn't allow this.
-        ensure!(twice.cached_tokens == 0, "the second rewind reused {} tokens whose rows are gone", twice.cached_tokens);
-        engine.kv.clear_active();
-        engine.kv.parked.clear();
-        let (cold, _) = engine.generate("rewind", &prompt(3296), &some, |_| true)?;
-        println!("  Reused {} tokens, then {}: {:?}", once.cached_tokens, twice.cached_tokens, engine.tokenizer.decode(&cold, true));
-        if let Some(at) = first_difference(&warm, &cold) {
-            let warm = engine.tokenizer.decode(&warm, true);
-            ensure!(args.allow_parity_drift, "REWIND FAIL: token {at} differs from a fresh start: {warm:?}");
-            println!("  -> WARNING (--allow-parity-drift): token {at} differs from a fresh start: {warm:?}");
-            drifted.push(format!("rewinding against a fresh start, from token {at}"));
+        if engine.dflash.is_some() && engine.opts.use_dflash {
+            // Allowing drift doesn't allow any of this.
+            println!("\n=== [3b/4] Going Back, Changing Conversations, and Little Room for Them ===");
+            let problems = cache::check(&mut engine)?;
+            ensure!(problems.is_empty(), "CACHE FAIL: {}", problems.join("; "));
         }
 
         println!("\n=== [4/4] {} ===", suite_result(&drifted));
@@ -488,8 +474,8 @@ fn main() -> Result<()> {
             r.content,
             r.reasoning_content
         );
-        let park_ms = engine.kv.park_active("long_ctx", engine.dflash.as_ref(), &engine.stream)?;
-        let restore_ms = engine.kv.restore_slot("long_ctx", engine.dflash.as_mut(), &engine.stream)?;
+        let park_ms = engine.kv.park_active("long_ctx", None, engine.dflash.as_ref(), &engine.stream)?;
+        let restore_ms = engine.kv.restore_slot("long_ctx", engine.dflash.as_ref(), &engine.stream)?;
         println!("  DDR4 park ({} tok): {:.1} ms | DDR4 restore: {:.1} ms", engine.kv.seq_len(), park_ms, restore_ms);
     }
 

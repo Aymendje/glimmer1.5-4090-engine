@@ -1730,12 +1730,33 @@ mod tests {
                 json!({"allOf": [{"allOf": [bad]}, {}]}), json!({"anyOf": [bad, {"type": "null"}]}), json!({"type": "null", "anyOf": [bad, {}]}),
                 json!({"properties": {"a": bad}}), json!({"$ref": "#/$defs/y", "type": "object", "$defs": {"y": bad}}),
                 json!({"allOf": [beside_ref, {}], "$defs": {"x": {}}}),
+                // Next to something impossible, in either order, and where nothing looks at it later.
+                json!({"type": "object", "properties": {"b": false}, "allOf": [{"properties": {"b": bad}}]}),
+                json!({"type": "object", "allOf": [{"properties": {"b": bad}}, {"properties": {"b": false}}]}),
+                json!({"type": "object", "properties": {"b": {"allOf": [false, bad]}}}), json!({"type": "object", "properties": {"b": {"allOf": [bad, false]}}}),
+                json!({"anyOf": [{"allOf": [false, bad]}, {"type": "null"}]}), json!({"type": "array", "prefixItems": [false, bad]}),
+                json!({"type": "array", "items": [{}, bad]}), json!({"type": "boolean", "properties": {"a": bad}}),
+                json!({"type": "boolean", "additionalProperties": bad}), json!({"type": "boolean", "items": bad}), json!({"type": "boolean", "contains": {"not": bad}}),
+                json!({"type": "integer", "$defs": {"unused": bad}}), json!({"type": "integer", "definitions": {"unused": bad}}),
+                json!({"$ref": "#/x-parts/y", "x-parts": {"y": {"properties": {"b": {"allOf": [false, bad]}}}}}),
             ] {
                 let err = CompiledSchema::compile(&schema).map(|_| ()).expect_err(&schema.to_string()).to_string();
                 assert!(err.contains("invalid JSON Schema") && err.contains("must be"), "{schema}: {err}");
                 let lenient = SchemaOptions { lenient: true, ..Default::default() };
                 let _ = CompiledSchema::compile_with(&schema, lenient);
             }
+        }
+        for empty in [json!({"allOf": []}), json!({"anyOf": []}), json!({"oneOf": []}), json!({"type": "array", "prefixItems": []})] {
+            assert!(CompiledSchema::compile(&empty).unwrap_err().to_string().contains("at least one schema"), "{empty}");
+        }
+        // The same shapes as data, or as the names of keys, are fine.
+        for good in [
+            json!({"enum": [{"type": false}, {"minimum": "1"}]}), json!({"const": {"allOf": []}}), json!({"type": "object", "properties": {"type": {"type": "string"}, "allOf": {}}}),
+            json!({"type": "string", "default": {"type": 5}, "examples": [{"required": 1}]}), json!({"type": "array", "items": []}),
+            json!({"type": "object", "properties": {"b": false}, "allOf": [{"properties": {"b": {"type": "string"}}}]}),
+            json!({"type": "string", "x-note": {"type": false}}), json!({"$ref": "#/$defs/n", "$defs": {"n": {"properties": {"n": {"$ref": "#/$defs/n"}}}}}),
+        ] {
+            CompiledSchema::compile(&good).unwrap_or_else(|e| panic!("{good}: {e}"));
         }
         // Values that several alternatives match have only the keys of one of them. The README says so.
         let either = json!({"type": "object", "unevaluatedProperties": false, "anyOf": [{"properties": {"a": {}}}, {"properties": {"b": {}}}]});
