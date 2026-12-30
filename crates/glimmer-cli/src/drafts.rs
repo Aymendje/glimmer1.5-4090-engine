@@ -261,14 +261,11 @@ fn accept(e: &mut GlimmerEngine, replies: &[&Reply], trees: &[DraftTree], path: 
         let table_at = e.score_drafts(&slots, &tables, &positions, drafts)?.1;
         // The scores after moving a path depend on rounding, but the move itself is exact. So do it on the CPU as well:
         // the whole cache of the slot has to be the same to the last byte, and so do the scores that follow from it.
-        let mut by_hand = Vec::new();
-        for (k, r) in replies.iter().enumerate() {
-            let mut copy = e.copy_cache(r.slot, &r.table)?;
-            if kind == 0 {
-                copy.keep(r.pos, path);
-                e.keep_drafts(r.slot, table_at[k], r.pos, path)?;
-            }
-            by_hand.push(copy);
+        // Copy every reply before moving any, so that a move that damages another reply shows as well.
+        let mut by_hand = replies.iter().map(|r| e.copy_cache(r.slot, &r.table)).collect::<Result<Vec<_>>>()?;
+        if kind == 0 {
+            for (r, copy) in replies.iter().zip(&mut by_hand) { copy.keep(r.pos, path); }
+            for (k, r) in replies.iter().enumerate() { e.keep_drafts(r.slot, table_at[k], r.pos, path)?; }
         }
         for (k, r) in replies.iter().enumerate().filter(|_| kind == 0) {
             if !by_hand[k].same(&mut e.copy_cache(r.slot, &r.table)?) {

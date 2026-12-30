@@ -1046,7 +1046,7 @@ impl HybridKvCache {
     pub fn restore_slot(
         &mut self,
         slot_id: &str,
-        dflash: Option<&crate::dflash::DFlash2Drafter>,
+        dflash: Option<&mut crate::dflash::DFlash2Drafter>,
         stream: &CudaStream,
     ) -> Result<f64> {
         let t0 = Instant::now();
@@ -1091,6 +1091,7 @@ impl HybridKvCache {
             if let (Some(df), Some(df_ptr)) = (dflash, dflash_ptr) {
                 df.restore_rings_slot(0, &*df_ptr, stream)?;
                 taps = self.parked[slot_id].taps;
+                df.set_slot_valid_start(0, taps.start);
             }
         }
         stream.sync()?;

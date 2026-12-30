@@ -475,7 +475,7 @@ fn main() -> Result<()> {
             r.reasoning_content
         );
         let park_ms = engine.kv.park_active("long_ctx", None, engine.dflash.as_ref(), &engine.stream)?;
-        let restore_ms = engine.kv.restore_slot("long_ctx", engine.dflash.as_ref(), &engine.stream)?;
+        let restore_ms = engine.kv.restore_slot("long_ctx", engine.dflash.as_mut(), &engine.stream)?;
         println!("  DDR4 park ({} tok): {:.1} ms | DDR4 restore: {:.1} ms", engine.kv.seq_len(), park_ms, restore_ms);
     }
 

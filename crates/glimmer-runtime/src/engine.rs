@@ -1610,7 +1610,7 @@ impl GlimmerEngine {
             }
             SlotPlan::Restore { id, len, park } => {
                 let park_ms = if park { self.park_active(Some(&id))? } else { 0.0 };
-                let restore_ms = self.kv.restore_slot(&id, self.dflash.as_ref(), &self.stream)?;
+                let restore_ms = self.kv.restore_slot(&id, self.dflash.as_mut(), &self.stream)?;
                 self.kv.rewind_active(len);
                 Ok((len, park_ms, restore_ms))
             }

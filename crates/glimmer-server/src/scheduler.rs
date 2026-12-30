@@ -1892,13 +1892,17 @@ fn free_vram_pages_from_paused(
 }
 
 /// Bytes that can still be allocated: what the machine has, or what is left of the container's limit if that is less.
-/// The arguments are the contents of `/proc/meminfo`, and of the container's `memory.max` and `memory.current`.
-fn free_memory(meminfo: Option<&str>, limit: Option<&str>, used: Option<&str>) -> Option<usize> {
+/// The arguments are the contents of `/proc/meminfo`, and of the container's `memory.max`, `memory.current` and
+/// `memory.stat`.
+fn free_memory(meminfo: Option<&str>, limit: Option<&str>, used: Option<&str>, stat: Option<&str>) -> Option<usize> {
     let kb = meminfo?.lines().find_map(|l| l.strip_prefix("MemAvailable:"))?;
     let machine = kb.trim().strip_suffix("kB")?.trim().parse::<usize>().ok()?.checked_mul(1024)?;
     let number = |text: Option<&str>| text?.trim().parse::<usize>().ok();
     // Without a limit it says "max". Then the machine decides.
-    let container = number(limit).map(|limit| limit.saturating_sub(number(used).unwrap_or(0)));
+    // Cached files count as used, such as 20 GB of model files, but make way when memory is needed.
+    let files: usize = ["active_file ", "inactive_file "].iter()
+        .filter_map(|key| number(stat?.lines().find_map(|l| l.strip_prefix(key)))).sum();
+    let container = number(limit).map(|limit| limit.saturating_sub(number(used).unwrap_or(0).saturating_sub(files)));
     Some(machine.min(container.unwrap_or(usize::MAX)))
 }
 
@@ -1908,7 +1912,8 @@ fn allocate_ahead(engine: &GlimmerEngine) -> (bool, bool) {
     let cache = (MAX_SWA_SNAPSHOTS + 2) * (engine.kv.swa_slot_total_bytes() + engine.kv.ring_bytes);
     let layers = engine.vision.as_ref().map_or(0, |v| v.kept_bytes());
     let read = |path: &str| std::fs::read_to_string(path).ok();
-    let available = free_memory(read("/proc/meminfo").as_deref(), read("/sys/fs/cgroup/memory.max").as_deref(), read("/sys/fs/cgroup/memory.current").as_deref());
+    let available = free_memory(read("/proc/meminfo").as_deref(), read("/sys/fs/cgroup/memory.max").as_deref(), read("/sys/fs/cgroup/memory.current").as_deref(),
+        read("/sys/fs/cgroup/memory.stat").as_deref());
     let plenty = |need: usize| engine.kv.max_batch > 1 && available.is_some_and(|bytes| bytes >= 3 * need);
     let keep_layers = match std::env::var("GLIMMER_VISION_KEEP").as_deref() {
         Ok("0") => false,
@@ -3499,11 +3504,13 @@ mod tests {
     fn a_container_limit_counts_when_it_is_lower() {
         let info = Some("MemTotal: 131072 kB\nMemAvailable:   65536 kB\n");
         let mb = 1024 * 1024;
-        assert_eq!(free_memory(info, None, None), Some(64 * mb));
-        assert_eq!(free_memory(info, Some("max\n"), Some("5\n")), Some(64 * mb));
-        assert_eq!(free_memory(info, Some("33554432\n"), Some("8388608\n")), Some(24 * mb));
-        assert_eq!(free_memory(info, Some("8388608"), Some("33554432")), Some(0));
-        assert_eq!(free_memory(None, Some("33554432"), Some("0")), None);
+        assert_eq!(free_memory(info, None, None, None), Some(64 * mb));
+        assert_eq!(free_memory(info, Some("max\n"), Some("5\n"), None), Some(64 * mb));
+        assert_eq!(free_memory(info, Some("33554432\n"), Some("8388608\n"), None), Some(24 * mb));
+        let stat = Some("anon 1048576\nfile 7340032\ninactive_file 4194304\nactive_file 2097152\n");
+        assert_eq!(free_memory(info, Some("33554432\n"), Some("8388608\n"), stat), Some(30 * mb));
+        assert_eq!(free_memory(info, Some("8388608"), Some("33554432"), None), Some(0));
+        assert_eq!(free_memory(None, Some("33554432"), Some("0"), None), None);
     }
 
     #[test]
