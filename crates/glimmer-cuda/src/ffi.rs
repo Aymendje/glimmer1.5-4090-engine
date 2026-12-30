@@ -197,11 +197,6 @@ extern "C" {
         stream: *mut c_void, logits: *mut c_float, vocab_size: c_int, scale: c_float, softcap: c_float,
         order: VocabOrder, d_argmax_out: *mut u32,
     ) -> c_int;
-    pub fn glimmer_rt_apply_penalties(
-        stream: *mut c_void, logits: *mut c_float, pen_ids: *const u32, pen_counts: *const u32,
-        n_pen: c_int, m: c_int, vocab_size: c_int,
-        presence_penalty: c_float, frequency_penalty: c_float, repetition_penalty: c_float,
-    ) -> c_int;
 
     // Runtime linear backends
     #[allow(dead_code)]

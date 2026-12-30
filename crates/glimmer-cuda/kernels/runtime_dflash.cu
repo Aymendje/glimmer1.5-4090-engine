@@ -1954,7 +1954,7 @@ __global__ void df_compact_taps_kernel(
 }
 
 __global__ void df_add_f32_kernel(
-    const float* __restrict__ a, const float* __restrict__ b, float* __restrict__ out, size_t n
+    const float* a, const float* b, float* out, size_t n // any of them may be the same buffer
 ) {
     size_t i4 = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     size_t base = i4 << 2;

@@ -570,7 +570,7 @@ template <int K2>
 __global__ void __launch_bounds__(128, 4) rt_exl3_tc_bm32_kernel(
     const __half* __restrict__ Xr, const uint32_t* __restrict__ T,
     float* __restrict__ Z, const __half* __restrict__ svh,
-    const float* __restrict__ aux, float* __restrict__ Y,
+    const float* aux, float* Y, // may be the same buffer
     const __half* __restrict__ next_suh, __half* __restrict__ next_xr,
     int M, int K, int N, int k_splits, int epilogue_mode
 ) {
@@ -784,7 +784,7 @@ template <int K2>
 __global__ void __launch_bounds__(256, 3) rt_exl3_tc_bm64_kernel(
     const __half* __restrict__ Xr, const uint32_t* __restrict__ T,
     float* __restrict__ Z, const __half* __restrict__ svh,
-    const float* __restrict__ aux, float* __restrict__ Y,
+    const float* aux, float* Y, // may be the same buffer
     const __half* __restrict__ next_suh, __half* __restrict__ next_xr,
     int M, int K, int N, int k_splits, int epilogue_mode
 ) {

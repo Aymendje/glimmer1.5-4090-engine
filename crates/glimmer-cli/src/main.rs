@@ -37,7 +37,7 @@ struct Args {
     check_decisions: bool,
 
     /// Compare the scores of drafts that are known to be right with plain decoding (needs a GPU)
-    #[arg(long)]
+    #[arg(long, conflicts_with_all = ["check_decisions", "paged_parity", "paged_benchmark", "parity_suite", "no_dflash", "swa_q8"])]
     check_drafts: bool,
 
     /// Benchmark paged decode with warmup and JSONL measurements.
@@ -424,6 +424,8 @@ fn main() -> Result<()> {
         let (_, once) = engine.generate("rewind", &prompt(3696), &one, |_| true)?;
         ensure!(once.cached_tokens == 3696, "the first rewind still has its rows, but reused {}", once.cached_tokens);
         let (warm, twice) = engine.generate("rewind", &prompt(3296), &some, |_| true)?;
+        // It goes back past what the ring still holds, so nothing may be reused. Allowing drift doesn't allow this.
+        ensure!(twice.cached_tokens == 0, "the second rewind reused {} tokens whose rows are gone", twice.cached_tokens);
         engine.kv.clear_active();
         engine.kv.parked.clear();
         let (cold, _) = engine.generate("rewind", &prompt(3296), &some, |_| true)?;

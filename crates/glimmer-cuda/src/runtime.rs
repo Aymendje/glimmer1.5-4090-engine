@@ -539,6 +539,12 @@ pub fn rt_abl_gate_dot(
     stream: &CudaStream, x_res: &GpuBuf, last_row_idx: usize, w_gate: &GpuBuf,
     out_scores: &GpuBuf, gate_idx: i32, dim: i32, bias: f32,
 ) -> Result<()> {
+    let (row, score) = (dim as usize * 4, gate_idx as usize * 4);
+    if dim <= 0 || gate_idx < 0 || (last_row_idx + 1) * row > x_res.len_bytes() || row > w_gate.len_bytes()
+        || score + 4 > out_scores.len_bytes()
+    {
+        bail!("rt_abl_gate_dot: row {last_row_idx} or gate {gate_idx} is outside its buffer");
+    }
     check(
         unsafe {
             ffi::glimmer_rt_abl_gate_dot(
@@ -627,31 +633,6 @@ pub fn rt_logit_softcap_argmax(
     check(
         unsafe { ffi::glimmer_rt_logit_softcap_argmax(stream.ptr, logits.as_f32_mut_ptr(), vocab_size, scale, softcap, order, out_ptr) },
         "rt_logit_softcap_argmax",
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn rt_apply_penalties(
-    stream: &CudaStream, logits: &GpuBuf, pen_ids: &GpuBuf, pen_counts: &GpuBuf,
-    n_pen: i32, m: i32, vocab_size: i32,
-    presence_penalty: f32, frequency_penalty: f32, repetition_penalty: f32,
-) -> Result<()> {
-    check(
-        unsafe {
-            ffi::glimmer_rt_apply_penalties(
-                stream.ptr,
-                logits.as_f32_mut_ptr(),
-                pen_ids.as_ptr() as *const u32,
-                pen_counts.as_ptr() as *const u32,
-                n_pen,
-                m,
-                vocab_size,
-                presence_penalty,
-                frequency_penalty,
-                repetition_penalty,
-            )
-        },
-        "rt_apply_penalties",
     )
 }
 

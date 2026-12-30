@@ -3,8 +3,9 @@
 
 use anyhow::{ensure, Result};
 use glimmer_cuda::runtime::{
-    rt_batch_softcap_argmax, rt_batch_softcap_top64, rt_batch_top64, rt_logit_softcap_argmax, rt_vit_rope_2d,
-    CudaStream, GpuBuf, VocabOrder,
+    rt_abl_gate_dot, rt_add_f32, rt_batch_softcap_argmax, rt_batch_softcap_top64, rt_batch_top16, rt_batch_top64,
+    rt_exl3_linear_epilogue, rt_logit_softcap_argmax, rt_postnorm_abl_res_add, rt_rmsnorm, rt_sigmoid_mul, rt_swiglu,
+    rt_vit_rope_2d, CublasHandle, CudaStream, GpuBuf, VocabOrder,
 };
 
 const VOCAB: usize = 202_048;
@@ -29,7 +30,20 @@ pub fn run() -> Result<()> {
     ranking(&stream)?;
     let lists = glimmer_runtime::check_cutoffs(&stream)?;
     println!("PASS sampler: {lists} score lists whose top-p cutoff hangs on very little");
+    drafter_top16(&stream)?;
+    in_place(&stream)?;
+    exl3_in_place(&stream)?;
+    abl(&stream)?;
     vision_rope(&stream)
+}
+
+fn read_f32(buf: &GpuBuf, n: usize, stream: &CudaStream) -> Result<Vec<f32>> {
+    Ok(read_u32(buf, n, stream)?.into_iter().map(f32::from_bits).collect())
+}
+
+/// `n` numbers from -4 to 4.
+fn numbers(rng: &mut Rng, n: usize) -> Vec<f32> {
+    (0..n).map(|_| rng.below(1 << 20) as f32 / (1 << 17) as f32 - 4.0).collect()
 }
 
 fn read_u32(buf: &GpuBuf, n: usize, stream: &CudaStream) -> Result<Vec<u32>> {
@@ -125,6 +139,16 @@ fn ranking(stream: &CudaStream) -> Result<()> {
                     let mut after = vec![0.0f32; batch * VOCAB];
                     logits.copy_to_f32(&mut after, stream)?;
                     let got = read_u32(if k == 64 { &ids } else { &best }, batch * k, stream)?;
+                    let scores = if k == 64 { read_f32(&vals, batch * k, stream)? } else { Vec::new() };
+                    // Only these kernels apply the scale and the soft cap.
+                    let capped = !matches!(kernel, "top64" | "argmax");
+                    for (at, (&is, &was)) in after.iter().zip(&stored).enumerate() {
+                        let (was, scale, cap) = (f64::from(was), f64::from(scale), f64::from(cap));
+                        let want = if !capped { was } else if cap > 0.0 { cap * (was * scale / cap).tanh() } else { was * scale };
+                        // The kernels are built with a faster and less exact tanh.
+                        ensure!((f64::from(is) - want).abs() <= want.abs() * 1e-6 + cap * 3e-5 + 1e-6,
+                            "{kernel}, {layout}, {batch} rows, cap {cap}: score {at} is {is} and not {want}");
+                    }
                     for (i, row) in after.chunks_exact(VOCAB).enumerate() {
                         let mut want: Vec<(u32, f32)> = (0u32..).zip(row).map(|(p, &s)| (order.id(p), s)).collect();
                         let by_rank = |a: &(u32, f32), b: &(u32, f32)| {
@@ -133,6 +157,10 @@ fn ranking(stream: &CudaStream) -> Result<()> {
                         want.select_nth_unstable_by(k, by_rank);
                         want.truncate(k);
                         want.sort_unstable_by(by_rank);
+                        if k == 64 {
+                            let same = scores[i * k..(i + 1) * k].iter().zip(&want).all(|(got, want)| *got == want.1);
+                            ensure!(same, "{kernel}, {layout}, {batch} rows, cap {cap}, \"{}\": wrong scores", rows[i].0);
+                        }
                         let want: Vec<u32> = want.into_iter().map(|x| x.0).collect();
                         ensure!(
                             got[i * k..(i + 1) * k] == want,
@@ -149,6 +177,163 @@ fn ranking(stream: &CudaStream) -> Result<()> {
     Ok(())
 }
 
+/// The 16 best tokens for each draft.
+fn drafter_top16(stream: &CudaStream) -> Result<()> {
+    let rows = score_rows(&mut Rng(0xD4AF));
+    let m = rows.len();
+    let logits = GpuBuf::from_f32(&rows.iter().flat_map(|r| r.1.iter().copied()).collect::<Vec<_>>(), stream)?;
+    let (ids, vals, tmp) = (GpuBuf::alloc(m * 64)?, GpuBuf::alloc(m * 64)?, GpuBuf::alloc(m * 16 * 16 * 8)?);
+    rt_batch_top16(stream, &logits, m as i32, VOCAB as i32, &ids, &vals, &tmp)?;
+    let (ids, vals) = (read_u32(&ids, m * 16, stream)?, read_f32(&vals, m * 16, stream)?);
+    for (i, (name, row)) in rows.iter().enumerate() {
+        let mut want: Vec<(u32, f32)> = (0u32..).zip(row.iter().copied()).collect();
+        want.sort_by(|a, b| b.1.partial_cmp(&a.1).expect("a score is not a number").then(a.0.cmp(&b.0)));
+        let got: Vec<(u32, f32)> = (0..16).map(|j| (ids[i * 16 + j], vals[i * 16 + j])).collect();
+        ensure!(got[..] == want[..16], "drafter top 16, \"{name}\":\n got {got:?}\nwant {:?}", &want[..16]);
+    }
+    println!("PASS drafter top 16: {m} score lists");
+    Ok(())
+}
+
+/// The engine lets these kernels write into one of their inputs. That must give the same bits as a separate output.
+fn in_place(stream: &CudaStream) -> Result<()> {
+    let (rows, dim) = (17usize, 6656usize);
+    let n = rows * dim + 3; // the last ones don't fill a vector of four
+    let mut rng = Rng(4242);
+    let (a, b, w) = (numbers(&mut rng, n), numbers(&mut rng, n), numbers(&mut rng, dim));
+    let gpu = |v: &[f32]| GpuBuf::from_f32(v, stream);
+    let weights = gpu(&w)?;
+    type Op<'a> = &'a dyn Fn(&GpuBuf, &GpuBuf, &GpuBuf) -> Result<()>;
+    let norm = |w| move |x: &GpuBuf, _: &GpuBuf, out: &GpuBuf| rt_rmsnorm(stream, x, w, out, rows as i32, dim as i32, 1e-5);
+    let (plain, weighted) = (norm(None), norm(Some(&weights)));
+    let ops: [(&str, usize, Op); 5] = [
+        ("rmsnorm", rows * dim, &plain),
+        ("rmsnorm with weights", rows * dim, &weighted),
+        ("sigmoid_mul", n, &|x, y, out| rt_sigmoid_mul(stream, x, y, out, n)),
+        ("swiglu", n, &|x, y, out| rt_swiglu(stream, x, y, out, n)),
+        ("add", n, &|x, y, out| rt_add_f32(stream, x, y, out, n)),
+    ];
+    for (name, len, op) in ops {
+        let (x, y, out) = (gpu(&a)?, gpu(&b)?, gpu(&vec![0.0; n])?);
+        op(&x, &y, &out)?;
+        let want = read_u32(&out, len, stream)?;
+        op(&x, &y, &x)?;
+        ensure!(read_u32(&x, len, stream)? == want, "{name}: writing into its first input changes the result");
+        if !name.starts_with("rmsnorm") {
+            let x = gpu(&a)?;
+            op(&x, &y, &y)?;
+            ensure!(read_u32(&y, len, stream)? == want, "{name}: writing into its second input changes the result");
+        }
+        // And against the CPU, at a few places.
+        for _ in 0..2000 {
+            let i = rng.below(len);
+            let (p, q) = (f64::from(a[i]), f64::from(b[i]));
+            let expected = match name {
+                "sigmoid_mul" => p / (1.0 + (-q).exp()),
+                "swiglu" => p / (1.0 + (-p).exp()) * q,
+                "add" => p + q,
+                _ => {
+                    let row = &a[i / dim * dim..(i / dim + 1) * dim];
+                    let rms = (row.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>() / dim as f64 + 1e-5).sqrt();
+                    p / rms * if name == "rmsnorm" { 1.0 } else { f64::from(w[i % dim]) }
+                }
+            };
+            let got = f64::from(f32::from_bits(want[i]));
+            ensure!((got - expected).abs() < 2e-5, "{name}: number {i} is {got} and not {expected}");
+        }
+    }
+    println!("PASS in place: rmsnorm, sigmoid_mul, swiglu, add");
+    Ok(())
+}
+
+/// The same for the fused end of the EXL3 kernels, for each kernel they choose by the number of rows.
+fn exl3_in_place(stream: &CudaStream) -> Result<()> {
+    let (k, n, k2) = (6656usize, 4096usize, 8usize);
+    let cublas = CublasHandle::new(stream)?;
+    let mut rng = Rng(99);
+    // Any bits are valid weights. The factors are one half and minus one half as FP16.
+    let trellis: Vec<u8> = (0..k / 16 * (n / 16) * k2 * 2).flat_map(|_| rng.next().to_le_bytes()).collect();
+    let trellis = GpuBuf::from_bytes(&trellis, stream)?;
+    let mut signs = |n: usize| {
+        let bytes: Vec<u8> = (0..n).flat_map(|_| [0x3800u16, 0xB800][rng.below(2)].to_le_bytes()).collect();
+        GpuBuf::from_bytes(&bytes, stream)
+    };
+    let (suh, svh) = (signs(k)?, signs(n)?);
+    let most = 96usize;
+    let wide = most * k.max(n) * 4;
+    let (xr, z, tmp) = (GpuBuf::alloc(wide)?, GpuBuf::alloc(wide.max(12 << 20) * 4)?, GpuBuf::alloc(wide)?);
+    let (small, expanded) = (GpuBuf::alloc(wide)?, GpuBuf::alloc(k * n * 2)?);
+    let mut rng = Rng(7);
+    for m in [1usize, 2, 16, 17, 32, 33, 64, 96] {
+        let x = GpuBuf::from_f32(&numbers(&mut rng, m * k), stream)?;
+        let aux = numbers(&mut rng, m * n);
+        for mode in [1, 2] {
+            let run = |apart: bool| -> Result<Vec<f32>> {
+                let a = GpuBuf::from_f32(&aux, stream)?;
+                let other = GpuBuf::from_f32(&vec![0.0; m * n], stream)?;
+                let y = if apart { &other } else { &a };
+                rt_exl3_linear_epilogue(
+                    stream, &cublas, &x, &suh, &svh, &trellis, Some(&a), y, &xr, &z, &tmp, &small, &expanded, &small, &small,
+                    m as i32, k as i32, n as i32, k2 as i32, false, mode,
+                )?;
+                read_f32(y, m * n, stream)
+            };
+            let (want, got) = (run(true)?, run(false)?);
+            let size = (want.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>() / want.len() as f64).sqrt();
+            ensure!(size.is_finite() && size > 0.0, "EXL3 with {m} rows gives nothing to compare: {size}");
+            // Sums that are split up can add their parts in another order each time.
+            let off = want.iter().zip(&got).map(|(a, b)| f64::from((a - b).abs())).fold(0.0, f64::max);
+            ensure!(off < 1e-4 * size, "EXL3, {m} rows, end {mode}: writing into its input is off by {off}, of {size}");
+        }
+    }
+    println!("PASS in place: EXL3 with a fused end, 1 to 96 rows");
+    Ok(())
+}
+
+/// The two kernels behind the `.abl2` sidecar, which none of the checks with the model load.
+fn abl(stream: &CudaStream) -> Result<()> {
+    let (rows, dim, stride) = (5usize, 6656usize, 8usize);
+    let mut rng = Rng(2024);
+    let (branch, residual) = (numbers(&mut rng, rows * dim), numbers(&mut rng, rows * dim));
+    let (w, q) = (numbers(&mut rng, dim), numbers(&mut rng, dim * stride).iter().map(|v| v * 0.005).collect::<Vec<_>>());
+    let gpu = |v: &[f32]| GpuBuf::from_f32(v, stream);
+    let (d_branch, d_w, d_q) = (gpu(&branch)?, gpu(&w)?, gpu(&q)?);
+    for rank in [1usize, 5, 8] {
+        for scale in [0.0f32, 1.0, 0.7] {
+            let out = gpu(&residual)?; // the engine adds in place
+            rt_postnorm_abl_res_add(
+                stream, &d_branch, &d_w, &out, &d_q, &out, rows as i32, dim as i32, rank as i32, stride as i32, scale, 1e-5,
+            )?;
+            let got = read_f32(&out, rows * dim, stream)?;
+            for r in 0..rows {
+                let row = &branch[r * dim..(r + 1) * dim];
+                let rms = (row.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>() / dim as f64 + 1e-5).sqrt();
+                let y: Vec<f64> = row.iter().zip(&w).map(|(v, w)| f64::from(*v) / rms * f64::from(*w)).collect();
+                let along: Vec<f64> =
+                    (0..rank).map(|j| (0..dim).map(|i| y[i] * f64::from(q[i * stride + j])).sum::<f64>()).collect();
+                for i in 0..dim {
+                    let removed: f64 = (0..rank).map(|j| along[j] * f64::from(q[i * stride + j])).sum();
+                    let want = y[i] - f64::from(scale) * removed + f64::from(residual[r * dim + i]);
+                    let is = f64::from(got[r * dim + i]);
+                    ensure!((is - want).abs() < 1e-3, "ABL, rank {rank}, scale {scale}: row {r}, number {i} is {is} and not {want}");
+                }
+            }
+        }
+    }
+    let scores = gpu(&[7.0; 4])?;
+    for (gate, row) in [(0usize, 0usize), (2, rows - 1)] {
+        rt_abl_gate_dot(stream, &d_branch, row, &d_w, &scores, gate as i32, dim as i32, 0.25)?;
+        let want = branch[row * dim..(row + 1) * dim].iter().zip(&w).map(|(a, b)| f64::from(*a) * f64::from(*b)).sum::<f64>() + 0.25;
+        let got = read_f32(&scores, 4, stream)?;
+        ensure!((f64::from(got[gate]) - want).abs() < 0.02 && got[3] == 7.0, "ABL gate {gate}: {got:?}, expected {want}");
+    }
+    for (row, gate) in [(rows, 0), (0, 4), (0, -1)] {
+        ensure!(rt_abl_gate_dot(stream, &d_branch, row, &d_w, &scores, gate, dim as i32, 0.0).is_err(), "row {row}, gate {gate}");
+    }
+    println!("PASS ABL: projection with rank 1, 5 and 8, and the gate");
+    Ok(())
+}
+
 /// The rotary embedding of the vision encoder, up to the largest picture: 65,536 patches.
 fn vision_rope(stream: &CudaStream) -> Result<()> {
     const HEADS: usize = 16;
@@ -156,20 +341,19 @@ fn vision_rope(stream: &CudaStream) -> Result<()> {
     const BASE: f32 = 10_000.0;
     let mut rng = Rng(77);
     for n_tok in [64usize, 65_535, 65_536, 70_000] {
-        let value = |t: usize, h: usize, i: usize| ((t * 31 + h * 7 + i * 13) % 1009) as f32 / 504.0 - 1.0;
-        let mut q = Vec::with_capacity(n_tok * HEADS * DIM);
-        for t in 0..n_tok {
-            for h in 0..HEADS {
-                q.extend((0..DIM).map(|i| value(t, h, i)));
-            }
-        }
+        // Different numbers for Q and K, so that mixing them up shows.
+        let value = |k: usize, t: usize, h: usize, i: usize| ((k * 401 + t * 31 + h * 7 + i * 13) % 1009) as f32 / 504.0 - 1.0;
+        let all = |k: usize| -> Vec<f32> {
+            (0..n_tok * HEADS * DIM).map(|at| value(k, at / DIM / HEADS, at / DIM % HEADS, at % DIM)).collect()
+        };
         let pos: Vec<[i32; 2]> = (0..n_tok).map(|t| [(t % 256) as i32 + 1, (t / 256) as i32 + 1]).collect();
         let bytes = |axis: usize| pos.iter().flat_map(|p| p[axis].to_le_bytes()).collect::<Vec<u8>>();
         let (d_w, d_h) = (GpuBuf::from_bytes(&bytes(0), stream)?, GpuBuf::from_bytes(&bytes(1), stream)?);
-        let (d_q, d_k) = (GpuBuf::from_f32(&q, stream)?, GpuBuf::from_f32(&q, stream)?);
+        let mut q = all(0);
+        let (d_q, d_k) = (GpuBuf::from_f32(&q, stream)?, GpuBuf::from_f32(&all(1), stream)?);
         rt_vit_rope_2d(stream, &d_q, &d_k, &d_w, &d_h, n_tok as i32, BASE)?;
         stream.sync()?;
-        for (name, buf) in [("Q", &d_q), ("K", &d_k)] {
+        for (which, name, buf) in [(0, "Q", &d_q), (1, "K", &d_k)] {
             buf.copy_to_f32(&mut q, stream)?;
             stream.sync()?;
             let some = (0..500).map(|_| rng.below(n_tok)).collect::<Vec<_>>();
@@ -179,7 +363,7 @@ fn vision_rope(stream: &CudaStream) -> Result<()> {
                         let half = pair / 24;
                         let freq = f64::from(BASE).powf(-2.0 * (pair % 24) as f64 / 48.0);
                         let (s, c) = (f64::from(pos[t][half]) * freq).sin_cos();
-                        let (a, b) = (f64::from(value(t, h, 2 * pair)), f64::from(value(t, h, 2 * pair + 1)));
+                        let (a, b) = (f64::from(value(which, t, h, 2 * pair)), f64::from(value(which, t, h, 2 * pair + 1)));
                         let at = (t * HEADS + h) * DIM + 2 * pair;
                         let off = (f64::from(q[at]) - (a * c - b * s)).abs().max((f64::from(q[at + 1]) - (a * s + b * c)).abs());
                         ensure!(off < 1e-3, "{name}, {n_tok} patches: patch {t}, head {h}, pair {pair} is off by {off}");

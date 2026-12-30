@@ -13,7 +13,7 @@ use std::ops::Range;
 
 type Scores = Vec<Vec<f32>>;
 
-/// Limits for each single row of right scores, on the card with the model of 2026-12: right drafts stay within 0.38 and
+/// Limits for each single row of right scores, on the card with the model of 2026-12: right drafts stay within 0.50 and
 /// 1.4 %, reading the same text at once within 0.53 and 3.0 %. The worst row of the smallest mistake has 1.10 and 4.7 %.
 const MOST: f64 = 0.8;
 const WORST: f64 = 0.04;
@@ -246,7 +246,8 @@ pub(super) fn run(e: &mut GlimmerEngine, args: &Args) -> Result<()> {
     };
     // Short, longer than the sliding window, and past the point where plain decoding changes its kernel.
     for len in [0, 2050, 40_000] {
-        let replies = if len == 0 { 8 } else { 4 };
+        // Eight times 40,000 tokens would take too long.
+        let replies = if len < 10_000 { 8 } else { 4 };
         let mut pool = PagedKvPool::new(e.kv.max_ctx, replies);
         let (mut tables, mut prompts, mut fed, mut truth) = (vec![], vec![], vec![], vec![]);
         for (slot, text) in texts.iter().take(replies).enumerate() {
@@ -332,14 +333,15 @@ pub(super) fn run(e: &mut GlimmerEngine, args: &Args) -> Result<()> {
             prefill(e, s, table, &prompts[s], 0, true, false)?;
         }
         // Several replies in one pass: three with a chain of four and a wrong draft, five with a wrong draft
-        // before the right one, and eight with one draft each.
+        // before the right one, and six to eight with one draft each.
         let three = [(0, None), (1, Some(0)), (WRONG, Some(0)), (2, Some(1)), (3, Some(3))];
         let five = [(0, None), (WRONG, Some(0)), (1, Some(0))];
         let eight = [(0, None), (1, Some(0))];
         let mut groups: Vec<(Vec<usize>, &[(usize, Option<usize>)], Vec<usize>)> =
             vec![(vec![0, 1, 2], &three, vec![0, 1, 3, 4]), (vec![3, 2, 0], &three, vec![0, 1, 3, 4])];
         if replies == 8 {
-            groups.extend([(vec![4, 1, 3, 0, 2], &five[..], vec![0, 2]), ((0..8).rev().collect(), &eight[..], vec![0, 1])]);
+            groups.push((vec![4, 1, 3, 0, 2], &five[..], vec![0, 2]));
+            groups.extend((6..=8).map(|n| ((0..n).rev().collect(), &eight[..], vec![0, 1])));
         }
         for (order, shape, rows) in groups {
             let (n, kept) = (order.len(), rows.len());

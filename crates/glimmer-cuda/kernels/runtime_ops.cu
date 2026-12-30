@@ -3,9 +3,9 @@
 namespace {
 
 __global__ void rt_rmsnorm_f32_kernel(
-    const float* __restrict__ x,
+    const float* x, // may be the same buffer as `out`
     const float* __restrict__ w, // nullable (unweighted RMSNorm for embd_norm!)
-    float* __restrict__ out,
+    float* out,
     int dim,
     float eps
 ) {
@@ -323,9 +323,9 @@ __global__ void rt_qk_norm_rope_batched_f32_kernel(
 }
 
 __global__ void rt_sigmoid_mul_f32_kernel(
-    const float* __restrict__ attn_out,
-    const float* __restrict__ gate,
-    float* __restrict__ out,
+    const float* attn_out, // any of them may be the same buffer
+    const float* gate,
+    float* out,
     size_t n
 ) {
     size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -337,9 +337,9 @@ __global__ void rt_sigmoid_mul_f32_kernel(
 }
 
 __global__ void rt_swiglu_f32_kernel(
-    const float* __restrict__ gate,
-    const float* __restrict__ up,
-    float* __restrict__ out,
+    const float* gate, // any of them may be the same buffer
+    const float* up,
+    float* out,
     size_t n
 ) {
     size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -423,34 +423,6 @@ __global__ void rt_argmax_f32_kernel(
             }
         }
         if (lane == 0) *out_id = static_cast<uint32_t>(idx);
-    }
-}
-
-// Apply repetition / frequency / presence penalties directly to [M, vocab_size] logits on GPU!
-// Grid: dim3(M), Block: 256 threads iterating over the n_pen unique generated token IDs (<3 us!).
-__global__ void rt_apply_penalties_f32_kernel(
-    float* __restrict__ logits,
-    const uint32_t* __restrict__ pen_ids,
-    const uint32_t* __restrict__ pen_counts,
-    int n_pen,
-    int vocab_size,
-    float presence_penalty,
-    float frequency_penalty,
-    float repetition_penalty
-) {
-    int m = blockIdx.x;
-    float* row = logits + static_cast<size_t>(m) * vocab_size;
-    for (int i = threadIdx.x; i < n_pen; i += blockDim.x) {
-        uint32_t tok = pen_ids[i];
-        if (tok < static_cast<uint32_t>(vocab_size)) {
-            uint32_t cnt = pen_counts[i];
-            float v = row[tok];
-            if (repetition_penalty != 1.0f && repetition_penalty > 0.0f) {
-                v = (v > 0.0f) ? (v / repetition_penalty) : (v * repetition_penalty);
-            }
-            v -= presence_penalty + frequency_penalty * static_cast<float>(cnt);
-            row[tok] = v;
-        }
     }
 }
 
@@ -700,18 +672,6 @@ int glimmer_rt_logit_softcap_argmax(
     if (d_argmax_out != nullptr) {
         rt_argmax_f32_kernel<<<1, 256, 0, s>>>(logits, vocab_size, order, d_argmax_out);
     }
-    return 0;
-}
-
-int glimmer_rt_apply_penalties(
-    void* stream, float* logits, const uint32_t* pen_ids, const uint32_t* pen_counts,
-    int n_pen, int m, int vocab_size,
-    float presence_penalty, float frequency_penalty, float repetition_penalty
-) {
-    if (n_pen <= 0) return 0;
-    rt_apply_penalties_f32_kernel<<<m, 256, 0, static_cast<cudaStream_t>(stream)>>>(
-        logits, pen_ids, pen_counts, n_pen, vocab_size,
-        presence_penalty, frequency_penalty, repetition_penalty);
     return 0;
 }
 
