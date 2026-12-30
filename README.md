@@ -173,6 +173,7 @@ On the RTX 4090:
 - `glimmer-cli --model-dir /models --check-decisions` writes short constrained replies and works out every token choice again from the same scores, by the definition of the sampler. It takes about two minutes. `GLIMMER_DFLASH_TREE=0` and `--no-cuda-graph` check the other decoding paths. Where drafted and plain replies part, it prints both runs' scores. It does not cover the first token of a reply, penalties, logit bias, pictures, or pausing and restoring.
 - `glimmer-cli --model-dir /models --check-drafts` runs drafts that are known to be right and compares their scores with plain decoding, by position. Other drafts, other replies and leftovers in the cache must not change a bit, and mistakes put in on purpose show how far off a real one would be. A single row of scores too far from plain decoding fails it, and so does a clear favourite that is no longer the best token. It takes about two minutes.
 - `glimmer-cli --model-dir /models --parity-suite` compares drafted and plain decoding token by token. They can differ where two tokens have close scores; add `--allow-parity-drift` to go on after such a difference.
+- `glimmer-cli --model-dir /models --check-prefill FILE` reads a text of up to 60,000 tokens with FP32 sums and with FP16 sums, and compares what the model predicts after every 512 tokens. Reading in smaller chunks is the control.
 - `GLIMMER_ZE=1 glimmer-cli --model-dir /models --paged-parity` compares whole replies as the server writes them (drafts, graphs, shared beginnings) with plain ones, for 1 to 16 replies at once. It lists every reply that differs, by how much each side preferred its token, and whether the difference is still there without drafts or with the same shared beginning. It fails if any reply differs, which is currently the case (see Next Steps in [ARCHITECTURE.md](ARCHITECTURE.md)). `--paged-batch` and `--paged-prompt-tokens` choose a single case. With `--paged-controls`, it also finds replies that differ only without drafts.
 
 ### Push Vision Streaming CLI
@@ -201,13 +202,15 @@ python3 scripts/glimmer_stream_client.py \
 | `GLIMMER_PAUSED_DDR4_MAX_MB` / `--paused-ddr4-max-mb` | `49152` | Pinned DDR4 budget (MiB) for paused jobs before NVMe Tier-2 spill |
 | `GLIMMER_DFLASH_TREE` | `1` | Enable DDTree branching speculative decoding |
 | `GLIMMER_DFLASH_TREE_BRANCH` | `4` | DDTree branch factor (`1..=16`) |
-| `GLIMMER_TREE_GREEDY_SCALE` / `GLIMMER_TREE_SAMPLE_MULT` | `0.50` / `1.0` | DDTree logit calibration for greedy / sampled drafting |
+| `GLIMMER_TREE_GREEDY_SCALE` / `GLIMMER_TREE_SAMPLE_MULT` | `0.50` / `2.0` | How sharp the draft tree is for greedy / sampled replies |
 | `GLIMMER_SUFFIX_DRAFT` | `1` | Enable SWA-aware Suffix-Retrieval Grafting (`>= 6` tok outside SWA, `>= 12` inside) |
 | `GLIMMER_SOLO_GRAPH` | `1` | Replay a CUDA graph for single plain decode steps (4–5% faster, same output). `0` turns it off |
 | `GLIMMER_DRAFT_VOCAB` / `--draft-vocab` | `0` (full) | Optional permuted draft vocab shortlist (`0` = full `202,048` vocab) |
 | `GLIMMER_ADAPTIVE_SPEC` | `1` | Auto-throttle speculation when rolling yield drops below `1.10 tok/step` |
 | `GLIMMER_LOG_TOP16_COVERAGE` | `0` | Diagnostic logging of rejected-target top-16 drafter coverage |
 | `GLIMMER_EXL3_BM32` | `1` | Enable specialized `BM=32` short-prefill EXL3 GEMM |
+| `GLIMMER_VISION_KEEP` | automatic | `1` keeps the picture encoder ready in 3.5 GiB of pinned host RAM, which saves about 0.4 s per picture, `0` reads it from the model file each time. By default it is kept if there is plenty of RAM |
+| `GLIMMER_FP16_SUMS` | `1` | Adds up 32 products at a time in FP16 while long prompts are read. `0` uses FP32 for every sum, which is slower. |
 | `GLIMMER_VISION_CACHE_MB` / `--vision-cache-mb` | `2048` | Host RAM LRU cache for encoded images/PDF pages/video frames |
 | `GLIMMER_API_KEY` / `--api-key` | *(unset)* | Optional constant-time Bearer auth key protecting `/v1/*`, `/metrics` and the details in `/health` (and stream fallback) |
 | `GLIMMER_ALLOWED_ORIGINS` | *(unset)* | Web pages that may open vision streams when no key is set, e.g. `https://app.example.com`, separated by commas (`*` for all). Pages on this machine, and programs that aren't browsers, are always allowed |

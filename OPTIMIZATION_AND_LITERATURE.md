@@ -210,3 +210,37 @@ Same machine, model and prompts, one run after the other. Greedy unless stated; 
 | GPU memory after the run | 23,092 MiB | 23,106 MiB |
 
 One story prompt ran at 105.6 against 97.6 tok/s because the two versions wrote different stories. Replies can differ from `v2.15.0` where the top two tokens are almost tied.
+
+---
+
+## 7. Optimization Roadmap of December 2026
+
+17 proposals, checked against the code, the papers and an RTX 4090. "Measured" means on the card with the real model unless stated.
+
+### Adopted
+
+| Change | Measured |
+|---|---|
+| **FP16 sums for long prompts** (instead of FP8, proposal 5) | 16,385 tokens: `2,118 → 2,900 tok/s`. After every 512 tokens of 45,000 tokens of code and 60,000 of prose, the loss changed by `+0.013` and `-0.022`, and the divergence is about that of reading in chunks of 256. 120 of 120 codes recalled, two needles found in 97,719 tokens |
+| **Sharper draft trees for sampled replies** (from proposals 3 and 4) | 16 requests that were not used for tuning: `134.7 → 150.2 tok/s` at 0.6 and `116.5 → 133.4` at 1.0. Greedy replies did not gain and keep their value |
+| **Picture encoder kept in pinned RAM** (instead of FP8, proposal 2) | 640x480: `565 → 195 ms`, 1280x720: `545 → 300 ms`, a full page stays at `1.1 s` |
+| **4-bit cache unpacked in FP16** (proposal 12) | The unpacking alone is 3 times as fast, with the same bits for every byte and scale. The recipe in the proposal would have swapped neighbours |
+| **Repeatable drafts** (proposal 17) | The same greedy request 36 times: 1 reply, before 2. The matrix the proposal names splits into two parts and was never affected, the drafter's K, V and convolution matrices were |
+
+### Not adopted
+
+| Proposal | Why |
+|---|---|
+| 1. Grammar as a drafter | Measured, no gain. See ARCHITECTURE.md, section 9 |
+| 2, 5. FP8 weights and inputs | FP8 (E4M3) keeps 4 significant bits. Its rounding error is close to that of the 4.45-bit weights themselves, and larger than that of INT8 for the evenly spread values after the Hadamard transform. Not measured, since FP16 sums give most of the speed without it |
+| 3. DICE ([arXiv:2611.27891](https://arxiv.org/abs/2611.27891)) | It needs a verifier that shares its random numbers with the drafter. With the verifier unchanged, as proposed, replies would no longer follow the model's distribution. `GLIMMER_ZE` is such a verifier and still slower |
+| 4. 24 or 32 rows per check | Estimate from measured rates: a step costs about 29% more. With 8 replies, 4 rows each instead of 2 give about 46% more tokens, so about 13% more speed. With 4 replies about a tie or a loss. It needs new attention kernels |
+| 6. Overlapping scheduler | In the CLI benchmark, drafting and checking are all but about 0.1 ms of a step. The server was not measured |
+| 7. Shared attention for shared prefixes | Not measured. Only useful for several long replies with the same beginning at once |
+| 8. Drafter's head and top 16 in one kernel | At most 1–2% |
+| 9. Phrases from earlier replies | Not measured |
+| 10, 11. Rotated cache, SageAttention2 | The first needs a gap in recall, and none is known (see above). The second lowers precision |
+| 13. Cache hints | Not measured |
+| 14. Prompt and reply in one pass | Not built. Promising when long prompts and replies meet often |
+| 15. Prefix cache in main memory | The live server used 1,256 of 16,384 pages, so nothing is evicted |
+| 16. Fused norm before the weights | Those reads come from the L2 cache, not from memory. Estimated at about 1% |
