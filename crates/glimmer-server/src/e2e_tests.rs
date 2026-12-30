@@ -492,7 +492,11 @@ async fn deleting_a_session_closes_its_connections() {
 async fn structured_output_rejects_unsafe_stops_and_missing_schema() {
     let srv = start(None).await;
     for opts in [r#""response_format":{"type":"json_object"},"stop":["}"]"#,
-                 r#""response_format":{"type":"json_schema","json_schema":{"strict":true}}"#] {
+                 r#""response_format":{"type":"json_schema","json_schema":{"strict":true}}"#,
+                 // Limits that nothing meets, one the engine can't check exactly, and one that parsing has rounded.
+                 r#""response_format":{"type":"json_schema","json_schema":{"name":"n","schema":{"maximum":9007199254740992,"enum":[9007199254740993]}}}"#,
+                 r#""response_format":{"type":"json_schema","json_schema":{"name":"n","schema":{"type":"integer","multipleOf":9007199254740993}}}"#,
+                 r#""response_format":{"type":"json_schema","json_schema":{"name":"n","schema":{"maximum":9007199254740992.0,"enum":[9007199254740993]}}}"#] {
         let body = format!("{CHAT},{opts}}}");
         let response = request(srv.addr, "POST", "/v1/chat/completions", "", &body).await;
         assert!(response.starts_with("HTTP/1.1 400"), "{response}");
@@ -606,6 +610,44 @@ async fn chat(extra: serde_json::Value, stream: bool, reply: &[&str]) -> String 
     let http = tokio::spawn(async move { request(addr, "POST", "/v1/chat/completions", "", &body.to_string()).await });
     write_reply(within("job", srv.jobs.recv()).await.unwrap(), reply);
     within("reply", http).await.unwrap()
+}
+
+/// The streamed and the collected answer to the same request have the same text and the same logprobs.
+#[tokio::test]
+async fn streamed_and_collected_logprobs_are_those_of_the_visible_text() {
+    let json = |s: &str| serde_json::from_str::<serde_json::Value>(s).unwrap();
+    for (reply, stops, text, tokens) in [
+        (&["ab", "cS", "TO", "Pd"][..], serde_json::json!(["STOP"]), "abc", &["ab"][..]), // a stop across three tokens
+        (&["Hi!"], serde_json::json!("!"), "Hi", &[]),                                     // inside a token
+        (&["ab", "cS", "TO", "x", "<|eot|>"], serde_json::json!(["STOP"]), "abcSTOx", &["ab", "cS", "TO", "x"]), // a false alarm
+        (&["xa", "bc", "d"], serde_json::json!(["abcd", "cd"]), "x", &[]),                 // overlapping stops
+        (&["é", "🚀", "<|eot|>"], serde_json::json!([]), "é🚀", &["é", "🚀"]),
+    ] {
+        let reply: Vec<&str> = [" to=user", "<|message|>"].into_iter().chain(reply.iter().copied()).collect();
+        let extra = serde_json::json!({"stop": stops, "logprobs": true, "stream_options": {"include_usage": true}});
+        let names = |lps: &serde_json::Value| -> Vec<(String, Vec<u8>)> {
+            lps["content"].as_array().into_iter().flatten()
+                .map(|l| (l["token"].as_str().unwrap().to_string(), serde_json::from_value(l["bytes"].clone()).unwrap())).collect()
+        };
+        let want: Vec<(String, Vec<u8>)> = tokens.iter().map(|t| (t.to_string(), t.as_bytes().to_vec())).collect();
+
+        let mut extra_plain = extra.clone();
+        extra_plain.as_object_mut().unwrap().remove("stream_options");
+        let whole = chat(extra_plain, false, &reply).await;
+        let whole = json(whole.split_once("\r\n\r\n").unwrap().1);
+        assert_eq!(whole["choices"][0]["message"]["content"], text, "{whole}");
+        assert_eq!(names(&whole["choices"][0]["logprobs"]), want, "{whole}");
+
+        let stream = chat(extra, true, &reply).await;
+        let events: Vec<serde_json::Value> = stream.lines().filter_map(|l| l.strip_prefix("data: ")).filter(|l| *l != "[DONE]").map(json).collect();
+        let choices: Vec<_> = events.iter().filter_map(|e| e["choices"].get(0)).collect();
+        let streamed: String = choices.iter().filter_map(|c| c["delta"]["content"].as_str()).collect();
+        assert_eq!(streamed, text, "{stream}");
+        assert_eq!(choices.iter().flat_map(|c| names(&c["logprobs"])).collect::<Vec<_>>(), want, "{stream}");
+        // Every token that was written counts, also the hidden ones.
+        let used = events.iter().find_map(|e| e["usage"]["completion_tokens"].as_u64());
+        assert_eq!((used, whole["usage"]["completion_tokens"].as_u64()), (Some(reply.len() as u64), Some(reply.len() as u64)));
+    }
 }
 
 #[tokio::test]

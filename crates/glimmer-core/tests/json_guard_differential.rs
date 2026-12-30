@@ -500,3 +500,93 @@ fn listed_numbers_next_to_fractions_and_unsupported_limits() {
     let both = json!({"allOf": [{"maximum": big + 1}, {"maximum": 9007199254740992.0}], "enum": [1, big + 1]});
     assert!(CompiledSchema::compile(&both).is_err() || !accepts(both, "9007199254740993"));
 }
+
+/// Whole numbers near 0, 2^53 and both ends of 64 bits, limited and combined in every way, against `i128`.
+/// Multiples stay within 2^53 on purpose, where every client reads them exactly. The README says so.
+#[test]
+fn combined_whole_number_limits_agree_with_exact_arithmetic() {
+    struct Limits { low: i128, high: i128, step: i128 }
+    let centres = [0, 1i128 << 53, -(1i128 << 53), i128::from(i64::MAX), i128::from(i64::MIN) + 9, i128::from(u64::MAX) - 9];
+    let json = |v: i128| i64::try_from(v).map_or_else(|_| json!(u64::try_from(v).unwrap()), |v| json!(v));
+    let mut rng = Rng(0xA06_5EED);
+    let (mut yes, mut no, mut empty, mut unsupported) = (0, 0, 0, 0);
+    for _ in 0..12_000 {
+        let centre = *rng.pick(&centres);
+        // One option is one or two sets of limits that all have to hold.
+        let option = |rng: &mut Rng| {
+            let mut all = Limits { low: i128::MIN, high: i128::MAX, step: 1 };
+            let mut parts = Vec::new();
+            for _ in 0..1 + rng.below(2) {
+                let mut part = Map::new();
+                let limit = centre + rng.below(17) as i128 - 8;
+                match rng.below(5) {
+                    0 => { part.insert("minimum".into(), json(limit)); all.low = all.low.max(limit); }
+                    1 => { part.insert("maximum".into(), json(limit)); all.high = all.high.min(limit); }
+                    2 => { part.insert("exclusiveMinimum".into(), json(limit)); all.low = all.low.max(limit + 1); }
+                    3 => { part.insert("exclusiveMaximum".into(), json(limit)); all.high = all.high.min(limit - 1); }
+                    _ => {
+                        let edge = limit.max(1) as u64;
+                        let step = *rng.pick(&[1, 2, 3, 5, 10, 1 << 31, edge]);
+                        // Two steps have to hold together, so the least common multiple counts.
+                        let gcd = |mut a: i128, mut b: i128| { while b != 0 { (a, b) = (b, a % b); } a };
+                        all.step = all.step / gcd(all.step, step.into()) * i128::from(step);
+                        part.insert("multipleOf".into(), json!(step));
+                    }
+                }
+                parts.push(Value::Object(part));
+            }
+            let mut schema = json!({"type": "integer"});
+            let m = schema.as_object_mut().unwrap();
+            match rng.below(3) {
+                0 => { m.insert("allOf".into(), Value::Array(parts)); }
+                1 => {
+                    m.insert("$ref".into(), json!("#/$defs/p"));
+                    let first = parts.remove(0);
+                    if let Some(second) = parts.pop() { m.insert("allOf".into(), json!([second])); }
+                    return (all, schema, Some(first));
+                }
+                _ => {
+                    let first = parts.remove(0);
+                    m.extend(first.as_object().unwrap().clone());
+                    if let Some(second) = parts.pop() { m.insert("allOf".into(), json!([second])); }
+                }
+            }
+            (all, schema, None)
+        };
+        let (a, mut schema, def) = option(&mut rng);
+        let mut options = vec![a];
+        if def.is_none() && rng.chance(40) {
+            let (b, other, def) = option(&mut rng);
+            if def.is_none() {
+                options.push(b);
+                schema = json!({"anyOf": [schema, other]});
+            }
+        }
+        if let Some(def) = def { schema["$defs"] = json!({"p": def}); }
+        let legal = |v: i128| options.iter().any(|o| o.low <= v && v <= o.high && v % o.step == 0 && (o.step == 1 || v.abs() <= 1 << 53));
+        match CompiledSchema::compile(&schema) {
+            Ok(compiled) => {
+                for v in (-9..=9).map(|d| centre + d).chain([0, 1, -1, centre * 2, -centre]) {
+                    let mut fsm = JsonFsm::from_schema(compiled.clone());
+                    let accepted = fsm.advance_bytes(v.to_string().as_bytes()) && fsm.is_complete();
+                    assert_eq!(accepted, legal(v), "{v} in {schema}");
+                    *(if accepted { &mut yes } else { &mut no }) += 1;
+                }
+            }
+            Err(e) if e.to_string().contains("never be satisfied") => {
+                for o in &options {
+                    // Another multiple always lies ahead where one side is open.
+                    let first = if o.low == i128::MIN { None } else { Some(o.low.div_euclid(o.step) * o.step + if o.low.rem_euclid(o.step) == 0 { 0 } else { o.step }) };
+                    assert!(first.is_some_and(|f| o.high != i128::MAX && f > o.high), "{e}: {schema}");
+                }
+                empty += 1;
+            }
+            Err(e) => {
+                assert!(e.to_string().contains("unsupported"), "{e}: {schema}");
+                unsupported += 1;
+            }
+        }
+    }
+    println!("{yes} accepted, {no} refused, {empty} impossible, {unsupported} unsupported schemas");
+    assert!(yes > 40_000 && no > 40_000 && empty > 300, "{yes} accepted, {no} refused, {empty} impossible, {unsupported} unsupported");
+}

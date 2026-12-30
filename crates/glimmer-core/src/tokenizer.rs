@@ -1454,8 +1454,12 @@ impl GlimmerStreamParser {
             return self.emit_content(piece.to_string(), out);
         }
         self.pending_content.push_str(piece);
-        let matched = self.stop_sequences.iter().filter_map(|s| self.pending_content.find(s.as_str())).min();
-        if let Some(pos) = matched {
+        // The one that is complete first counts, even if a longer one started before it: with smaller tokens the reply
+        // would have ended there. If two end together, the longer one hides more.
+        let matched = self.stop_sequences.iter()
+            .filter_map(|s| self.pending_content.find(s.as_str()).map(|start| (start + s.len(), start)))
+            .min();
+        if let Some((_, pos)) = matched {
             let mut text = std::mem::take(&mut self.pending_content);
             text.truncate(pos);
             self.hit_stop = true;

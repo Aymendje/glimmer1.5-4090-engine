@@ -247,7 +247,7 @@ With `reasoning_effort: "off"`, this model rarely calls a tool. It answers direc
 - A schema that can't be enforced exactly gets HTTP 400 and an explanation. This covers `pattern`, `patternProperties`, `uniqueItems`, `contains`, `not`, `if`, a fractional `multipleOf`, a `oneOf` whose options overlap, and schemas that nothing can satisfy.
 - Keys that the schema doesn't declare are allowed, as the JSON Schema standard says. Set `strict: true` or `additionalProperties: false` to forbid them.
 - A keyword with a value of the wrong type (`"properties": 1`, `"uniqueItems": "yes"`) gets HTTP 400, wherever it is in the schema.
-- Number limits are compared digit by digit. Whole limits up to 64 bits are exact, others are read as a 64-bit float, so write them with at most 15 digits. `9007199254740993.0` counts as the whole number it is, though JavaScript and other clients that use 64-bit floats read it as `9007199254740992`. Keep limits below 9,007,199,254,740,992 if that matters.
+- Number limits are compared digit by digit. Whole limits up to 64 bits are exact, and with `multipleOf` only numbers up to 9,007,199,254,740,992 are written. Other limits are read as a 64-bit float, so write them with at most 15 digits. `9007199254740993.0` counts as the whole number it is, though JavaScript and other clients that use 64-bit floats read it as `9007199254740992`. Keep limits below 9,007,199,254,740,992 if that matters.
 - With `unevaluatedProperties: false` next to `anyOf`, a reply has the keys of one alternative only, even if the standard would allow the keys of several.
 - A reply cut off by `max_tokens` can still be incomplete JSON. Check that `finish_reason` isn't `length`.
 

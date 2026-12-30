@@ -3656,10 +3656,20 @@ mod tests {
             assert!(!done, "the reply was over before {t:?}");
             let id = control(t).unwrap_or(i as u32);
             assert!(job.guards.allows_token(id, &tok), "{t:?} is not legal here");
-            done = push_and_check_finish(&mut job, id, None, &tok);
+            let lp = test_logprob(&job, id, &tok);
+            done = push_and_check_finish(&mut job, id, lp, &tok);
         }
         send_result(&mut job, &RwLock::new(MetricsSnapshot::default()));
         done
+    }
+
+    fn test_logprob(job: &ActiveJob, id: u32, tok: &GlimmerTokenizer) -> Option<TokenLogprob> {
+        job.req.params.want_logprobs.then(|| TokenLogprob {
+            token: tok.decode_token(id),
+            bytes: tok.token_bytes(id).unwrap_or_default().to_vec(),
+            logprob: -(id as f32),
+            top_logprobs: Vec::new(),
+        })
     }
 
     /// What the client receives: the deltas as they were streamed, and the result or the error.
@@ -3684,12 +3694,7 @@ mod tests {
             job.guards = SamplingGuards::default();
         }
         for &id in reply {
-            let lp = job.req.params.want_logprobs.then(|| TokenLogprob {
-                token: tok.decode_token(id),
-                bytes: tok.token_bytes(id).unwrap_or_default().to_vec(),
-                logprob: -(id as f32),
-                top_logprobs: Vec::new(),
-            });
+            let lp = test_logprob(&job, id, tok);
             if push_and_check_finish(&mut job, id, lp, tok) {
                 break;
             }
@@ -3878,6 +3883,7 @@ mod tests {
             (&[b"ab", b"cS", b"TO", b"x", b"y"], &["STOP"], "abcSTOxy", 5), // a false alarm
             (&[b"a", b"ST", b"ST", b"OP"], &["STOP"], "aST", 2), // the alarm starts again
             (&[b"x", b"abc", b"d"], &["cd", "abcd"], "x", 1),    // overlapping stops
+            (&[b"x", b"abc"], &["abc", "b"], "xa", 1),           // the inner one is complete first
             (&[b"x", b"ST"], &["STOP"], "xST", 2),               // the reply ends while text is held back
             (&[&rocket[..1], &rocket[1..3], &rocket[3..], b"!"], &[], "🚀!", 4),
             (&[&rocket[..1], &rocket[1..], b"S", b"!"], &["S!"], "🚀", 2),
@@ -3903,6 +3909,55 @@ mod tests {
             assert_eq!(bytes(&all.unwrap()), want, "{visible:?}");
             assert_eq!(bytes(&got.delta_logprobs), want, "{visible:?}: the stream must carry the same entries");
         }
+    }
+
+    /// Random text, cut into tokens anywhere, also inside characters, with random stop sequences. The expected result
+    /// goes through the text byte by byte, so it can't depend on how it was cut.
+    #[test]
+    fn stops_and_logprobs_do_not_depend_on_how_text_is_cut_into_tokens() {
+        use glimmer_core::tokenizer::MESSAGE_ID;
+        let mut state = 0xA07u64;
+        let mut below = |n: usize| { state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1); (state >> 33) as usize % n };
+        let letters = ["a", "b", "c", "é", "🚀"];
+        let (mut stopped, mut cut, mut alarms, mut whole) = (0, 0, 0, 0);
+        for _ in 0..6000 {
+            let text: String = (0..1 + below(14)).map(|_| letters[below(5)]).collect();
+            let stops: Vec<String> = (0..below(4)).map(|_| (0..1 + below(4)).map(|_| letters[below(5)]).collect()).collect();
+            let (bytes, mut tokens, mut at) = (text.as_bytes(), Vec::new(), 0);
+            while at < bytes.len() {
+                let end = (at + 1 + below(5)).min(bytes.len());
+                tokens.push((at, end));
+                at = end;
+            }
+            // The first stop sequence that is complete ends the reply. If two end together, the longer one counts.
+            let hit = (1..=bytes.len()).find_map(|end| {
+                stops.iter().filter(|s| bytes[..end].ends_with(s.as_bytes())).map(|s| end - s.len()).min().map(|start| (start, end))
+            });
+            let visible = &text[..hit.map_or(text.len(), |h| h.0)];
+            let needed: Vec<_> = tokens.iter().copied().take_while(|t| hit.is_none_or(|h| t.0 < h.1)).collect();
+            let want: Vec<Vec<u8>> = needed.iter().filter(|t| t.1 <= visible.len()).map(|t| bytes[t.0..t.1].to_vec()).collect();
+
+            let mut vocab: Vec<&[u8]> = needed.iter().map(|t| &bytes[t.0..t.1]).collect();
+            vocab.push(b" to=user");
+            let tok = GlimmerTokenizer::from_test_vocab(&vocab);
+            let (mut req, events) = test_request(None);
+            req.stop_sequences = stops.clone();
+            req.params.want_logprobs = true;
+            let n = needed.len() as u32;
+            let got = deliver((req, events), &tok, &[n, MESSAGE_ID].into_iter().chain(0..n).collect::<Vec<_>>(), false);
+            let (parsed, _, all) = got.end.unwrap();
+            let what = format!("{text:?} as {tokens:?} with {stops:?}");
+            assert_eq!(parsed.content, visible, "{what}");
+            let sent = |lps: &[TokenLogprob]| lps.iter().map(|lp| lp.bytes.clone()).collect::<Vec<_>>();
+            assert_eq!(sent(&all.unwrap()), want, "{what}");
+            assert_eq!(sent(&got.delta_logprobs), want, "{what}: the stream must carry the same entries");
+            let begun = stops.iter().any(|s| s.len() > 1 && s.char_indices().skip(1).any(|(i, _)| visible.contains(&s[..i])));
+            match hit {
+                Some(_) => { stopped += 1; cut += usize::from(want.concat().len() < visible.len()); }
+                None => { alarms += usize::from(begun); whole += 1; }
+            }
+        }
+        assert!(stopped > 1500 && cut > 500 && alarms > 300 && whole > 1500, "{stopped} {cut} {alarms} {whole}");
     }
 
     #[test]
