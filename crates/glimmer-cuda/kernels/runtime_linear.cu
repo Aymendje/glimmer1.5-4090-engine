@@ -1671,10 +1671,11 @@ inline bool rt_f16_sums() {
 //   1 = BM=32 for M<=96, BM=64 for M>96 (default: fastest in the project's own A/B tests)
 //   2 = Hybrid: BM=32 for 17..32 & 65..96, BM=64+ks2 for 33..64 (measured 3.3 ms slower than 1)
 //   3 = BM=32 for 17..32, BM=64+tail-split for M>=33
+// The engine doesn't start with anything else (`check_bm32`). Here it means 1, for the sums and for their name alike.
 inline int rt_bm32_mode() {
     static const int mode = [] {
         const char* env = std::getenv("GLIMMER_EXL3_BM32");
-        return env == nullptr || env[0] == '\0' ? 1 : std::atoi(env);
+        return env != nullptr && env[0] >= '0' && env[0] <= '3' && env[1] == '\0' ? env[0] - '0' : 1;
     }();
     return mode;
 }
@@ -1792,7 +1793,7 @@ int glimmer_rt_same_rows() {
 // The settings that change how the model's sums are rounded, and with them its cache. 0 if all are the usual ones.
 unsigned glimmer_rt_arithmetic() {
     int bm32 = rt_bm32_mode();
-    unsigned short_prompts = bm32 == 1 ? 0 : bm32 == 2 || bm32 == 3 ? bm32 : 1; // everything else means BM=64
+    unsigned short_prompts = bm32 == 1 ? 0 : bm32 == 0 ? 1 : bm32; // so that the usual mode is 0
     return (glimmer_rt_same_rows() ? 1u : 0u) | (rt_f16_sums() ? 0u : 2u) | short_prompts << 2;
 }
 

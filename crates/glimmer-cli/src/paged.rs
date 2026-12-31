@@ -548,7 +548,7 @@ impl Parity {
             }
             println!("    Restoring the beginning instead of reading it: {}", match exact[i] {
                 None => "not compared, no beginning was shared",
-                Some(true) => "the same cache, reply and scores, to the last bit",
+                Some(true) => "the same cache byte by byte, the same reply, and scores with the same 64-bit hashes",
                 Some(false) => "NOT THE SAME",
             });
             let (was, now) = (&plain_again.pieces[i], &test_again.pieces[i]);

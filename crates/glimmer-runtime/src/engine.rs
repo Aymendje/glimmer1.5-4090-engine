@@ -514,10 +514,21 @@ pub struct GlimmerEngine {
     d_glob_vsc_ptrs: GpuBuf,
 }
 
-/// What the snapshots of another arithmetic are told apart by. Nothing for the usual one, so that those of earlier
-/// versions stay valid.
-fn arithmetic_name(arithmetic: u32) -> String {
-    if arithmetic == 0 { String::new() } else { format!(" arithmetic {arithmetic}") }
+/// What a snapshot has to agree on with the engine that loads it, besides the model files. The arithmetic is always
+/// named: up to `v3` it wasn't, so nobody can tell how those caches were computed, and they are not used.
+/// Give it a new version whenever the usual arithmetic changes.
+fn snapshot_settings(model: impl std::fmt::Debug, options: impl std::fmt::Debug, arithmetic: u32) -> String {
+    format!("glimmer-kv-fp-v4 {model:?} {options:?} arithmetic {arithmetic}")
+}
+
+/// The kernels have these modes only, see `rt_bm32_mode`.
+fn check_bm32(value: Option<&str>) -> Result<()> {
+    ensure!(
+        matches!(value, None | Some("" | "0" | "1" | "2" | "3")),
+        "GLIMMER_EXL3_BM32 must be 0, 1, 2 or 3, not {:?}",
+        value.unwrap_or_default()
+    );
+    Ok(())
 }
 
 fn feature(name: &str) -> bool {
@@ -550,6 +561,7 @@ fn batch_graph_bucket(b: usize) -> Option<usize> {
 
 impl GlimmerEngine {
     pub fn load(model_dir: &Path, opts: EngineOptions) -> Result<Self> {
+        check_bm32(std::env::var_os("GLIMMER_EXL3_BM32").as_ref().map(|v| v.to_string_lossy()).as_deref())?;
         ensure!(
             opts.max_ctx >= 4096 && opts.max_ctx % crate::paged_kv::PAGE_SIZE == 0,
             "max_ctx ({}) must be >= 4096 and a multiple of PAGE_SIZE ({})",
@@ -744,8 +756,7 @@ impl GlimmerEngine {
         files.extend(self.abl.as_ref().map(|abl| abl.stamp.clone()));
         let content = hash_loaded(&files)?;
         let hp = &self.weights.hparams;
-        let mut settings = format!(
-            "glimmer-kv-fp-v3 {:?} {:?}",
+        let settings = snapshot_settings(
             (hp.n_layers, hp.d_model, hp.d_ff, hp.vocab_size, hp.swa_window, hp.rope_base, hp.rms_eps, &hp.swa_pattern),
             (
                 self.opts.max_ctx,
@@ -754,8 +765,8 @@ impl GlimmerEngine {
                 self.opts.int8_ffn_prefill,
                 self.abl.as_ref().map(|_| self.opts.abl_scale),
             ),
+            rt_arithmetic(),
         );
-        settings.push_str(&arithmetic_name(rt_arithmetic()));
         self.kv.config_fingerprint = Some(hash_bytes(content, settings.as_bytes()));
         // On its own, so that changing the drafter costs its rings and not the whole cache.
         self.kv.drafter_fingerprint = match &self.dflash {
@@ -6622,10 +6633,25 @@ mod tests {
     }
 
     #[test]
-    fn snapshots_of_another_arithmetic_have_another_name() {
-        assert_eq!(arithmetic_name(0), "", "snapshots of earlier versions stay valid");
-        let names: std::collections::HashSet<String> = (0..16).map(arithmetic_name).collect();
+    fn snapshots_of_another_arithmetic_or_of_earlier_versions_have_another_name() {
+        let (model, options) = ((52, 6656), (1 << 20, false));
+        let names: std::collections::HashSet<String> = (0..16).map(|a| snapshot_settings(model, options, a)).collect();
         assert_eq!(names.len(), 16);
+        // v2.22.0 wrote this for every arithmetic, so not even the usual one may accept it.
+        let before = format!("glimmer-kv-fp-v3 {model:?} {options:?}");
+        assert!(names.iter().all(|name| !name.starts_with(&before)));
+        assert_ne!(snapshot_settings(model, options, 0), snapshot_settings(model, (1 << 20, true), 0));
+    }
+
+    #[test]
+    fn only_modes_the_kernels_have_are_accepted() {
+        for good in [None, Some(""), Some("0"), Some("1"), Some("2"), Some("3")] {
+            check_bm32(good).unwrap();
+        }
+        for bad in ["4", "-1", "01", "1 ", " 1", "1.0", "true", "3x", "\u{fffd}", "99999999999"] {
+            let error = check_bm32(Some(bad)).unwrap_err().to_string();
+            assert!(error.contains("must be 0, 1, 2 or 3") && error.contains(&format!("{bad:?}")), "{error}");
+        }
     }
 
     #[test]

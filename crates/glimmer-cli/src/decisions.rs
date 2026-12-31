@@ -93,7 +93,7 @@ impl Row {
 pub(super) struct Scored {
     pub tokens: Vec<u32>,
     pub best: Vec<Vec<(u32, f64)>>,
-    /// Hashes of all scores behind each token, to the last bit. Only the parity check has them.
+    /// A 64-bit hash of all scores behind each token. Only the parity check has them.
     pub bits: Vec<u64>,
 }
 
