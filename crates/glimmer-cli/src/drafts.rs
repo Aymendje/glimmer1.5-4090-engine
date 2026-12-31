@@ -224,6 +224,9 @@ impl Reply {
     }
 }
 
+/// The three caches of `Accepted`.
+const CACHES: [&str; 3] = ["after moving a path together", "after a chain", "if the path is not moved"];
+
 /// How far keys and values in the cache are apart, relative to their size: on average, and in the worst layer of any row.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct CacheGap { mean: f64, worst: f64 }
@@ -307,6 +310,18 @@ fn check_moved(a: &Accepted, fixed: bool) -> Vec<String> {
     if !(m < 0.1 + 3.0 * s && 4.0 * m < u) {
         wrong.push(format!("{m:.4} away from plain decoding, against {s:.4} after a chain and {u:.4} if the accepted path is not moved"));
     }
+    // A comparison that failed says nothing. Without this, a broken control would count as proof: it is infinitely
+    // far off, and so further than any path that was moved.
+    let mut broken = false;
+    for (path, gap) in CACHES.iter().zip(&a.cache) {
+        for (which, value) in [("average", gap.mean), ("largest", gap.worst)] {
+            if !value.is_finite() {
+                wrong.push(format!("the cache {path} can't be compared, its {which} difference is {value}"));
+                broken = true;
+            }
+        }
+    }
+    if broken { return wrong; }
     let [m, s, u] = a.cache;
     if !(m.mean.max(s.mean) < CACHE_MEAN && m.worst.max(s.worst) < CACHE_WORST && 4.0 * m.mean < u.mean) {
         wrong.push(format!("the cache itself is too far from that of plain decoding: {m:?}, against {s:?} after a chain and {u:?} if the path is not moved"));
@@ -523,16 +538,17 @@ pub(super) fn run(e: &mut GlimmerEngine, args: &Args) -> Result<()> {
 
     println!("Average and largest difference of the 8 best scores of either side, and how often a draw would come out \
         differently (in the worst row)");
-    println!("  draft | chain to plain | tree to plain | reading to plain | chain to reading | several replies to plain");
+    println!("  draft | chain to plain | tree to plain | reading to plain* | chain to reading* | several replies to plain");
+    println!("  (* only shown: reading a text at once rounds differently. The limits are for the other three.)");
     for (j, g) in by_depth.iter().enumerate() {
         let cell = |g: &Gap| if g.rows > 0.0 { g.show() } else { "-".into() };
         println!("  {j:>2} | {}", g.iter().map(cell).collect::<Vec<_>>().join(" | "));
     }
     for (name, g) in &kinds { println!("  {name}: {}", g.explain()); }
     let column = |c: usize| by_depth.iter().fold(Gap::default(), |mut sum, g| { sum.add(g[c]); sum });
-    println!("  Reading at once: {}", column(2).explain());
+    println!("  Reading at once, without a limit: {}", column(2).explain());
     let mut cache_means = Vec::new();
-    for (k, name) in ["after moving a path together", "after a chain", "if the path is not moved"].iter().enumerate() {
+    for (k, name) in CACHES.iter().enumerate() {
         let of = |f: &dyn Fn(&CacheGap) -> f64| caches.iter().map(|c| f(&c[k])).collect::<Vec<_>>();
         let (means, most) = (of(&|g| g.mean), |v: Vec<f64>| v.into_iter().fold(0.0, f64::max));
         let mean = means.iter().sum::<f64>() / means.len() as f64;
@@ -577,6 +593,43 @@ mod tests {
         assert_eq!(CacheGap::of(&rows(2.0), &rows(3.0)), CacheGap { mean: 0.25, worst: 0.5 });
         for bad in [CacheGap::of(&rows(2.0), &rows(f32::NAN)), CacheGap::of(&rows(2.0), &rows(2.0)[..1]), CacheGap::of(&[], &[])] {
             assert!(bad.mean.is_infinite() && bad.worst.is_infinite());
+        }
+    }
+
+    #[test]
+    fn invalid_unmoved_cache_cannot_prove_a_good_move() {
+        let gap = |x: f64| Gap { rows: 3.0, mean: 3.0 * x, most: x, ..Gap::default() };
+        let mut a = accepted(gap(0.03), gap(0.03), gap(4.0));
+        assert!(check_moved(&a, true).is_empty());
+        a.cache[2] = CacheGap::of(&[], &[]);
+        assert!(!check_moved(&a, true).is_empty());
+    }
+
+    #[test]
+    fn every_cache_comparison_has_to_be_a_number() {
+        let gap = |x: f64| Gap { rows: 3.0, mean: 3.0 * x, most: x, ..Gap::default() };
+        for fixed in [true, false] {
+            let good = accepted(gap(0.03), gap(0.03), gap(4.0));
+            assert!(check_moved(&good, fixed).is_empty(), "a bad control that is a number is what the check needs");
+            for (k, path) in CACHES.iter().enumerate() {
+                for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+                    for (which, field) in [("average", 0), ("largest", 1)] {
+                        let mut a = accepted(gap(0.03), gap(0.03), gap(4.0));
+                        *[&mut a.cache[k].mean, &mut a.cache[k].worst][field] = bad;
+                        let wrong = check_moved(&a, fixed).join("; ");
+                        assert!(wrong.contains(path) && wrong.contains(which), "{path}, {which} {bad}: {wrong:?}");
+                    }
+                }
+                // Rows that are missing, of another length, or not numbers.
+                let rows = |v: f32| vec![vec![vec![3.0, 4.0], vec![v, 0.0]]; 2];
+                let mut short = rows(2.0);
+                short[1][0].pop();
+                for got in [&[][..], &rows(2.0)[..1], &short, &rows(f32::NAN), &rows(f32::INFINITY)] {
+                    let mut a = accepted(gap(0.03), gap(0.03), gap(4.0));
+                    a.cache[k] = CacheGap::of(&rows(2.0), got);
+                    assert!(check_moved(&a, fixed).join("; ").contains(path), "{path}: {got:?}");
+                }
+            }
         }
     }
 

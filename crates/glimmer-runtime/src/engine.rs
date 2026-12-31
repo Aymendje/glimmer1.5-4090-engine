@@ -4407,20 +4407,19 @@ impl ToolCallChannelGuard {
         }
     }
 
-    /// Every token with bytes that `allows_token` accepts inside a header. Looking them up is far cheaper
-    /// than asking about the whole vocabulary.
+    /// Every token with bytes that `allows_token` accepts inside a header, by following the headers through the
+    /// tree of tokens.
     fn header_tokens(&self, tok: &GlimmerTokenizer) -> Vec<u32> {
-        let at = self.header_buf.len();
-        let mut out = Vec::new();
-        let mut last: &[u8] = &[];
-        for header in self.headers().starting_with(&self.header_buf) {
-            let header = header.as_bytes();
-            // The headers are sorted, so what this one shares with the last one has been looked up.
-            let shared = header.iter().zip(last).take_while(|(a, b)| a == b).count();
-            out.extend((shared.max(at) + 1..=header.len()).filter_map(|end| tok.token_with_bytes(&header[at..end])));
-            last = header;
-        }
-        out
+        // The headers that are still possible, and how much of them has been written.
+        let start = (self.headers().starting_with(&self.header_buf), self.header_buf.len());
+        let write = |(left, at): &mut (&[String], usize), byte: u8| {
+            // They are sorted and the same up to here, so those that go on with `byte` are next to each other.
+            let from = &left[left.partition_point(|h| h.as_bytes().get(*at) < Some(&byte))..];
+            *left = &from[..from.partition_point(|h| h.as_bytes().get(*at) == Some(&byte))];
+            *at += 1;
+            !left.is_empty()
+        };
+        tok.tree().accepted(&start, write, usize::MAX).unwrap_or_default()
     }
 
     pub fn commit_token(&mut self, tok_id: u32, tok: &GlimmerTokenizer) {
@@ -5778,6 +5777,121 @@ mod tests {
             }
         }
         assert!(listed > 100, "{listed} states with a list");
+    }
+
+    #[test]
+    fn a_header_keeps_both_ids_with_the_same_bytes() {
+        let tok = GlimmerTokenizer::from_test_vocab(&[b"to=user", b"to=user"]);
+        let gd = SamplingGuards {
+            json: None,
+            tool: Some(ToolCallChannelGuard::new(&[], None, false, false, true)),
+        };
+        let ids = gd.prefilter(&tok).only.unwrap();
+        for id in [0_u32, 1] {
+            assert!(gd.allows_token(id, &tok));
+            assert!(ids.contains(&id), "missing legal token {id}");
+        }
+        assert_eq!(pick_best_guarded_token(&[1.0, 2.0], &gd, &tok), 1);
+    }
+
+    #[test]
+    fn every_way_to_find_legal_tokens_finds_all_of_them() {
+        let mut pieces: Vec<Vec<u8>> = (0..=255u8).map(|b| vec![b]).collect();
+        pieces.extend((10_000..14_500).map(|i| i.to_string().into_bytes()));
+        for i in 0..40 {
+            pieces.extend([format!("word{i}"), format!(" to=t{i}"), format!("\"k{i}\": "), format!("{i}, ")].map(String::into_bytes));
+        }
+        let text = [
+            " ", "\n", " to", " to=", "to", "=", "t", "t1", "user", "self", "assistant", " to=user", "commentary", "{\"", "\"}", "\"", "\\", "\\n", "\\u00", "e9", "true",
+            "[", "]", "}}", "], ", ", \"", "\": ", "</atem:parameter>", "\n</atem:invoke>", "</atem:function_calls>", "<", "\u{e9}", "\u{1F600}", "-", "0", "1",
+        ];
+        pieces.extend(text.map(|t| t.as_bytes().to_vec()));
+        pieces.extend([b"\xC3".to_vec(), b"\xA9".to_vec(), b"\x9F\x98".to_vec(), Vec::new()]);
+        // Every tenth token exists twice, with another ID.
+        let twice: Vec<Vec<u8>> = pieces.iter().rev().step_by(10).cloned().collect();
+        pieces.extend(twice);
+        pieces.extend([" to=t1", "to=user", "\"", "}", "1"].map(|t| t.as_bytes().to_vec()));
+        let tok = GlimmerTokenizer::from_test_vocab(&pieces.iter().map(Vec::as_slice).collect::<Vec<_>>());
+
+        let json = |schema: serde_json::Value, prefix: &[u8]| {
+            let mut gd = json_guard(schema);
+            assert!(gd.json.as_mut().unwrap().fsm.advance_bytes(prefix), "{}", String::from_utf8_lossy(prefix));
+            gd
+        };
+        let tools: Vec<_> = (0..40).map(|i| serde_json::json!({"function": {"name": format!("t{i}"), "parameters": {"type": "object", "properties": {
+            "s": {"type": "string"}, "n": {"type": "integer"}, "o": {"type": "object"}, "e": {"type": "string", "enum": ["word1", "word12"]}}, "required": ["s"]}}})).collect();
+        let tool = |forced: Option<&str>, must, single: bool| {
+            let guard = ToolCallChannelGuard::new(&tools, forced, false, must, true);
+            SamplingGuards { json: None, tool: Some(if single { guard.allow_single_call(true, false) } else { guard }) }
+        };
+        let after = |mut gd: SamplingGuards, tokens: &[&str]| {
+            for t in tokens {
+                let id = match *t {
+                    "MESSAGE" => MESSAGE_ID, "EOM" => EOM_ID, "START" => START_ID,
+                    t => pieces.iter().position(|p| p == t.as_bytes()).unwrap_or_else(|| panic!("no token {t:?}")) as u32,
+                };
+                assert!(gd.allows_token(id, &tok), "{t:?} is not legal in {tokens:?}");
+                gd.commit_token(id, &tok);
+            }
+            assert!(gd.failure().is_none());
+            gd
+        };
+        let object = || serde_json::json!({"type": "object"});
+        let nested = || serde_json::json!({"type": "object", "properties": {"k1": {"type": "array", "items": {"type": "object", "properties": {"k2": {"type": "integer"}, "k3": {"type": "string"}},
+            "required": ["k2"], "additionalProperties": false}, "minItems": 1}}, "required": ["k1"], "additionalProperties": false});
+        let open = "<atem:function_calls>\n<atem:invoke name=\"t1\">";
+        let call = |rest: &str| format!(" to=t1<|message|>{open}{rest}");
+        let states = [
+            json(object(), b""), json(object(), b"{"), json(object(), b"{\"x\""), json(object(), b"{\"x\":"), json(object(), b"{\"x\":\"a"),
+            json(object(), b"{\"x\":\"a\\"), json(object(), b"{\"x\":\"a\\u00"), json(object(), b"{\"x\":\"\xC3"), json(object(), b"{\"x\":\"\xF0"),
+            json(object(), b"{\"x\":true"), json(object(), b"{\"x\":true}"), json(object(), b"{\"x\":[{\"y\":[1"),
+            json(nested(), b"{"), json(nested(), b"{\"k1\": ["), json(nested(), b"{\"k1\": [{\"k2\": 1"), json(nested(), b"{\"k1\": [{\"k2\": 1}"), json(nested(), b"{\"k1\": [{\"k2\": 1}]}"),
+            json(serde_json::json!({"type": "integer"}), b""), json(serde_json::json!({"type": "integer", "minimum": 5, "maximum": 12_000}), b""),
+            // Headers: from the start, required, split into pieces, before the only call and after it.
+            tool(None, false, false), tool(None, true, false), after(tool(None, false, false), &[" to"]), after(tool(None, true, false), &[" ", "to", "=", "t"]),
+            after(tool(None, false, false), &["assistant"]), after(tool(None, true, false), &[" to=", "commentary", "MESSAGE", "word1", "EOM", "START"]),
+            tool(Some(&call("")), false, false), tool(Some(&call("<atem:parameter name=\"s\">")), false, false), tool(Some(&call("<atem:parameter name=\"s\">a</atem:parameter>")), false, false),
+            tool(Some(&call("<atem:parameter name=\"n\">")), false, false), tool(Some(&call("<atem:parameter name=\"o\">{\"k\": ")), false, false),
+            tool(Some(&call("<atem:parameter name=\"e\">word1")), false, false), tool(Some(&call("<atem:parameter name=\"s\">a</atem:parameter></atem:invoke>")), false, false),
+            tool(Some(&call("<atem:parameter name=\"s\">a</atem:parameter></atem:invoke></atem:function_calls>")), false, false),
+            tool(Some(&call("<atem:parameter name=\"s\">a</atem:parameter></atem:invoke></atem:function_calls>")), false, true),
+        ];
+        let controls = [EOS_ID, EOM_ID, EOT_ID, START_ID, MESSAGE_ID];
+        let mut rng = init_rng_state(17);
+        let (mut header, mut tree, mut too_many, mut free) = (0, 0, 0, 0);
+        for (n, gd) in states.iter().enumerate() {
+            let ids = || (0..pieces.len() as u32).chain(controls);
+            let mut legal: Vec<u32> = ids().filter(|&id| gd.allows_token(id, &tok)).collect();
+            legal.sort_unstable();
+            assert!(!legal.is_empty(), "state {n}");
+            let pre = gd.prefilter(&tok);
+            let list = match (&pre.only, gd.few_legal_tokens(&pre, &tok)) {
+                (Some(only), _) => { header += 1; Some(only.clone()) }
+                (None, Some(few)) => { tree += 1; Some(few) }
+                (None, None) => { if pre.free_flags == 0 { too_many += 1 } else { free += 1 }; None }
+            };
+            if let Some(mut list) = list {
+                list.sort_unstable();
+                assert_eq!(list, legal, "state {n}");
+            }
+            let mut may = vec![false; MESSAGE_ID.max(START_ID) as usize + 1];
+            legal.iter().for_each(|&id| may[id as usize] = true);
+            for round in 0..2 {
+                // Steps of 1/8, so that ties are common.
+                let mut row = vec![f32::NEG_INFINITY; may.len()];
+                ids().for_each(|id| row[id as usize] = (xorshift64(&mut rng) * 64.0).floor() as f32 * 0.125);
+                for top_k in [0, 1, 20, 64, 65] {
+                    let p = SampleParams { temperature: 0.7, top_k, top_p: 0.92, min_p: 0.0, ..Default::default() };
+                    let want = masked_reference(&row, &p, |id| may[id as usize]);
+                    let what = format!("state {n}, round {round}, k {top_k}");
+                    assert_same_dist(&target_dist_guarded(&row, &p, gd, &tok), &want, &what);
+                }
+                let best = legal.iter().copied().min_by(|&a, &b| cmp_logit_desc_id_asc(&(a, row[a as usize]), &(b, row[b as usize]))).unwrap();
+                assert_eq!(pick_best_guarded_token(&row, gd, &tok), best, "state {n}");
+            }
+        }
+        println!("{header} states by header list, {tree} by the tree, {too_many} with too many for it, {free} in free text");
+        assert!(header >= 6 && tree >= 15 && too_many >= 2 && free >= 2, "{header} {tree} {too_many} {free}");
     }
 
     #[test]

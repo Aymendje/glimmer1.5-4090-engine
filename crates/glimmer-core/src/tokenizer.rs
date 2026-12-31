@@ -44,7 +44,6 @@ pub struct GlimmerTokenizer {
     /// indexed by `id_byte_spans[id] = (start, len)` for O(1) zero-allocation lookup.
     token_bytes_pool: Vec<u8>,
     id_byte_spans: Vec<(u32, u32)>,
-    id_by_bytes: OnceLock<HashMap<Box<[u8]>, u32>>,
     tree: OnceLock<TokenTree>,
     /// `(left, right)` symbol pair -> `(rank, merged symbol)`.
     merges: HashMap<(u32, u32), (u32, u32), BuildPairHasher>,
@@ -172,7 +171,6 @@ impl GlimmerTokenizer {
             id_to_piece,
             token_bytes_pool,
             id_byte_spans,
-            id_by_bytes: OnceLock::new(),
             tree: OnceLock::new(),
             merges,
             byte_symbol,
@@ -263,7 +261,6 @@ impl GlimmerTokenizer {
             id_to_piece,
             token_bytes_pool,
             id_byte_spans,
-            id_by_bytes: OnceLock::new(),
             tree: OnceLock::new(),
             merges,
             byte_symbol,
@@ -272,9 +269,7 @@ impl GlimmerTokenizer {
             chunk_cache: Mutex::default(),
             pre_regex,
         };
-        // Build the indexes now, not during the first request.
-        tok.token_with_bytes(b" ");
-        tok.tree();
+        tok.tree(); // build it now, not during the first request
         Ok(tok)
     }
 
@@ -475,15 +470,6 @@ impl GlimmerTokenizer {
         let s = start as usize;
         let e = s + len as usize;
         self.token_bytes_pool.get(s..e)
-    }
-
-    /// The normal token with exactly these bytes. The first call builds the index.
-    pub fn token_with_bytes(&self, bytes: &[u8]) -> Option<u32> {
-        let index = self.id_by_bytes.get_or_init(|| {
-            let ids = (0..self.id_byte_spans.len() as u32).rev();
-            ids.filter_map(|id| Some((self.token_bytes(id).filter(|b| !b.is_empty())?.into(), id))).collect()
-        });
-        index.get(bytes).copied()
     }
 
     /// All normal tokens by their bytes. The first call builds the tree.
