@@ -1,4 +1,5 @@
 #include <atomic>
+#include <cstring>
 #include "common.cuh"
 
 // -----------------------------------------------------------------------------
@@ -17,6 +18,8 @@
 //
 // ZERO allocations inside any forward call! 100% CUDA Graph capturable!
 // -----------------------------------------------------------------------------
+
+extern "C" int glimmer_rt_same_rows();
 
 namespace {
 
@@ -1551,6 +1554,107 @@ __global__ void rt_f32_to_f16_kernel(const float* __restrict__ src, __half* __re
     if (i < n) dst[i] = __float2half(src[i]);
 }
 
+// FP16 matrix times FP16 inputs, for part `blockIdx.z` of K. Each warp works on 16 * `RT` rows and 32 outputs, and a
+// block is `R` warps deep in rows and `C` warps wide in outputs.
+//
+// Every row is worked out by itself, in the same order whatever the tile. cuBLAS chooses its algorithm by the number
+// of rows, and then nearly every value changes in its last bits. That made a reply depend on the pieces in which its
+// prompt was read, and on how many drafts were checked with it.
+template <int RT, int R, int C>
+__global__ void rt_f16_rows_kernel(
+    const __half* __restrict__ X, const __half* __restrict__ W, float* __restrict__ parts, int M, int K, int N, int ks
+) {
+    constexpr int BM = 16 * RT * R, BN = 32 * C, BK = 32;
+    __shared__ __align__(16) __half smem_X[2][BM][BK + 8], smem_W[2][BN][BK + 8];
+    // Blocks with the same weights run side by side, so that all but the first find them in the L2 cache.
+    int m0 = blockIdx.x * BM, n0 = blockIdx.y * BN;
+    int steps = K / BK, per = (steps + ks - 1) / ks;
+    int k0 = blockIdx.z * per, k1 = min(steps, k0 + per);
+    int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    int g = lane >> 2, c = lane & 3, row = (warp % R) * 16 * RT + g, col = (warp / R) * 32;
+    float acc[RT][4][4] = {};
+
+    auto fetch = [](const __half* from, __half* to) {
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"
+            :: "r"(static_cast<uint32_t>(__cvta_generic_to_shared(to))), "l"(from));
+    };
+    auto load = [&](int k, int buf) {
+        for (int i = threadIdx.x; i < BM * BK / 8; i += blockDim.x) {
+            int r = i / (BK / 8), q = i % (BK / 8) * 8;
+            if (m0 + r < M) fetch(X + static_cast<size_t>(m0 + r) * K + k * BK + q, &smem_X[buf][r][q]);
+        }
+        for (int i = threadIdx.x; i < BN * BK / 8; i += blockDim.x) {
+            int r = i / (BK / 8), q = i % (BK / 8) * 8;
+            if (n0 + r < N) fetch(W + static_cast<size_t>(n0 + r) * K + k * BK + q, &smem_W[buf][r][q]);
+        }
+        asm volatile("cp.async.commit_group;\n" ::);
+    };
+
+    // Rows and outputs past the end hold whatever was there. They are never stored, and each output has its own sum.
+    if (k0 < k1) load(k0, 0);
+    for (int k = k0; k < k1; ++k) {
+        int cur = (k - k0) & 1;
+        if (k + 1 < k1) {
+            load(k + 1, cur ^ 1);
+            asm volatile("cp.async.wait_group 1;\n" ::);
+        } else {
+            asm volatile("cp.async.wait_group 0;\n" ::);
+        }
+        __syncthreads();
+        for (int kk = 0; kk < BK; kk += 16) {
+            auto pair = [](const __half* p) { return *reinterpret_cast<const uint32_t*>(p); };
+            uint32_t a[RT][4], b[4][2];
+            for (int i = 0; i < RT; ++i) {
+                const __half* xa = &smem_X[cur][row + 16 * i][kk + 2 * c];
+                const __half* xb = &smem_X[cur][row + 16 * i + 8][kk + 2 * c];
+                a[i][0] = pair(xa); a[i][1] = pair(xb); a[i][2] = pair(xa + 8); a[i][3] = pair(xb + 8);
+            }
+            for (int j = 0; j < 4; ++j) {
+                const __half* w = &smem_W[cur][col + j * 8 + g][kk + 2 * c];
+                b[j][0] = pair(w); b[j][1] = pair(w + 8);
+            }
+            for (int i = 0; i < RT; ++i) {
+                for (int j = 0; j < 4; ++j) {
+                    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\n"
+                        : "+f"(acc[i][j][0]), "+f"(acc[i][j][1]), "+f"(acc[i][j][2]), "+f"(acc[i][j][3])
+                        : "r"(a[i][0]), "r"(a[i][1]), "r"(a[i][2]), "r"(a[i][3]), "r"(b[j][0]), "r"(b[j][1]));
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    float* out = parts + static_cast<size_t>(blockIdx.z) * M * N;
+    for (int i = 0; i < RT; ++i) {
+        for (int j = 0; j < 4; ++j) {
+            int n = n0 + col + j * 8 + 2 * c;
+            size_t m = m0 + row + 16 * i;
+            if (n + 1 >= N) continue;
+            if (m < M) *reinterpret_cast<float2*>(&out[m * N + n]) = make_float2(acc[i][j][0], acc[i][j][1]);
+            if (m + 8 < M) *reinterpret_cast<float2*>(&out[(m + 8) * N + n]) = make_float2(acc[i][j][2], acc[i][j][3]);
+        }
+    }
+}
+
+inline void launch_f16_rows(cudaStream_t s, const __half* X, const __half* W, float* parts, int M, int K, int N, int ks) {
+    if (M <= 16) {
+        rt_f16_rows_kernel<1, 1, 4><<<dim3(1, (N + 127) / 128, ks), 128, 0, s>>>(X, W, parts, M, K, N, ks);
+    } else if (M <= 256 || N <= 1024) {
+        rt_f16_rows_kernel<2, 2, 2><<<dim3((M + 63) / 64, (N + 63) / 64, ks), 128, 0, s>>>(X, W, parts, M, K, N, ks);
+    } else {
+        rt_f16_rows_kernel<2, 4, 2><<<dim3((M + 127) / 128, (N + 63) / 64, ks), 256, 0, s>>>(X, W, parts, M, K, N, ks);
+    }
+}
+
+// Adds the parts in their order. `Y` may be where the first of them is.
+__global__ void rt_add_parts_kernel(const float* parts, float* Y, size_t n, int ks) {
+    for (size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += static_cast<size_t>(gridDim.x) * blockDim.x) {
+        float sum = parts[i];
+        for (int k = 1; k < ks; ++k) sum += parts[i + k * n];
+        Y[i] = sum;
+    }
+}
+
 // Sums of 32 products in FP16 while reading long prompts. GLIMMER_FP16_SUMS=0 turns it off.
 std::atomic<int> rt_f16_sums_choice{-1};
 inline bool rt_f16_sums() {
@@ -1676,6 +1780,15 @@ int run_exl3_k2(
 
 extern "C" {
 
+// GLIMMER_SAME_ROWS=1: a row comes out the same whatever is computed with it, for 0.5 to 1% less speed.
+int glimmer_rt_same_rows() {
+    static const bool on = [] {
+        const char* env = std::getenv("GLIMMER_SAME_ROWS");
+        return env != nullptr && std::strcmp(env, "1") == 0;
+    }();
+    return on;
+}
+
 // For checks: 1 or 0 turns FP16 sums on or off, -1 goes back to GLIMMER_FP16_SUMS.
 int glimmer_rt_set_f16_sums(int choice) {
     rt_f16_sums_choice.store(choice, std::memory_order_relaxed);
@@ -1787,6 +1900,10 @@ int glimmer_rt_q6k_linear(
     rt_q6k_dequant_f16_kernel<<<dim3(N >> 3, nb), 256, 0, s>>>(w, static_cast<__half*>(ws_W16), N, nb);
     size_t x_n = static_cast<size_t>(M) * K;
     rt_f32_to_f16_kernel<<<(x_n + 255) / 256, 256, 0, s>>>(X, static_cast<__half*>(ws_X16), x_n);
+    if (glimmer_rt_same_rows()) {
+        launch_f16_rows(s, static_cast<const __half*>(ws_X16), static_cast<const __half*>(ws_W16), Y, M, K, N, 1);
+        return 0;
+    }
     float alpha = 1.0f, beta = 0.0f;
     CUBLAS_CHECK(cublasGemmEx(
         static_cast<cublasHandle_t>(cublas_handle), CUBLAS_OP_T, CUBLAS_OP_N,
@@ -1795,6 +1912,36 @@ int glimmer_rt_q6k_linear(
         ws_X16, CUDA_R_16F, K,
         &beta, Y, CUDA_R_32F, N,
         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    return 0;
+}
+
+// For GLIMMER_SAME_ROWS=1: the result of a row does not depend on the other rows, or on how many there are.
+// A single row still goes through its own kernel. K has to be a multiple of 32, N of 2.
+int glimmer_rt_f16_linear_rows(
+    void* stream, const float* X, const void* W_f16, float* Y,
+    void* ws_X16, float* ws_parts, size_t ws_parts_bytes, int M, int K, int N
+) {
+    cudaStream_t s = static_cast<cudaStream_t>(stream);
+    const __half* w = static_cast<const __half*>(W_f16);
+    if (M == 1) {
+        rt_f16_gemv_kernel<<<(N + 3) / 4, 128, 0, s>>>(X, w, Y, K, N);
+        return 0;
+    }
+    // Small matrices need parts of K to fill the card. How many must depend on the matrix only.
+    int ks = N <= 1024 ? 16 : (N <= 8192 ? 2 : 1);
+    size_t n = static_cast<size_t>(M) * N;
+    if (K % 32 != 0 || N % 2 != 0 || (ks > 1 && ks * n * sizeof(float) > ws_parts_bytes)) {
+        std::fprintf(stderr, "glimmer_rt_f16_linear_rows: %d rows of %d x %d do not fit\n", M, K, N);
+        return -1;
+    }
+    __half* x16 = static_cast<__half*>(ws_X16);
+    size_t x_n = static_cast<size_t>(M) * K;
+    rt_f32_to_f16_kernel<<<(x_n + 255) / 256, 256, 0, s>>>(X, x16, x_n);
+    float* out = ks > 1 ? ws_parts : Y;
+    launch_f16_rows(s, x16, w, out, M, K, N, ks);
+    if (ks > 1) {
+        rt_add_parts_kernel<<<static_cast<int>(std::min<size_t>(256, (n + 255) / 256)), 256, 0, s>>>(out, Y, n, ks);
+    }
     return 0;
 }
 

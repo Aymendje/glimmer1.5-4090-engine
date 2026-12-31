@@ -26,11 +26,11 @@ use glimmer_core::tool_fsm::{ToolCallFsm, ToolParamSchema};
 use glimmer_cuda::runtime::{
     rt_abl_gate_dot, rt_batch_softcap_argmax, rt_batch_softcap_top64,
     rt_batch_top64, rt_exl3_linear, rt_exl3_linear_epilogue, rt_exl3_linear_fused,
-    rt_exl3_linear_ks_off, rt_f16_linear, rt_global_attn_q4, rt_global_compact_q4_paged_all_layers,
+    rt_exl3_linear_ks_off, rt_f16_linear, rt_f16_linear_rows, rt_global_attn_q4, rt_global_compact_q4_paged_all_layers,
     rt_global_decode_q4_paged_batched, rt_global_decode_q4_paged_batched_qtiled,
     rt_global_prefill_q4_paged, rt_global_verify_q4_paged, rt_global_verify_q4_paged_tree, rt_logit_softcap_argmax,
     rt_postnorm_abl_res_add, rt_postnorm_res_add, rt_q6k_gemm_m16, rt_q6k_linear,
-    rt_qk_norm_rope, rt_qk_norm_rope_batched, rt_qk_norm_rope_tree, rt_rmsnorm, rt_sigmoid_mul,
+    rt_qk_norm_rope, rt_same_rows, rt_qk_norm_rope_batched, rt_qk_norm_rope_tree, rt_rmsnorm, rt_sigmoid_mul,
     rt_swa_attn_q8_slot, rt_swa_attn_slot, rt_swa_attn_tree,
     rt_swa_compact_f16_all_layers, rt_swa_decode_batched, rt_swa_decode_batched_q8,
     rt_swa_decode_batched_tree, rt_swiglu, CublasHandle, CudaEvent, CudaGraphExec, CudaStream,
@@ -1065,13 +1065,16 @@ impl GlimmerEngine {
                 *k as i32,
                 *n as i32,
             ),
-            LinearWeight::Fp16 { data, k, n } => rt_f16_linear(
+            LinearWeight::Fp16 { data, k, n } if !rt_same_rows() => {
+                rt_f16_linear(&self.stream, &self.cublas, x, data, y, &self.ws.ws_xr, m, *k as i32, *n as i32)
+            }
+            LinearWeight::Fp16 { data, k, n } => rt_f16_linear_rows(
                 &self.stream,
-                &self.cublas,
                 x,
                 data,
                 y,
                 &self.ws.ws_xr,
+                &self.ws.ws_z,
                 m,
                 *k as i32,
                 *n as i32,

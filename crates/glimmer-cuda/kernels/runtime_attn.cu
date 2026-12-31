@@ -13,6 +13,8 @@
 //     * Prefill             -> Causal Planar Q4_0 FlashAttention (O(1) scratch)
 // -----------------------------------------------------------------------------
 
+extern "C" int glimmer_rt_same_rows();
+
 namespace {
 
 constexpr int RT_HQ = 32;
@@ -1504,7 +1506,8 @@ __global__ void rt_swa_decode_batched_splitk_f16_kernel(
     const uint32_t* __restrict__ d_tree_masks,
     int swa_ring,
     int window,
-    int splits
+    int splits,
+    bool same_rows
 ) {
     int split_id = blockIdx.x;
     int kvh = blockIdx.y;
@@ -1529,12 +1532,13 @@ __global__ void rt_swa_decode_batched_splitk_f16_kernel(
     int tree_base = (d_tree_base != nullptr) ? d_tree_base[b] : (pos + 1);
     uint32_t my_mask = (d_tree_masks != nullptr) ? d_tree_masks[b] : 0xFFFFFFFFu;
     int win_start = max(0, rope_pos - window + 1);
-    int win_len = pos - win_start + 1;
 
-    int tiles = (win_len + 15) >> 4;
+    // A draft with others before it lies further back than its place in the text. With `same_rows`, the parts go by its
+    // place, so that it gets the same ones as without the others. The last part takes what is left.
+    int tiles = ((same_rows ? rope_pos : pos) - win_start + 16) >> 4;
     int tiles_per_split = (tiles + splits - 1) / splits;
     int t_start = win_start + split_id * tiles_per_split * 16;
-    int t_end = min(pos + 1, t_start + tiles_per_split * 16);
+    int t_end = (split_id == splits - 1) ? pos + 1 : min(pos + 1, t_start + tiles_per_split * 16);
 
     if (t_start >= t_end) {
         if (tid < RT_GQA) {
@@ -3896,10 +3900,12 @@ int glimmer_rt_swa_decode_batched_tree(
     __half* vp = static_cast<__half*>(V_pool);
     rt_swa_append_batched_f16_kernel<<<dim3(RT_HKV, batch), RT_D, 0, s>>>(
         K, V, kp, vp, d_slots, d_positions, swa_ring);
-    int splits = (batch >= 8) ? 8 : 16;
+    // With GLIMMER_SAME_ROWS=1 not by the number of rows, which also depends on padding and on other replies.
+    bool same_rows = glimmer_rt_same_rows();
+    int splits = (batch >= 8 || same_rows) ? 8 : 16;
     rt_swa_decode_batched_splitk_f16_kernel<<<dim3(splits, RT_HKV, batch), 128, 0, s>>>(
         Q, kp, vp, part_O, part_m, part_l, d_slots, d_positions,
-        d_rope_positions, d_tree_base, d_tree_masks, swa_ring, window, splits);
+        d_rope_positions, d_tree_base, d_tree_masks, swa_ring, window, splits, same_rows);
     rt_global_verify_merge_kernel<<<dim3(RT_HQ, batch), RT_D, 0, s>>>(part_O, part_m, part_l, O, splits);
     return 0;
 }

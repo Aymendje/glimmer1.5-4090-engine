@@ -4,7 +4,7 @@
 use anyhow::{ensure, Result};
 use glimmer_cuda::runtime::{
     rt_abl_gate_dot, rt_add_f32, rt_batch_softcap_argmax, rt_batch_softcap_top64, rt_batch_top16, rt_batch_top64,
-    rt_exl3_linear_epilogue, rt_logit_softcap_argmax, rt_postnorm_abl_res_add, rt_rmsnorm, rt_sigmoid_mul, rt_swiglu,
+    rt_exl3_linear_epilogue, rt_f16_linear_rows, rt_logit_softcap_argmax, rt_postnorm_abl_res_add, rt_rmsnorm, rt_sigmoid_mul, rt_swiglu,
     rt_vit_add_bias_residual_off, rt_vit_attn, rt_vit_avgpool_2x2, rt_vit_gather_rows, rt_vit_layernorm, rt_vit_pixel_shuffle,
     rt_vit_resize_patchify_rgb8, rt_vit_rope_2d, CublasHandle, CudaStream, GpuBuf, VocabOrder,
 };
@@ -35,6 +35,7 @@ pub fn run() -> Result<()> {
     in_place(&stream)?;
     exl3_in_place(&stream)?;
     exl3_long(&stream)?;
+    fp16_rows(&stream)?;
     abl(&stream)?;
     vision_rope(&stream)?;
     vision_layers(&stream)?;
@@ -338,6 +339,54 @@ fn exl3_long(stream: &CudaStream) -> Result<()> {
         }
     }
     println!("PASS EXL3 for long prompts, 97 to 512 rows: at most {worst:.1e} from the rows 16 at a time");
+    Ok(())
+}
+
+/// FP16 matrices: every row has to come out the same to the last bit, however many rows there are and whichever of
+/// them it is. Compared with the CPU as well.
+fn fp16_rows(stream: &CudaStream) -> Result<()> {
+    let mut rng = Rng(808);
+    let mut worst = 0.0f64;
+    let mut compared = 0;
+    // The last one is wide enough not to be split into parts.
+    for (k, n) in [(6656usize, 256usize), (4096, 6656), (64, 8194)] {
+        const ROWS: usize = 512;
+        let x = numbers(&mut rng, ROWS * k);
+        // FP16 numbers of all sizes up to 1/2.
+        let bits: Vec<u16> = (0..k * n).map(|_| (rng.next() & 0xBBFF) as u16).map(|b| if b & 0x7C00 >= 0x3800 { b & !0x2000 } else { b }).collect();
+        let w = GpuBuf::from_bytes(&bits.iter().flat_map(|b| b.to_le_bytes()).collect::<Vec<u8>>(), stream)?;
+        let (x16, parts) = (GpuBuf::alloc(ROWS * k * 2)?, GpuBuf::alloc(ROWS * n.max(1024) * 4 * if n <= 1024 { 16 } else { 2 })?);
+        // Into a buffer of its own, and into the one for the parts, as the engine does.
+        let run = |from: usize, rows: usize, apart: bool| -> Result<Vec<f32>> {
+            let x = GpuBuf::from_f32(&x[from * k..(from + rows) * k], stream)?;
+            let own = GpuBuf::from_f32(&vec![f32::NAN; rows * n], stream)?;
+            let y = if apart { &own } else { &parts };
+            rt_f16_linear_rows(stream, &x, &w, y, &x16, &parts, rows as i32, k as i32, n as i32)?;
+            read_f32(y, rows * n, stream)
+        };
+        let all = run(0, ROWS, true)?;
+        for (from, rows) in [(0, 2), (0, 3), (5, 4), (0, 15), (7, 16), (0, 17), (3, 33), (0, 64), (64, 65), (1, 96), (100, 128), (0, 256), (9, 257), (0, 448), (1, 511), (0, 512)] {
+            for apart in [true, false] {
+                let got = run(from, rows, apart)?;
+                let same = got.iter().zip(&all[from * n..]).all(|(a, b)| a.to_bits() == b.to_bits());
+                ensure!(same, "FP16 {k}x{n}: rows {from}..{} are not the same alone as among {ROWS}", from + rows);
+                compared += rows;
+            }
+        }
+        let value = |b: u16| { let (e, f) = (i32::from(b >> 10 & 31), f64::from(b & 1023) / 1024.0); (if b >> 15 == 1 { -1.0 } else { 1.0 }) * if e == 0 { f * 2f64.powi(-14) } else { (1.0 + f) * 2f64.powi(e - 15) } };
+        for row in [0, 1, 200, ROWS - 1] {
+            let (mut off, mut size) = (0.0, 0.0);
+            for out in (0..n).step_by(n / 64) {
+                // The inputs become FP16 first. These have at most 20 digits, so that matters a little.
+                let want: f64 = (0..k).map(|i| f64::from(x[row * k + i]) * value(bits[out * k + i])).sum();
+                off += (f64::from(all[row * n + out]) - want).powi(2);
+                size += want * want;
+            }
+            worst = worst.max((off / size).sqrt());
+        }
+    }
+    ensure!(worst < 1e-3, "FP16 matrices are off by {worst:.1e} from the CPU (relative)");
+    println!("PASS FP16 matrices: {compared} rows are the same in any company, and at most {worst:.1e} from the CPU");
     Ok(())
 }
 

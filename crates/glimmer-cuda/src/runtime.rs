@@ -679,6 +679,11 @@ pub fn rt_set_f16_sums(choice: Option<bool>) {
     unsafe { ffi::glimmer_rt_set_f16_sums(choice.map_or(-1, i32::from)) };
 }
 
+/// Whether a row of the main model comes out the same whatever is computed with it (`GLIMMER_SAME_ROWS=1`).
+pub fn rt_same_rows() -> bool {
+    unsafe { ffi::glimmer_rt_same_rows() != 0 }
+}
+
 pub fn rt_sigmoid_mul_prerot(
     stream: &CudaStream, attn_out: &GpuBuf, gate: &GpuBuf,
     next_suh: &GpuBuf, next_xr: &GpuBuf, m: i32, n: i32,
@@ -817,6 +822,23 @@ pub fn rt_f16_linear(
             )
         },
         "rt_f16_linear",
+    )
+}
+
+/// Like [`rt_f16_linear`], but each row comes out the same whatever is computed with it. `ws_parts` holds up to 16
+/// sums for every output, and may be `y`.
+#[allow(clippy::too_many_arguments)]
+pub fn rt_f16_linear_rows(
+    stream: &CudaStream, x: &GpuBuf, w_f16: &GpuBuf, y: &GpuBuf, ws_x16: &GpuBuf, ws_parts: &GpuBuf, m: i32, k: i32, n: i32,
+) -> Result<()> {
+    check(
+        unsafe {
+            ffi::glimmer_rt_f16_linear_rows(
+                stream.ptr, x.as_f32_ptr(), w_f16.as_ptr(), y.as_f32_mut_ptr(), ws_x16.as_mut_ptr(),
+                ws_parts.as_f32_mut_ptr(), ws_parts.len_bytes(), m, k, n,
+            )
+        },
+        "rt_f16_linear_rows",
     )
 }
 

@@ -261,3 +261,17 @@ The rule was to keep a change only if its own workload gets faster, repeatably. 
 | **P06. Zero Entropy** | 8–13% slower with one and with four replies | Stays off |
 | **P06. PASTree** | Scoring neighbouring tokens is what the selector does already. Without it: code +4%, a story −4%, reasoning −6%, four replies −1% | Nothing to add |
 | **P06. Coda** | Speeds up moving paused replies. There are none | Deferred |
+
+## 9. Rows That Don't Depend on Each Other (December 2026)
+
+`GLIMMER_SAME_ROWS=1`, off by default. See Next Steps in [ARCHITECTURE.md](ARCHITECTURE.md#11-next-steps) for why.
+
+| Measured on an RTX 4090 | cuBLAS | Own kernel |
+|---|---|---|
+| Values that change with the number of rows (2 to 1,024) | up to 99.8% | none |
+| 6,656 x 256, 16 / 512 rows | 6.9 / 17.4 us | 9.5 / 30.3 us |
+| 4,096 x 6,656, 16 / 512 rows | 21.4 / 178.9 us | 32.8 / 299.8 us |
+| 6,656 x 19,968, 512 rows | 0.87 ms | 1.29 ms |
+| Reading 16,385 tokens | 5.63 s | 5.69 s |
+| A step with 1, 2 and 4 replies, drafted or not | 24.38, 19.52, 24.01 ms | 24.48, 19.66, 24.17 ms |
+
