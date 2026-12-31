@@ -273,6 +273,7 @@ With `reasoning_effort: "off"`, this model rarely calls a tool. It answers direc
 
 ### Upgrading from `v2.21.1`
 
+- **Schemas**: a `oneOf` with number ranges that overlap beyond 2^53 now gets HTTP 400. Before, it was accepted, and a number could match two options. If two stop sequences overlap, the one that is complete first counts.
 - **Model folder**: the server checks every tensor's shape, type and place in its file before loading it, and stops with the name of the first one that can't work. That includes the picture encoder and the `.abl2` file. Two drafters, two picture encoders or two `.abl2` files in the folder are an error, as two main models were already; hidden files don't count.
 - **Saved cache**: stays valid. If a model file is replaced while the server is starting, saving is off until the next start.
 

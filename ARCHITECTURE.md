@@ -1,6 +1,6 @@
 # `glimmer1.5-4090-engine` — Technical Architecture & Engineering Reference
 
-> **Version**: `v2.21.1`  
+> **Version**: `v2.22.0`  
 > **Scope**: Complete technical blueprint of every kernel, memory layout, speculative decoding algorithm, KV cache invariant, streaming subsystem, security model, benchmark methodology, and lessons learned from Cycles 0–5 + `v2.11.x`–`v2.16.0`. See **[OPTIMIZATION_AND_LITERATURE.md](OPTIMIZATION_AND_LITERATURE.md)** for the full chronological A/B ledger, research literature survey, and audit resolution matrix.
 
 ---
@@ -331,7 +331,7 @@ Recording dead ends and subtle hardware findings saves contributors from re-runn
 
 ---
 
-## 10. Evolution Timeline (`v1.0` → `v2.21.1`)
+## 10. Evolution Timeline (`v1.0` → `v2.22.0`)
 
 | Version | Major Milestone | Key Measurable Result |
 |---|---|---|
@@ -358,6 +358,7 @@ Recording dead ends and subtle hardware findings saves contributors from re-runn
 | `v2.20.2` | Photos up to 200 megapixels. Vision streams with tools think briefly by default, because without reasoning the model only claims to have used a tool. Malformed schemas and model files are refused, `2` and `2.0` are the same number, schemas with hundreds of alternatives are checked faster, a long prompt gives way to paused jobs, and the saved cache follows a changed `GLIMMER_UID`. `--check-kernels` covers the in-place, ABL and drafter kernels. |
 | `v2.21.0` | Long prompts are read 37% faster (`2,118 → 2,900 tok/s` at 16K) by adding 32 products at a time in FP16. Sampled replies are 11–14% faster. The picture encoder stays ready in 3.5 GiB of pinned RAM if there is plenty: `565 → 195 ms` for 640x480. The same greedy request gives the same reply. Schema limits are compared digit by digit, malformed keywords are refused wherever they are, and the entrypoint changes the owner of the server's own files only. `--check-prefill` measures how a way of reading prompts changes the predictions. |
 | `v2.21.1` | Fixes for `glimmer-cli`: the drafter no longer reads rows of the conversation before, and parking keeps the slot needed next. Strict schemas are checked everywhere before anything is combined. `docker-compose.yml` no longer turns off the sharper draft trees of `v2.21.0`. New: `--check-cache`, and `--check-drafts` compares moved drafts byte by byte. |
+| `v2.22.0` | Sampled tool calls and JSON are faster, with the same replies: voice commands at 0.7 `346 → 431 tok/s`, a long tool call `252 → 274`, JSON without a `top_k` limit `119 → 162`. Every model file is checked completely before it is loaded, the picture encoder and the `.abl2` file included. A saved cache belongs to exactly the files that were loaded. Fixes: overlapping number ranges in `oneOf`, overlapping stop sequences. New: `--check-snapshots`, and checks at the largest picture size and with tied scores. All findings of the December audit are closed. |
 
 ---
 
