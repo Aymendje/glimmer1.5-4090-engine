@@ -166,11 +166,27 @@ pub(crate) struct Bound {
     /// The same, rounded.
     pub value: f64,
     pub exclusive: bool,
+    /// Whether `exact` is what the schema says. Parsing has already rounded large numbers with a fraction or an exponent.
+    pub sure: bool,
 }
 
 impl Bound {
     fn new(v: &Value, exclusive: bool) -> Option<Self> {
-        Some(Self { exact: Decimal::new(v)?, value: v.as_f64()?, exclusive })
+        let value = v.as_f64()?;
+        Some(Self { exact: Decimal::new(v)?, value, exclusive, sure: exact_integer(v).is_some() || value.abs() < EXACT_F64 })
+    }
+
+    fn whole(mant: i128) -> Self {
+        Self { exact: Decimal { mant, exp: 0 }, value: mant as f64, exclusive: false, sure: true }
+    }
+
+    /// Whether every number up to `self` is below every number from `lower` on. `false` also if that isn't certain.
+    fn surely_below(self, lower: Self) -> bool {
+        // Rounding keeps the order, so only a tie can hide a difference.
+        (self.value != lower.value || (self.sure && lower.sure)) && match self.exact.compare(lower.exact) {
+            Ordering::Less => true,
+            order => order == Ordering::Equal && (self.exclusive || lower.exclusive),
+        }
     }
 
     pub fn negated(self) -> Self {
@@ -181,13 +197,15 @@ impl Bound {
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub(crate) struct NumberSpec {
     pub integer: bool,
-    /// Bounds for non-integers.
+    /// What the schema allows. For integers these are the first and the last whole number.
     pub min: Option<Bound>,
     pub max: Option<Bound>,
-    /// Inclusive bounds and step for integers, set only if the schema constrains them.
+    /// What is written for integers, set only if the schema constrains them.
     pub int: Option<IntSpec>,
 }
 
+/// Inclusive bounds and step. The bounds can be narrower than the schema's, so that clients read the numbers exactly.
+/// They must never serve as proof that a schema does not allow a number.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct IntSpec {
     pub min: i128,
@@ -207,22 +225,19 @@ impl NumberSpec {
             return true;
         }
         if let Some(i) = self.int {
-            return match exact_integer(v) {
-                Some(x) => x < i.min || x > i.max || x % i.step != 0,
-                None if f.abs() < EXACT_F64 => {
-                    let x = f as i128;
-                    x < i.min || x > i.max || x % i.step != 0
-                }
-                None => f < i.min as f64 || f > i.max as f64,
-            };
+            let whole = exact_integer(v).or_else(|| (f.abs() < EXACT_F64).then_some(f as i128));
+            if whole.is_some_and(|x| x % i.step != 0) {
+                return true;
+            }
         }
-        let outside = |bound: Option<Bound>, beyond: Ordering| {
-            bound.zip(Decimal::new(v)).is_some_and(|(b, v)| match v.compare(b.exact) {
-                Ordering::Equal => b.exclusive,
-                order => order == beyond,
-            })
-        };
-        outside(self.min, Ordering::Less) || outside(self.max, Ordering::Greater)
+        let only = Bound::new(v, false);
+        self.surely_apart(&NumberSpec { min: only, max: only, ..Default::default() })
+    }
+
+    /// True if no number is certainly within both limits.
+    fn surely_apart(&self, other: &Self) -> bool {
+        let below = |hi: Option<Bound>, lo: Option<Bound>| hi.zip(lo).is_some_and(|(hi, lo)| hi.surely_below(lo));
+        below(self.max, other.min) || below(other.max, self.min)
     }
 }
 
@@ -307,6 +322,9 @@ impl CompiledSchema {
     pub fn compile_within(document: &Value, schema: &Value, opts: SchemaOptions) -> Result<Arc<Self>> {
         let mut c = Compiler::new(document, opts);
         c.check_shapes(schema, 0)?;
+        while let Some(target) = c.unchecked.pop() {
+            c.check_shapes(target, 0)?;
+        }
         let root = if std::ptr::eq(document, schema) {
             c.compile_ref("#")?
         } else {
@@ -375,8 +393,9 @@ struct Compiler<'a> {
     opts: SchemaOptions,
     nodes: Vec<Node>,
     refs: HashMap<String, NodeId>,
-    /// The `$ref`s whose targets have been checked by `check_shapes`.
-    checked: HashSet<String>,
+    /// The schemas that `check_shapes` has seen, by address, and the targets of `$ref`s it still has to see.
+    checked: HashSet<*const Value>,
+    unchecked: Vec<&'a Value>,
     one_ofs: Vec<Vec<NodeId>>,
     budget: usize,
     depth: usize,
@@ -408,6 +427,7 @@ impl<'a> Compiler<'a> {
             nodes,
             refs: HashMap::new(),
             checked: HashSet::new(),
+            unchecked: Vec::new(),
             one_ofs: Vec::new(),
             budget: MAX_SCHEMA_NODES,
             depth: 0,
@@ -438,7 +458,7 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    fn lookup_ref(&mut self, r: &str) -> Result<&'a Value> {
+    fn lookup_ref(&self, r: &str) -> Result<&'a Value> {
         let Some(ptr) = r.strip_prefix('#') else {
             bail!("unsupported non-local JSON Schema $ref: {r}");
         };
@@ -446,14 +466,9 @@ impl<'a> Compiler<'a> {
             return Ok(self.document);
         }
         ensure!(ptr.starts_with('/'), "unsupported JSON Schema $ref (only `#/...` pointers): {r}");
-        let target = self.document
+        self.document
             .pointer(&percent_decode(ptr))
-            .ok_or_else(|| anyhow!("unresolved JSON Schema $ref: {r}"))?;
-        // It may point to a place where no schema is expected, so nothing has looked at it yet.
-        if self.checked.insert(r.to_string()) {
-            self.check_shapes(target, 0)?;
-        }
-        Ok(target)
+            .ok_or_else(|| anyhow!("unresolved JSON Schema $ref: {r}"))
     }
 
     /// Compile the target of a local `$ref` once; recursive uses link back to the same node.
@@ -503,9 +518,10 @@ impl<'a> Compiler<'a> {
     ///
     /// This looks at the schema as it was written, before anything is combined: a part that turns out to be impossible
     /// is dropped, and a mistake in it would go unnoticed. Only places where a schema belongs are visited, so what is in
-    /// `enum`, `const`, `default` or `examples` stays plain data.
-    fn check_shapes(&self, schema: &Value, depth: usize) -> Result<()> {
-        if self.opts.lenient {
+    /// `enum`, `const`, `default` or `examples` stays plain data. The targets of `$ref`s are noted for later, because
+    /// they can be anywhere in the document.
+    fn check_shapes(&mut self, schema: &Value, depth: usize) -> Result<()> {
+        if self.opts.lenient || !self.checked.insert(schema) {
             return Ok(());
         }
         ensure!(depth < MAX_COMPILE_DEPTH, "JSON Schema is nested too deeply");
@@ -534,6 +550,8 @@ impl<'a> Compiler<'a> {
             };
             ensure!(ok, "invalid JSON Schema: `{k}` must be {expected}");
             match k.as_str() {
+                // One that leads nowhere is only a mistake if it is used.
+                "$ref" => self.unchecked.extend(v.as_str().and_then(|r| self.lookup_ref(r).ok())),
                 "allOf" | "anyOf" | "oneOf" | "prefixItems" | "items" if v.is_array() => {
                     v.as_array().into_iter().flatten().try_for_each(|part| self.check_shapes(part, depth + 1))?
                 }
@@ -796,6 +814,7 @@ impl<'a> Compiler<'a> {
                 1
             }
         };
+        let (min, max) = ((lo != -INT_LIMIT).then(|| Bound::whole(lo)), (hi != INT_LIMIT).then(|| Bound::whole(hi)));
         // Keep generated multiples in the portable exact range for floating-point JSON clients.
         if step > (1 << 53) { bail!("unsupported JSON Schema multipleOf above 2^53"); }
         let exact = if step > 1 { 1 << 53 } else { INT_LIMIT };
@@ -805,7 +824,7 @@ impl<'a> Compiler<'a> {
             ensure!(!possible, "unsupported JSON Schema limits: only numbers beyond the exact range of a float satisfy them");
             return Err(Unsatisfiable("no integer satisfies the numeric limits".into()).into());
         }
-        Ok(NumberSpec { integer, min: None, max: None, int: Some(IntSpec { min: lo, max: hi, step }) })
+        Ok(NumberSpec { integer, min, max, int: Some(IntSpec { min: lo, max: hi, step }) })
     }
 
     fn compile_object(&mut self, m: &Map<String, Value>) -> Result<NodeId> {
@@ -1398,27 +1417,7 @@ impl<'a> Compiler<'a> {
             (Node::NumberLiteral(x), Node::Number(s)) | (Node::Number(s), Node::NumberLiteral(x)) => {
                 lit(x).iter().all(|v| s.surely_rejects(v))
             }
-            (Node::Number(x), Node::Number(y)) => {
-                if let (Some(p), Some(q)) = (x.int, y.int) {
-                    return p.max < q.min || q.max < p.min;
-                }
-                let range = |s: &NumberSpec| match s.int {
-                    Some(i) => {
-                        let whole = |mant| Some(Bound { exact: Decimal { mant, exp: 0 }, value: mant as f64, exclusive: false });
-                        (whole(i.min), whole(i.max))
-                    }
-                    None => (s.min, s.max),
-                };
-                let ((xl, xh), (yl, yh)) = (range(x), range(y));
-                let before = |hi: Option<Bound>, lo: Option<Bound>| match (hi, lo) {
-                    (Some(h), Some(l)) => match h.exact.compare(l.exact) {
-                        Ordering::Less => true,
-                        order => order == Ordering::Equal && (h.exclusive || l.exclusive),
-                    },
-                    _ => false,
-                };
-                before(xh, yl) || before(yh, xl)
-            }
+            (Node::Number(x), Node::Number(y)) => x.surely_apart(y),
             (Node::String(x), Node::String(y)) => {
                 let fits = |s: &StringSpec, t: &[u8]| {
                     let n = String::from_utf8_lossy(t).chars().count() as u32;

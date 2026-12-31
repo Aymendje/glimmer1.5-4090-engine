@@ -590,3 +590,109 @@ fn combined_whole_number_limits_agree_with_exact_arithmetic() {
     println!("{yes} accepted, {no} refused, {empty} impossible, {unsupported} unsupported schemas");
     assert!(yes > 40_000 && no > 40_000 && empty > 300, "{yes} accepted, {no} refused, {empty} impossible, {unsupported} unsupported");
 }
+
+/// `oneOf` is only accepted if no number matches both options. What the engine would write does not count for that.
+#[test]
+fn one_of_needs_options_that_really_have_no_number_in_common() {
+    let one_of = |a: &Value, b: &Value| CompiledSchema::compile(&json!({"oneOf": [a, b]})).is_ok() && CompiledSchema::compile(&json!({"oneOf": [b, a]})).is_ok();
+    let neither = |a: &Value, b: &Value| CompiledSchema::compile(&json!({"oneOf": [a, b]})).is_err() && CompiledSchema::compile(&json!({"oneOf": [b, a]})).is_err();
+    let even = json!({"type": "integer", "multipleOf": 2});
+    let far = 9_007_199_254_740_994i64; // 2^53 + 2
+    for (a, b) in [
+        (even.clone(), json!({"const": far})),
+        (json!({"type": "integer", "multipleOf": 2, "minimum": 0}), json!({"type": "integer", "minimum": far})),
+        (even.clone(), json!({"const": -far})),
+        (even.clone(), json!({"type": "integer", "enum": [far]})),
+        (json!({"type": "integer", "minimum": 0}), json!({"const": 1e31})),
+        (json!({"type": "integer", "maximum": 0}), json!({"const": -1e31})),
+        (json!({"type": "integer", "multipleOf": 3}), json!({"type": "number", "minimum": far})),
+        (json!({"type": "integer", "multipleOf": 3}), json!({"type": "number", "maximum": -far})),
+        (json!({"type": "number", "multipleOf": 2}), json!({"const": far})),
+        (even.clone(), json!({"const": 9007199254740994.0})),
+        (even.clone(), json!({"const": 1e300})),
+        (json!({"type": "integer", "minimum": 0}), json!({"type": "number", "minimum": 1e25})),
+        // Parsing may have rounded these to a neighbour.
+        (json!({"type": "integer", "minimum": far - 1}), json!({"const": 9007199254740992.0})),
+        (json!({"type": "number", "minimum": far - 1}), json!({"type": "number", "maximum": 9007199254740992.0})),
+    ] {
+        // Each is fine by itself, so it is the overlap that is refused.
+        for option in [&a, &b] { CompiledSchema::compile(option).unwrap_or_else(|e| panic!("{e}: {option}")); }
+        assert!(neither(&a, &b), "{a} {b}");
+    }
+    for (a, b) in [
+        (json!({"type": "integer", "multipleOf": 2, "maximum": far - 2}), json!({"const": far})),
+        (even.clone(), json!({"const": far - 1})), // odd
+        (even.clone(), json!({"const": 3.0})),
+        (even.clone(), json!({"const": 0.5})),
+        (json!({"type": "integer", "multipleOf": 2, "maximum": far}), json!({"type": "integer", "minimum": far + 1})),
+        (json!({"type": "integer", "minimum": 0.5}), json!({"type": "number", "maximum": 0.7})),
+        (json!({"type": "integer", "exclusiveMinimum": 4}), json!({"type": "number", "exclusiveMaximum": 5})),
+        (json!({"type": "integer", "maximum": 0}), json!({"const": 1e31})),
+        (json!({"type": "integer", "maximum": 5}), json!({"type": "number", "minimum": 1e25})),
+        (json!({"type": "number", "maximum": 0.1}), json!({"type": "number", "exclusiveMinimum": 0.1})),
+    ] {
+        assert!(one_of(&a, &b), "{a} {b}");
+    }
+
+    /// Whole numbers from `low` to `high` in steps, or all numbers in between (`step` 0).
+    struct Set { low: Option<i128>, high: Option<i128>, step: i128, open: (bool, bool) }
+    let gcd = |mut a: i128, mut b: i128| { while b != 0 { (a, b) = (b, a % b); } a };
+    let overlap = |a: &Set, b: &Set| -> bool {
+        if a.step == 0 && b.step == 0 {
+            let below = |x: &Set, y: &Set| match (x.high, y.low) {
+                (Some(h), Some(l)) => h < l || (h == l && (x.open.1 || y.open.0)),
+                _ => false,
+            };
+            return !below(a, b) && !below(b, a);
+        }
+        let step = [a.step, b.step].into_iter().filter(|&s| s > 0).fold(1, |x, y| x / gcd(x, y) * y);
+        let low = [a, b].iter().filter_map(|s| s.low.map(|l| l + i128::from(s.open.0))).max();
+        let high = [a, b].iter().filter_map(|s| s.high.map(|h| h - i128::from(s.open.1))).min();
+        match (low, high) {
+            (Some(l), Some(h)) => -(-l).div_euclid(step) * step <= h,
+            _ => true,
+        }
+    };
+    let json = |v: i128| i64::try_from(v).map_or_else(|_| json!(u64::try_from(v).unwrap()), |v| json!(v));
+    let centres = [0, 1i128 << 53, -(1i128 << 53), i128::from(i64::MAX), i128::from(i64::MIN) + 9, i128::from(u64::MAX) - 9];
+    let mut rng = Rng(0x0E0F);
+    let (mut apart, mut shared, mut unproven, mut skipped) = (0, 0, 0, 0);
+    for _ in 0..20_000 {
+        let centre = *rng.pick(&centres);
+        let option = |rng: &mut Rng| {
+            let mut near = || centre + rng.below(17) as i128 - 8;
+            let (x, y) = (near(), near());
+            if rng.chance(25) {
+                return (Set { low: Some(x), high: Some(x), step: 1, open: (false, false) }, json!({"const": json(x)}));
+            }
+            let mut m = Map::new();
+            let mut set = Set { low: None, high: None, step: i128::from(rng.chance(65)), open: (false, false) };
+            m.insert("type".into(), json!(if set.step == 1 { "integer" } else { "number" }));
+            if set.step == 1 && rng.chance(50) {
+                set.step = *rng.pick(&[2, 3, 7, 10]);
+                m.insert("multipleOf".into(), json(set.step));
+            }
+            if rng.chance(60) {
+                (set.low, set.open.0) = (Some(x.min(y)), rng.chance(50));
+                m.insert(if set.open.0 { "exclusiveMinimum" } else { "minimum" }.into(), json(x.min(y)));
+            }
+            if rng.chance(60) {
+                (set.high, set.open.1) = (Some(x.max(y)), rng.chance(50));
+                m.insert(if set.open.1 { "exclusiveMaximum" } else { "maximum" }.into(), json(x.max(y)));
+            }
+            (set, Value::Object(m))
+        };
+        let ((a, sa), (b, sb)) = (option(&mut rng), option(&mut rng));
+        // An option that is impossible, or that the engine can't write, is another matter.
+        if CompiledSchema::compile(&sa).is_err() || CompiledSchema::compile(&sb).is_err() { skipped += 1; continue; }
+        let accepted = CompiledSchema::compile(&json!({"oneOf": [sa, sb]})).is_ok();
+        match (overlap(&a, &b), accepted) {
+            (true, true) => panic!("both options match some number: {sa} {sb}"),
+            (true, false) => shared += 1,
+            (false, true) => apart += 1,
+            (false, false) => unproven += 1,
+        }
+    }
+    println!("{apart} apart, {shared} with numbers in common, {unproven} not proven, {skipped} skipped");
+    assert!(apart > 3000 && shared > 8000 && unproven < apart / 5, "{apart} {shared} {unproven} {skipped}");
+}

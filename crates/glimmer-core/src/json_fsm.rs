@@ -1739,6 +1739,8 @@ mod tests {
                 json!({"type": "boolean", "additionalProperties": bad}), json!({"type": "boolean", "items": bad}), json!({"type": "boolean", "contains": {"not": bad}}),
                 json!({"type": "integer", "$defs": {"unused": bad}}), json!({"type": "integer", "definitions": {"unused": bad}}),
                 json!({"$ref": "#/x-parts/y", "x-parts": {"y": {"properties": {"b": {"allOf": [false, bad]}}}}}),
+                json!({"type": "object", "properties": {"b": false}, "allOf": [{"properties": {"b": {"$ref": "#/x-parts/y"}}}], "x-parts": {"y": bad}}),
+                json!({"type": "null", "$defs": {"unused": {"$ref": "#/x-parts/y"}}, "x-parts": {"y": {"$ref": "#/x-parts/z"}, "z": bad}}),
             ] {
                 let err = CompiledSchema::compile(&schema).map(|_| ()).expect_err(&schema.to_string()).to_string();
                 assert!(err.contains("invalid JSON Schema") && err.contains("must be"), "{schema}: {err}");
@@ -1749,12 +1751,18 @@ mod tests {
         for empty in [json!({"allOf": []}), json!({"anyOf": []}), json!({"oneOf": []}), json!({"type": "array", "prefixItems": []})] {
             assert!(CompiledSchema::compile(&empty).unwrap_err().to_string().contains("at least one schema"), "{empty}");
         }
+        // A part of a document that refers to all of it.
+        let document = json!({"type": "object", "properties": {"a": {"type": "null"}, "b": {"$ref": "#"}, "c": {"type": false}}});
+        for (part, ok) in [("a", true), ("b", false)] {
+            let compiled = CompiledSchema::compile_within(&document, &document["properties"][part], SchemaOptions::default());
+            assert_eq!(compiled.is_ok(), ok, "{part}");
+        }
         // The same shapes as data, or as the names of keys, are fine.
         for good in [
             json!({"enum": [{"type": false}, {"minimum": "1"}]}), json!({"const": {"allOf": []}}), json!({"type": "object", "properties": {"type": {"type": "string"}, "allOf": {}}}),
             json!({"type": "string", "default": {"type": 5}, "examples": [{"required": 1}]}), json!({"type": "array", "items": []}),
             json!({"type": "object", "properties": {"b": false}, "allOf": [{"properties": {"b": {"type": "string"}}}]}),
-            json!({"type": "string", "x-note": {"type": false}}), json!({"$ref": "#/$defs/n", "$defs": {"n": {"properties": {"n": {"$ref": "#/$defs/n"}}}}}),
+            json!({"type": "string", "x-note": {"type": false}}), json!({"type": "null", "$defs": {"unused": {"$ref": "#/nowhere"}}}), json!({"$ref": "#/$defs/n", "$defs": {"n": {"properties": {"n": {"$ref": "#/$defs/n"}}}}}),
         ] {
             CompiledSchema::compile(&good).unwrap_or_else(|e| panic!("{good}: {e}"));
         }
@@ -1762,6 +1770,18 @@ mod tests {
         let either = json!({"type": "object", "unevaluatedProperties": false, "anyOf": [{"properties": {"a": {}}}, {"properties": {"b": {}}}]});
         let mut fsm = JsonFsm::from_schema(CompiledSchema::compile(&either).unwrap());
         assert!(fsm.advance_bytes(br#"{"a":1"#) && !fsm.can_accept_bytes(br#","b":2}"#) && fsm.can_accept_bytes(b"}"));
+    }
+
+    #[test]
+    fn many_references_to_a_large_part_are_checked_once() {
+        // `%61` is an `a`, so each of these is written differently.
+        let name = |i: usize| (0..12).map(|b| if i >> b & 1 == 1 { "%61" } else { "a" }).collect::<String>();
+        let large: Vec<Value> = (0..20_000).map(|i| json!({"const": i})).collect();
+        let refs: serde_json::Map<String, Value> = (0..4096).map(|i| (i.to_string(), json!({"$ref": format!("#/$defs/{}", name(i))}))).collect();
+        let schema = json!({"type": "null", "properties": refs, "$defs": {"aaaaaaaaaaaa": {"anyOf": large}}});
+        let start = std::time::Instant::now();
+        CompiledSchema::compile(&schema).unwrap();
+        assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
     }
 
     #[test]
