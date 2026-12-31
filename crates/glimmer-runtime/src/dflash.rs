@@ -208,6 +208,8 @@ pub struct DFlash2Drafter {
     pub swa_window: usize,
     pub ring_size: usize,
     pub max_slots: usize,
+    /// How often drafts were asked for, so that a check can tell that nothing was drafted.
+    pub calls: u64,
     pub rope_base: f32,
     pub eps: f32,
     pub mask_token_id: u32,
@@ -682,6 +684,7 @@ impl DFlash2Drafter {
             swa_window,
             ring_size,
             max_slots,
+            calls: 0,
             rope_base,
             eps,
             mask_token_id,
@@ -1296,6 +1299,7 @@ impl DFlash2Drafter {
         if offer == 0 {
             return Ok(Vec::new());
         }
+        self.calls += 1;
         ensure!(df_slot < self.max_slots, "df_slot {df_slot} >= {}", self.max_slots);
         let b = self.block_size;
 
@@ -1595,6 +1599,7 @@ impl DFlash2Drafter {
         if offer == 0 {
             return self.build_draft_tree(last_tok, 0, 0, 1, 1, 0.0, temperature, weights.hparams.logit_scale, race);
         }
+        self.calls += 1;
         ensure!(df_slot < self.max_slots, "df_slot {df_slot} >= {}", self.max_slots);
         let b = self.block_size;
 
@@ -1677,6 +1682,7 @@ impl DFlash2Drafter {
         rng_states: &mut [u64],
     ) -> Result<Vec<Vec<DraftProposal>>> {
         let n_seqs = df_slots.len();
+        self.calls += 1;
         ensure!((2..=MAX_DFLASH_SLOTS).contains(&n_seqs), "draft_block_batched expects 2..={MAX_DFLASH_SLOTS} seqs, got {n_seqs}");
         let offer_per_seq = draft_depth(n_seqs);
         let seq_len = offer_per_seq + 1;
@@ -1991,6 +1997,7 @@ impl DFlash2Drafter {
         races: &[Option<Race>],
     ) -> Result<Vec<DraftTree>> {
         let n_seqs = df_slots.len();
+        self.calls += 1;
         ensure!((2..=MAX_DFLASH_SLOTS).contains(&n_seqs), "draft_trees_batched expects 2..={MAX_DFLASH_SLOTS} seqs, got {n_seqs}");
         let offer_per_seq = draft_depth(n_seqs);
         let seq_len = offer_per_seq + 1;
@@ -2629,11 +2636,15 @@ pub fn find_suffix_continuation(
     Some((mlen, chain))
 }
 
-/// A tree of `root` and one draft that is as good as random. For checks.
-pub(crate) fn junk_draft(root: u32) -> DraftTree {
-    let node = |token, parent, depth, anc_mask, children| DraftTreeNode { token, parent, depth, anc_mask, children, score: 1.0 };
-    let mut tree = DraftTree { nodes: vec![node(root, -1, 0, 1, vec![1]), node(root, 0, 1, 3, Vec::new())], depths: [0; 16], masks: [1; 16] };
-    (tree.depths[1], tree.masks[1]) = (1, 3);
+/// A tree of `root` and `n - 1` more nodes that fill its rows. The root lists no children, so none of them can be
+/// accepted, whatever the model chooses. For checks.
+pub(crate) fn root_and_filler(root: u32, n: usize) -> DraftTree {
+    let mut tree = DraftTree { nodes: Vec::with_capacity(n), depths: [0; 16], masks: [1; 16] };
+    for j in 0..n {
+        let (parent, depth) = if j == 0 { (-1, 0) } else { (0, 1) };
+        (tree.depths[j], tree.masks[j]) = (depth as i32, 1 | 1 << j);
+        tree.nodes.push(DraftTreeNode { token: root, parent, depth, anc_mask: 1 | 1 << j, children: Vec::new(), score: 1.0 });
+    }
     tree
 }
 

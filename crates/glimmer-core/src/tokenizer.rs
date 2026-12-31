@@ -472,6 +472,13 @@ impl GlimmerTokenizer {
         self.token_bytes_pool.get(s..e)
     }
 
+    /// The normal token with exactly these bytes, the lowest one if there are several. [`Self::tree`] finds all of them.
+    pub fn token_with_bytes(&self, bytes: &[u8]) -> Option<u32> {
+        let follow = |at: &mut usize, b: u8| { *at += 1; bytes.get(*at - 1) == Some(&b) };
+        let beginnings = self.tree().accepted(&0, follow, usize::MAX)?;
+        beginnings.into_iter().filter(|&id| self.token_bytes(id) == Some(bytes)).min()
+    }
+
     /// All normal tokens by their bytes. The first call builds the tree.
     pub fn tree(&self) -> &TokenTree {
         self.tree.get_or_init(|| {
@@ -1607,6 +1614,13 @@ mod tests {
 
     fn parse_glimmer_reply(raw: &str, started_in_user: bool) -> ParsedGlimmerReply {
         parse_glimmer_reply_with_types(raw, started_in_user, None)
+    }
+
+    #[test]
+    fn a_token_is_found_by_its_bytes() {
+        let tok = GlimmerTokenizer::from_test_vocab(&[b"ab", b"a", b"abc", b"b", b"ab", b"a"]);
+        let ids = [&b"a"[..], b"ab", b"abc", b"b", b"abcd", b"c", b""].map(|b| tok.token_with_bytes(b));
+        assert_eq!(ids, [Some(1), Some(0), Some(2), Some(3), None, None, None]);
     }
 
     #[test]

@@ -14,8 +14,8 @@ pub mod zero_entropy;
 pub use abl::AblSwitch;
 pub use dflash::{draft_depth, DFlash2Drafter, DraftTree, DraftTreeNode, DFLASH_RING_SLOTS, FAST_RING_SLOT, MAX_DFLASH_SLOTS};
 pub use engine::{
-    check_cutoffs, init_rng_state, CacheCopy, CacheRows, CheckedDecision, DFlashStepOutcome, Decision, EngineOptions, Expected, FedRow,
-    GenerationStats, GlimmerEngine, JsonChannelGuard, SampleParams, SamplingGuards, TokenLogprob,
+    check_cutoffs, describe_row, init_rng_state, Apart, CacheCopy, CacheRows, CheckedDecision, DFlashStepOutcome, Decision, EngineOptions,
+    Expected, FedRow, GenerationStats, GlimmerEngine, JsonChannelGuard, Pass, SampleParams, SamplingGuards, TokenLogprob,
     ToolCallChannelGuard, TopLogprobItem, Trace,
 };
 pub use glimmer_cuda::runtime::PinnedHostBuf;

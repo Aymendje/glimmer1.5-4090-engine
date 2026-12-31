@@ -1666,6 +1666,19 @@ inline bool rt_f16_sums() {
     return choice < 0 ? on : choice != 0;
 }
 
+// Switchable short-prefill EXL3 dispatch via GLIMMER_EXL3_BM32:
+//   0 = BM=64 everywhere (v2.9.0 control)
+//   1 = BM=32 for M<=96, BM=64 for M>96 (default: fastest in the project's own A/B tests)
+//   2 = Hybrid: BM=32 for 17..32 & 65..96, BM=64+ks2 for 33..64 (measured 3.3 ms slower than 1)
+//   3 = BM=32 for 17..32, BM=64+tail-split for M>=33
+inline int rt_bm32_mode() {
+    static const int mode = [] {
+        const char* env = std::getenv("GLIMMER_EXL3_BM32");
+        return env == nullptr || env[0] == '\0' ? 1 : std::atoi(env);
+    }();
+    return mode;
+}
+
 template <int K2>
 int run_exl3_k2(
     cudaStream_t s, cublasHandle_t cublas,
@@ -1712,20 +1725,7 @@ int run_exl3_k2(
         int i8_epi = (epilogue_mode >= 3) ? (epilogue_mode - 2) : epilogue_mode;
         rt_exl3_postrot_i32_kernel<<<dim3(n_blks4, M), 128, 0, s>>>(ws_Ci32, ws_sx, svh, aux, Y, M, N, i8_epi);
     } else {
-        // v2.10.0: Switchable short-prefill EXL3 dispatch via GLIMMER_EXL3_BM32:
-        //   0 = BM=64 everywhere (v2.9.0 control)
-        //   1 = BM=32 for M<=96, BM=64 for M>96 (default: fastest in the project's own A/B tests)
-        //   2 = Hybrid: BM=32 for 17..32 & 65..96, BM=64+ks2 for 33..64 (measured 3.3 ms slower than 1)
-        //   3 = BM=32 for 17..32, BM=64+tail-split for M>=33
-        static int bm32_mode = -1;
-        if (bm32_mode < 0) {
-            const char* env = std::getenv("GLIMMER_EXL3_BM32");
-            if (env == nullptr || env[0] == '\0') {
-                bm32_mode = 1;
-            } else {
-                bm32_mode = std::atoi(env);
-            }
-        }
+        int bm32_mode = rt_bm32_mode();
         if (!skip_prerot) {
             rt_exl3_prerot_kernel<<<dim3(k_blks4, M), 128, 0, s>>>(X, suh, ws_Xr, M, K);
         }
@@ -1787,6 +1787,13 @@ int glimmer_rt_same_rows() {
         return env != nullptr && std::strcmp(env, "1") == 0;
     }();
     return on;
+}
+
+// The settings that change how the model's sums are rounded, and with them its cache. 0 if all are the usual ones.
+unsigned glimmer_rt_arithmetic() {
+    int bm32 = rt_bm32_mode();
+    unsigned short_prompts = bm32 == 1 ? 0 : bm32 == 2 || bm32 == 3 ? bm32 : 1; // everything else means BM=64
+    return (glimmer_rt_same_rows() ? 1u : 0u) | (rt_f16_sums() ? 0u : 2u) | short_prompts << 2;
 }
 
 // For checks: 1 or 0 turns FP16 sums on or off, -1 goes back to GLIMMER_FP16_SUMS.

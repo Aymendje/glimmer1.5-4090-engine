@@ -3,16 +3,24 @@
 use super::{decisions::{parting, Scored}, first_difference, user_message, Args};
 use anyhow::{ensure, Context, Result};
 use glimmer_core::tokenizer::{EOS_ID, EOT_ID};
-use glimmer_runtime::{init_rng_state, zero_entropy, CacheCopy, Expected, GlimmerEngine, PagedKvPool, SampleParams, MAX_DFLASH_SLOTS, PAGE_SIZE};
-use std::collections::HashMap;
+use glimmer_runtime::{
+    describe_row, init_rng_state, zero_entropy, Apart, CacheCopy, Expected, GlimmerEngine, PagedKvPool, Pass, SampleParams,
+    MAX_DFLASH_SLOTS, PAGE_SIZE,
+};
+use std::collections::{BTreeMap, HashMap};
 use std::time::Instant;
 
 struct Row {
     history: Vec<u32>,
     table: Vec<i32>,
     output: Vec<u32>,
-    /// The best scores for each token, if they were asked for.
+    /// The best scores for each token and a hash of all of them, if they were asked for.
     best: Vec<Vec<(u32, f64)>>,
+    bits: Vec<u64>,
+    /// What the tokens after the first one went through, if drafts were checked.
+    passes: Vec<Pass>,
+    /// The first token of a control that did not go through what it should have.
+    unlike: Option<usize>,
     params: SampleParams,
     rng: u64,
 }
@@ -91,11 +99,24 @@ struct Run {
     pieces: Vec<Vec<usize>>,
     /// The cache right after reading, of the replies that were asked for.
     caches: Vec<CacheCopy>,
+    /// Or where it parts from the one of another run.
+    apart: Vec<Option<Apart>>,
+    /// For every reply, what its tokens after the first one went through, and where a control went another way.
+    passes: Vec<Vec<Pass>>,
+    unlike: Vec<Option<usize>>,
+}
+
+/// What to do with the caches right after reading. A copy has 100 MB and more, so only one side is ever kept.
+enum Caches<'a> {
+    Ignore,
+    Keep(&'a [usize]),
+    /// Compare them with those that another run kept.
+    Against(&'a [usize], &'a mut [CacheCopy]),
 }
 
 /// How to write the replies.
 #[derive(Clone, Copy, PartialEq)]
-enum Mode {
+enum Mode<'a> {
     /// One token at a time, without CUDA graphs and with a private copy of every short prompt.
     Plain,
     /// The same, but prompts share their beginning as in production.
@@ -106,20 +127,21 @@ enum Mode {
     Production,
     /// The same without the drafts.
     NoDrafts,
-    /// As in production, through the kernels that check drafts, but nothing is drafted. If drafting is exact, this
-    /// gives the same replies. What is left is how the plain kernels round.
-    SamePass,
+    /// Nothing is drafted, but every token goes through the kernels and the number of rows that production had for it,
+    /// which are listed here. One reply at a time, because the replies of production don't advance together.
+    SamePasses(&'a [Vec<Pass>]),
 }
 
 /// With `scores`, also check every choice and keep the best scores behind it. That takes longer.
 fn execute(e: &mut GlimmerEngine, args: &Args, prompts: &[Vec<u32>], sample: SampleParams,
-           mode: Mode, scores: bool, caches_of: &[usize]) -> Result<Run> {
+           mode: Mode, scores: bool, caches: Caches) -> Result<Run> {
     e.trace_decisions(scores);
     let b = prompts.len();
     let reference = matches!(mode, Mode::Plain | Mode::PlainShared | Mode::PlainPieces);
     let taps = !reference && !args.no_dflash && b <= MAX_DFLASH_SLOTS;
-    let draft = taps && matches!(mode, Mode::Production | Mode::SamePass);
-    e.draft_nothing = mode == Mode::SamePass;
+    let draft = taps && mode == Mode::Production;
+    let calls = |e: &GlimmerEngine| e.dflash.as_ref().map_or(0, |d| d.calls);
+    let calls_before = calls(e);
     e.opts.use_cuda_graphs = !reference && !args.no_cuda_graph;
     e.set_decode_experiments(!reference);
     let mut pool = PagedKvPool::new(e.kv.max_ctx, b);
@@ -167,10 +189,21 @@ fn execute(e: &mut GlimmerEngine, args: &Args, prompts: &[Vec<u32>], sample: Sam
         let mut rng = init_rng_state(params.seed);
         let (first, _) = e.sample_from_prefill_logits(&params, &mut rng, &empty, None, None)?;
         // The scores that the first token was chosen from are gone after the next prompt.
-        let best = if scores { best_scores(e.last_scores()?) } else { Vec::new() };
-        rows.push(Row { history: prompt.clone(), table, output: vec![first], best: vec![best], params, rng });
+        let (best, bits) = if scores { describe_row(e.last_scores()?)? } else { Default::default() };
+        rows.push(Row { history: prompt.clone(), table, output: vec![first], best: vec![best], bits: vec![bits], passes: Vec::new(), unlike: None, params, rng });
     }
-    let caches = caches_of.iter().map(|&i| e.copy_cache(i, &rows[i].table)).collect::<Result<Vec<_>>>()?;
+    let (mut kept, mut apart) = (Vec::new(), Vec::new());
+    match caches {
+        Caches::Ignore => (),
+        Caches::Keep(slots) => for &i in slots { kept.push(e.copy_cache(i, &rows[i].table)?); },
+        Caches::Against(slots, others) => {
+            ensure!(slots.len() == others.len(), "caches of other replies");
+            let window = e.weights.hparams.swa_window;
+            for (&i, other) in slots.iter().zip(others) {
+                apart.push(other.apart(&mut e.copy_cache(i, &rows[i].table)?, prompts[i].len(), window)?);
+            }
+        }
+    }
     e.stream.sync()?;
     let prefill_ms = start.elapsed().as_secs_f64() * 1000.0;
     let start = Instant::now();
@@ -179,105 +212,96 @@ fn execute(e: &mut GlimmerEngine, args: &Args, prompts: &[Vec<u32>], sample: Sam
         let mut slots: Vec<usize> = (0..b).filter(|&i| rows[i].live()).collect();
         if slots.is_empty() { break; }
         if args.paged_parity && !reference && steps % 2 == 1 { slots.reverse(); }
-        steps += 1;
-        let n = slots.len();
-        let mut offers = Vec::new();
-        for &i in &slots {
-            let row = &mut rows[i];
-            let room = row.params.max_tokens - row.output.len();
-            let offer = if draft { (room - 1).min(15) } else { 0 };
-            offers.push(offer);
-            pool.ensure_pages(&mut row.table, row.history.len() + 1 + offer)?;
-            row.params.ze_position = sample.after(row.output.len()).ze_position;
-        }
-        let tables: Vec<_> = slots.iter().map(|&i| rows[i].table.as_slice()).collect();
-        let positions: Vec<_> = slots.iter().map(|&i| rows[i].history.len()).collect();
-        let inputs: Vec<_> = slots.iter().map(|&i| *rows[i].output.last().unwrap()).collect();
-        let params: Vec<_> = slots.iter().map(|&i| rows[i].params).collect();
-        let mut rng: Vec<_> = slots.iter().map(|&i| rows[i].rng).collect();
-        let counts = vec![&empty; n];
-        let outputs: Vec<Vec<u32>> = if draft {
-            let outcomes = if n == 1 {
-                let i = slots[0];
-                vec![e.dflash_step_paged(i, i, tables[0], positions[0], inputs[0], offers[0],
-                    &rows[i].history, &params[0], &mut rng[0], &empty, None, None, false)?]
-            } else {
-                e.dflash_batched_step_paged(&slots, &slots, &tables, &positions, &inputs, &offers,
-                    &params, &mut rng, &counts, &vec![None; n], &vec![None; n], false)?
+        let groups: Vec<Vec<usize>> = if let Mode::SamePasses(_) = mode { slots.into_iter().map(|i| vec![i]).collect() } else { vec![slots] };
+        for slots in groups {
+            steps += 1;
+            let n = slots.len();
+            let mut offers = Vec::new();
+            // What a control has to repeat. After the end of production's reply, its last pass stands in.
+            let like = match mode {
+                Mode::SamePasses(all) => {
+                    let (passes, at) = (&all[slots[0]], rows[slots[0]].output.len());
+                    Some(*passes.get(at - 1).or(passes.last()).context("production has no pass to repeat")?)
+                }
+                _ => None,
             };
-            outcomes.into_iter().map(|o| {
-                verify_ms += o.verify_ms;
-                verify_rows += o.n_written_kv;
-                o.emitted_tokens
-            }).collect()
-        } else {
-            let ints = |v: &[usize]| v.iter().map(|&x| x as i32).collect::<Vec<_>>();
-            e.decode_batched_paged(&ints(&slots), &ints(&positions), &tables, &inputs, &params,
-                &mut rng, &counts, &vec![None; n], &vec![None; n], false, None)?
-                .into_iter().map(|(id, _)| vec![id]).collect()
-        };
-        if scores {
-            let trace = e.take_trace();
-            let tokens = slots.iter().zip(&outputs).zip(&params)
-                .flat_map(|((&i, output), p)| output.iter().enumerate().map(move |(depth, &token)| (i, token, p.after(depth))));
-            let (mut expected, mut places) = (Vec::new(), Vec::new());
-            for ((i, token, params), decision) in tokens.zip(&trace.decisions) {
-                ensure!(decision.token == token, "the recorded choices are out of order");
-                expected.push(Expected { decision, guards: None, params });
-                places.push(i);
+            for &i in &slots {
+                let row = &mut rows[i];
+                let room = row.params.max_tokens - row.output.len();
+                let offer = if draft { (room - 1).min(15) } else { 0 };
+                offers.push(offer);
+                let filler = like.map_or(0, |p| p.own - 1).min(e.kv.max_ctx - row.history.len() - 1);
+                pool.ensure_pages(&mut row.table, row.history.len() + 1 + offer + filler)?;
+                row.params.ze_position = sample.after(row.output.len()).ze_position;
             }
-            ensure!(expected.len() == outputs.iter().map(Vec::len).sum::<usize>(), "a token without a recorded choice");
-            for (i, c) in places.into_iter().zip(e.check_decisions(&expected)?) {
-                if let Some(problem) = c.problem { anyhow::bail!("slot {i}, output {}: {problem}", rows[i].best.len()); }
-                rows[i].best.push(c.best);
+            let tables: Vec<_> = slots.iter().map(|&i| rows[i].table.as_slice()).collect();
+            let positions: Vec<_> = slots.iter().map(|&i| rows[i].history.len()).collect();
+            let inputs: Vec<_> = slots.iter().map(|&i| *rows[i].output.last().unwrap()).collect();
+            let params: Vec<_> = slots.iter().map(|&i| rows[i].params).collect();
+            let mut rng: Vec<_> = slots.iter().map(|&i| rows[i].rng).collect();
+            let counts = vec![&empty; n];
+            let mut passes: Vec<Option<Pass>> = vec![None; n];
+            let outputs: Vec<Vec<u32>> = if let Some(like) = like {
+                let (token, pass) = e.undrafted_step(slots[0], tables[0], positions[0], inputs[0], like, &params[0], &mut rng[0])?;
+                passes[0] = Some(pass);
+                vec![vec![token]]
+            } else if draft {
+                let outcomes = if n == 1 {
+                    let i = slots[0];
+                    vec![e.dflash_step_paged(i, i, tables[0], positions[0], inputs[0], offers[0],
+                        &rows[i].history, &params[0], &mut rng[0], &empty, None, None, false)?]
+                } else {
+                    e.dflash_batched_step_paged(&slots, &slots, &tables, &positions, &inputs, &offers,
+                        &params, &mut rng, &counts, &vec![None; n], &vec![None; n], false)?
+                };
+                outcomes.into_iter().zip(&mut passes).map(|(o, pass)| {
+                    verify_ms += o.verify_ms;
+                    verify_rows += o.n_written_kv;
+                    *pass = Some(o.pass);
+                    o.emitted_tokens
+                }).collect()
+            } else {
+                let ints = |v: &[usize]| v.iter().map(|&x| x as i32).collect::<Vec<_>>();
+                e.decode_batched_paged(&ints(&slots), &ints(&positions), &tables, &inputs, &params,
+                    &mut rng, &counts, &vec![None; n], &vec![None; n], false, None)?
+                    .into_iter().map(|(id, _)| vec![id]).collect()
+            };
+            if scores {
+                let trace = e.take_trace();
+                let tokens = slots.iter().zip(&outputs).zip(&params)
+                    .flat_map(|((&i, output), p)| output.iter().enumerate().map(move |(depth, &token)| (i, token, p.after(depth))));
+                let (mut expected, mut places) = (Vec::new(), Vec::new());
+                for ((i, token, params), decision) in tokens.zip(&trace.decisions) {
+                    ensure!(decision.token == token, "the recorded choices are out of order");
+                    expected.push(Expected { decision, guards: None, params });
+                    places.push(i);
+                }
+                ensure!(expected.len() == outputs.iter().map(Vec::len).sum::<usize>(), "a token without a recorded choice");
+                for (i, c) in places.into_iter().zip(e.check_decisions(&expected)?) {
+                    if let Some(problem) = c.problem { anyhow::bail!("slot {i}, output {}: {problem}", rows[i].best.len()); }
+                    rows[i].best.push(c.best);
+                    rows[i].bits.push(c.bits);
+                }
             }
-        }
-        for ((i, state), output) in slots.into_iter().zip(rng).zip(outputs) {
-            ensure!(!output.is_empty(), "empty decode step");
-            rows[i].rng = state;
-            rows[i].emit(output);
+            for (((i, state), output), pass) in slots.into_iter().zip(rng).zip(outputs).zip(passes) {
+                ensure!(!output.is_empty(), "empty decode step");
+                let row = &mut rows[i];
+                if like != pass && like.is_some() { row.unlike.get_or_insert(row.output.len()); }
+                row.rng = state;
+                row.emit(output);
+                // Every token of a step went through the same pass.
+                if let Some(pass) = pass { row.passes.resize(row.output.len() - 1, pass); }
+            }
         }
     }
     e.stream.sync()?;
     let decode_ms = start.elapsed().as_secs_f64() * 1000.0;
     e.trace_decisions(false);
-    e.draft_nothing = false;
-    Ok(Run { outputs: rows.into_iter().map(|r| Scored { tokens: r.output, best: r.best }).collect(),
-        prefix: if share { prefix } else { 0 }, prefill_ms, decode_ms, steps, verify_ms, verify_rows, pieces: all_pieces, caches })
-}
-
-/// The 64 best scores of a row, best first.
-fn best_scores(row: &[f32]) -> Vec<(u32, f64)> {
-    let mut ids: Vec<u32> = (0..row.len() as u32).collect();
-    let order = |&a: &u32, &b: &u32| row[b as usize].total_cmp(&row[a as usize]).then(a.cmp(&b));
-    if ids.len() > 64 {
-        ids.select_nth_unstable_by(64, order);
-        ids.truncate(64);
-    }
-    ids.sort_unstable_by(order);
-    ids.into_iter().map(|id| (id, f64::from(row[id as usize]))).collect()
-}
-
-/// Where two caches part after reading the same prompt: the first position, its first layer, how far that one is
-/// off, and how many of the positions differ. Only positions that the rings still hold are compared.
-struct Apart { position: usize, layer: usize, gap: f64, positions: usize, of: usize }
-
-fn caches_apart(a: &mut CacheCopy, b: &mut CacheCopy, len: usize) -> Option<Apart> {
-    let from = len.saturating_sub(2048);
-    let mut found: Option<Apart> = None;
-    for at in from..len {
-        let (x, y) = (a.rows(at..at + 1).remove(0), b.rows(at..at + 1).remove(0));
-        // The rows list the sliding-window layers first, and every fourth layer is of the other kind.
-        let sliding = x.len() * 3 / 4;
-        let layer = |k: usize| if k < sliding { k + k / 3 } else { (k - sliding) * 4 + 3 };
-        let differs = |k: &usize| x[*k].iter().zip(&y[*k]).any(|(p, q)| p.to_bits() != q.to_bits());
-        let Some(k) = (0..x.len()).filter(differs).min_by_key(|&k| layer(k)) else { continue };
-        if let Some(f) = &mut found { f.positions += 1; continue; }
-        let sum = |f: &dyn Fn(f64, f64) -> f64| x[k].iter().zip(&y[k]).map(|(&p, &q)| f(f64::from(p), f64::from(q))).sum::<f64>();
-        let gap = (sum(&|p, q| (p - q).powi(2)) / sum(&|p, _| p * p)).sqrt();
-        found = Some(Apart { position: at, layer: layer(k), gap, positions: 1, of: len - from });
-    }
-    found
+    ensure!(draft || calls(e) == calls_before, "a run without drafts asked for some");
+    let (passes, unlike) = rows.iter_mut().map(|r| (std::mem::take(&mut r.passes), r.unlike)).unzip();
+    Ok(Run { outputs: rows.into_iter().map(|r| Scored { tokens: r.output, best: r.best, bits: r.bits }).collect(),
+        prefix: if share { prefix } else { 0 }, prefill_ms, decode_ms, steps, verify_ms, verify_rows, pieces: all_pieces,
+        caches: kept, apart, passes, unlike })
 }
 
 /// The length of the piece that `position` was read in.
@@ -286,34 +310,99 @@ fn piece_of(pieces: &[usize], position: usize) -> Option<usize> {
     pieces.iter().copied().find(|n| { end += n; position < end })
 }
 
-/// What makes a reply differ from the plain one. `None` for a run that wasn't needed.
-struct Tried<'a> { plain: &'a Scored, candidate: &'a Scored, undrafted: &'a Scored, pieces: Option<&'a Scored>, shared: Option<&'a Scored> }
+/// What a control wrote, next to the two replies that differ. Only an observation: that a control writes the same as one
+/// of them doesn't prove that nothing else is behind the difference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Seen {
+    Candidate,
+    Plain,
+    Third,
+    /// The control can't tell, and why.
+    Unclear(&'static str),
+    /// There is no such control here, and why.
+    NotRun(&'static str),
+}
 
-impl Tried<'_> {
-    /// Each run has one thing more in common with the candidate than the one before.
-    fn cause(&self) -> &'static str {
-        let same = |a: &Scored, b: &Scored| a.tokens == b.tokens;
-        if let (Some(p), Some(s)) = (self.pieces, self.shared) {
-            if !same(p, s) { return "restoring the shared beginning"; }
-            if same(p, self.candidate) && !same(p, self.plain) { return "the pieces in which the prompt is read"; }
-        }
-        let read_alike = self.shared.unwrap_or(self.plain);
-        match (same(self.undrafted, read_alike), same(self.undrafted, self.candidate)) {
-            (true, false) if same(read_alike, self.plain) => "drafts",
-            (true, false) => "the pieces in which the prompt is read, and drafts",
-            (false, true) => "graphs, or how the replies are packed",
-            _ => "more than one thing",
+impl std::fmt::Display for Seen {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            Seen::Candidate => write!(f, "the same reply as the candidate"),
+            Seen::Plain => write!(f, "the same reply as plain"),
+            Seen::Third => write!(f, "a third reply"),
+            Seen::Unclear(why) => write!(f, "inconclusive, {why}"),
+            Seen::NotRun(why) => write!(f, "not run, {why}"),
         }
     }
 }
 
-/// Which of the two compared replies another run wrote as well.
-fn same_as(plain: &Scored, candidate: &Scored, other: &Scored) -> &'static str {
-    match (other.tokens == plain.tokens, other.tokens == candidate.tokens) {
-        (true, true) => "the same reply as both",
-        (true, false) => "the same reply as plain",
-        (false, true) => "the same reply as the candidate",
-        (false, false) => "a third reply",
+/// How many tokens went through which kernels, and with how many rows.
+fn kernels(passes: &[Vec<Pass>]) -> String {
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for p in passes.iter().flatten() {
+        let name = format!("{} {} {} of {} rows {}", if p.solo { "solo" } else { "packed" }, if p.tree { "tree" } else { "chain" },
+            p.own, p.launched, if p.graph { "in a graph" } else { "without a graph" });
+        *counts.entry(name).or_default() += 1;
+    }
+    if counts.is_empty() { return "no drafts were checked".into(); }
+    counts.iter().map(|(name, n)| format!("{n} tokens {name}")).collect::<Vec<_>>().join(", ")
+}
+
+/// The names of the controls, in the order of the summary.
+const UNDRAFTED: &str = "Candidate without drafts";
+const SAME_PASSES: &str = "Nothing drafted, but through the same kernels with as many rows";
+const SHARED: &str = "Plain with the same shared beginning";
+const PIECES: &str = "Plain, nothing shared, but read in the same pieces";
+
+/// A reply that differs: both runs as they were first, and as they were when repeated with all scores.
+struct Split<'a> { at: usize, plain: [&'a Scored; 2], candidate: [&'a Scored; 2] }
+
+impl Split<'_> {
+    /// The two tokens where the replies parted at first. Never those of the repetition.
+    fn tokens(&self) -> [Option<u32>; 2] {
+        [self.plain[0], self.candidate[0]].map(|r| r.tokens.get(self.at).copied())
+    }
+
+    /// Where each run wrote something else when it was repeated.
+    fn unstable(&self) -> [Option<usize>; 2] {
+        [self.plain, self.candidate].map(|[first, again]| first_difference(&first.tokens, &again.tokens))
+    }
+
+    /// The scores of the two tokens in both runs. None if a repetition had another text before them.
+    fn scores(&self) -> [Option<[Option<f64>; 2]>; 2] {
+        let tokens = self.tokens();
+        let of = |[_, again]: [&Scored; 2], unstable: Option<usize>| {
+            if unstable.is_some_and(|n| n <= self.at) { return None; }
+            Some(tokens.map(|t| again.best.get(self.at)?.iter().find(|x| Some(x.0) == t).map(|x| x.1)))
+        };
+        let [p, c] = self.unstable();
+        [of(self.plain, p), of(self.candidate, c)]
+    }
+
+    fn leads(&self) -> std::result::Result<[f64; 2], &'static str> { leads_at(self.at, self.plain, self.candidate) }
+
+    /// Which reply a control repeats. `unlike` is its first token that did not go through what it should have.
+    fn seen(&self, control: &Scored, unlike: Option<usize>) -> Seen {
+        if self.unstable() != [None; 2] { return Seen::Unclear("plain or the candidate wrote something else when it ran again"); }
+        let from_candidate = first_difference(&self.candidate[0].tokens, &control.tokens);
+        if unlike.is_some_and(|u| from_candidate.is_none_or(|at| u <= at)) { return Seen::Unclear("the same kernels and rows were not possible"); }
+        match from_candidate {
+            None => Seen::Candidate,
+            Some(_) if control.tokens == self.plain[0].tokens => Seen::Plain,
+            Some(_) => Seen::Third,
+        }
+    }
+
+    fn json(&self) -> serde_json::Value {
+        let leads = self.leads();
+        let [plain_scores, candidate_scores] = self.scores();
+        let [plain_unstable, candidate_unstable] = self.unstable();
+        serde_json::json!({
+            "output": self.at, "tokens": self.tokens(), "plain_reply": self.plain[0].tokens, "candidate_reply": self.candidate[0].tokens,
+            "plain_scores": plain_scores, "candidate_scores": candidate_scores,
+            "leads": leads.ok(), "no_leads_because": leads.err(),
+            "repeated": plain_unstable.is_none() && candidate_unstable.is_none(),
+            "plain_changed_at": plain_unstable, "candidate_changed_at": candidate_unstable,
+        })
     }
 }
 
@@ -336,40 +425,77 @@ fn leads(plain: &Scored, candidate: &Scored) -> Option<[f64; 2]> {
 #[derive(Default)]
 struct Parity {
     cases: usize,
-    replies: usize,
-    different: usize,
+    /// Greedy and sampled replies, never added up: they answer different questions.
+    replies: [usize; 2],
+    different: [usize; 2],
     /// The cases with a difference, and in how many of their replies.
     failed: Vec<String>,
     /// The largest lead of a greedy token that the other run did not choose, and where.
     clearest: Option<(f64, String)>,
-    /// Replies that came out differently when the same run was repeated to get its scores.
+    /// Runs of a reply that came out differently when they were repeated to get their scores.
     changed: usize,
-    /// What made replies differ, and how often.
-    causes: std::collections::BTreeMap<&'static str, usize>,
-    /// Replies that differ from the same kernels without drafts.
-    drafts_changed: usize,
-    /// Replies that were not the same after restoring a beginning as after reading it in the same pieces.
+    /// What the controls wrote for the replies that differ.
+    controls: BTreeMap<(&'static str, Seen), usize>,
+    /// How many beginnings were both restored and read, how many of them were not the same afterwards, and how many
+    /// replies had none. With `--paged-controls` of all replies, and else of those that differ.
+    restored: usize,
     restored_differently: usize,
-    /// Replies where plain and candidate agree, but the candidate without drafts does not (`--paged-controls`).
-    control_only: usize,
+    nothing_restored: usize,
+    /// Replies where plain and candidate agree, but a control does not (`--paged-controls`).
+    control_only: BTreeMap<&'static str, usize>,
 }
 
 impl Parity {
     /// Compares one case. After a difference it runs again with all scores, and with one thing changed at a time.
     fn case(&mut self, e: &mut GlimmerEngine, args: &Args, prompts: &[Vec<u32>], sample: SampleParams) -> Result<()> {
-        let mut run = |mode, scores, caches: &[usize]| execute(e, args, prompts, sample, mode, scores, caches);
+        let mut run = |mode, scores, caches: Caches| execute(e, args, prompts, sample, mode, scores, caches);
         let name = format!("B={} prompt={} T={}", prompts.len(), prompts[0].len(), sample.temperature);
-        let (plain, test) = (run(Mode::Plain, false, &[])?, run(Mode::Production, false, &[])?);
+        let (plain, test) = (run(Mode::Plain, false, Caches::Ignore)?, run(Mode::Production, false, Caches::Ignore)?);
         ensure!(prompts.len() > MAX_DFLASH_SLOTS || test.verify_rows > 0, "all rows stopped before verification");
         let apart = differences(&plain.outputs, &test.outputs)?;
-        self.note(&name, prompts.len(), apart.len());
+        self.note(&name, sample.temperature > 0.0, prompts.len(), apart.len());
         let graphs = if args.no_cuda_graph { "without graphs" } else { "with graphs" };
+        let checked = test.verify_rows > 0;
+        // What it wrote is all that counts, so it needs no scores.
+        let same_passes = if checked && (args.paged_controls || !apart.is_empty()) {
+            Some(run(Mode::SamePasses(&test.passes), false, Caches::Ignore)?)
+        } else { None };
         if args.paged_controls {
-            let undrafted = run(Mode::NoDrafts, false, &[])?.outputs;
-            for (i, at) in differences(&plain.outputs, &undrafted)? {
-                if apart.iter().any(|a| a.0 == i) { continue; }
-                println!("CONTROL {name} slot={i}: only the candidate without drafts ({graphs}) differs, from token {at}");
-                self.control_only += 1;
+            println!("KERNELS {name}: {}", kernels(&test.passes));
+            let undrafted = run(Mode::NoDrafts, false, Caches::Ignore)?;
+            for (control, run) in [(UNDRAFTED, Some(&undrafted)), (SAME_PASSES, same_passes.as_ref())] {
+                let Some(run) = run else { continue };
+                for i in (0..prompts.len()).filter(|i| apart.iter().all(|a| a.0 != *i)) {
+                    if let Some(at) = run.unlike[i] { println!("CONTROL {name} slot={i}: {control}, but not from token {at} on"); }
+                    if let Some(at) = first_difference(&plain.outputs[i].tokens, &run.outputs[i].tokens) {
+                        println!("CONTROL {name} slot={i}: only this one differs, from token {at}: {control} ({graphs})");
+                        *self.control_only.entry(control).or_default() += 1;
+                    }
+                }
+            }
+        }
+        // Which beginnings to restore and to read, and compare: with `--paged-controls` all, and else of what differs.
+        let slots: Vec<usize> = apart.iter().map(|a| a.0).collect();
+        let restores: Vec<usize> = if args.paged_controls { (0..prompts.len()).collect() } else { slots.clone() };
+        let read = if test.prefix > 0 && !restores.is_empty() {
+            let mut shared = run(Mode::PlainShared, true, Caches::Keep(&restores))?;
+            let pieced = run(Mode::PlainPieces, true, Caches::Against(&restores, &mut shared.caches))?;
+            shared.caches.clear();
+            ensure!(shared.prefix == test.prefix && pieced.prefix == 0 && shared.pieces == test.pieces && pieced.pieces == test.pieces, "a control was read in another way");
+            Some((shared, pieced))
+        } else { None };
+        let mut exact = vec![None; prompts.len()];
+        for (k, &i) in restores.iter().enumerate() {
+            exact[i] = read.as_ref().map(|(shared, pieced)| {
+                let scored = |r: &Scored| r.bits.len() == r.tokens.len();
+                pieced.apart[k].is_none() && scored(&pieced.outputs[i]) && pieced.outputs[i] == shared.outputs[i]
+            });
+            match exact[i] {
+                None => self.nothing_restored += 1,
+                Some(same) => {
+                    self.restored += 1;
+                    if !same { self.restored_differently += 1; println!("  slot={i}: RESTORING THE BEGINNING CHANGED THE CACHE, THE REPLY OR ITS SCORES"); }
+                }
             }
         }
         if apart.is_empty() {
@@ -379,33 +505,23 @@ impl Parity {
         println!("DIFFERENT {name}: {} of {} replies. Shared beginning: plain {}, candidate {} tokens, {graphs}",
             apart.len(), prompts.len(), plain.prefix, test.prefix);
         // The choices are checked on the way.
-        let slots: Vec<usize> = apart.iter().map(|a| a.0).collect();
-        let (mut plain_again, mut test_again) = (run(Mode::Plain, true, &slots)?, run(Mode::Production, true, &slots)?);
-        let (scored, again) = (std::mem::take(&mut plain_again.outputs), std::mem::take(&mut test_again.outputs));
-        for (run, first, second) in [("plain", &plain.outputs, &scored), ("candidate", &test.outputs, &again)] {
+        let mut plain_again = run(Mode::Plain, true, Caches::Keep(&slots))?;
+        let test_again = run(Mode::Production, true, Caches::Against(&slots, &mut plain_again.caches))?;
+        plain_again.caches.clear();
+        for (run, first, second) in [("plain", &plain.outputs, &plain_again.outputs), ("candidate", &test.outputs, &test_again.outputs)] {
             for (i, at) in differences(first, second)? {
                 println!("  slot={i}: {run} wrote something else from token {at} when it ran again");
                 self.changed += 1;
             }
         }
-        let undrafted = run(Mode::NoDrafts, true, &[])?.outputs;
-        // Only if drafts were checked at all.
-        let same_pass = if test.verify_rows > 0 { Some(run(Mode::SamePass, true, &[])?.outputs) } else { None };
-        let (mut shared, mut pieced) = (None, None);
-        if plain.prefix != test.prefix {
-            shared = Some(run(Mode::PlainShared, true, &slots)?);
-            pieced = Some(run(Mode::PlainPieces, true, &slots)?);
-        }
-        if let (Some(s), Some(p)) = (&shared, &pieced) {
-            ensure!(s.prefix == test.prefix && p.prefix == 0 && s.pieces == test.pieces && p.pieces == test.pieces, "a control was read in another way");
-        }
+        let undrafted = run(Mode::NoDrafts, true, Caches::Ignore)?.outputs;
         for (k, (i, at)) in apart.into_iter().enumerate() {
-            let (p, c) = (&scored[i], &again[i]);
-            println!("  slot={i} token={at} plain={:?} candidate={:?}", plain.outputs[i].tokens.get(at), test.outputs[i].tokens.get(at));
-            println!("    Once more: {}", parting(p, c, ["plain", "candidate"], Some(("Candidate without drafts", &undrafted[i])))
+            let split = Split { at, plain: [&plain.outputs[i], &plain_again.outputs[i]], candidate: [&test.outputs[i], &test_again.outputs[i]] };
+            println!("  slot={i} token={at} plain={:?} candidate={:?}", split.tokens()[0], split.tokens()[1]);
+            println!("    Once more: {}", parting(split.plain[1], split.candidate[1], ["plain", "candidate"], Some((UNDRAFTED, &undrafted[i])))
                 .as_deref().unwrap_or("no difference"));
             if sample.temperature == 0.0 {
-                match leads_at(at, [&plain.outputs[i], p], [&test.outputs[i], c]) {
+                match split.leads() {
                     Ok(found) => {
                         println!("    Leads: plain {:.3}, candidate {:.3}", found[0], found[1]);
                         self.lead(found, &format!("{name} slot={i}"));
@@ -413,45 +529,54 @@ impl Parity {
                     Err(why) => println!("    Leads: unavailable, {why}"),
                 }
             }
-            println!("    Candidate without drafts: {}", same_as(p, c, &undrafted[i]));
-            if let Some(same) = &same_pass {
-                println!("    Nothing drafted, but through the kernels that check drafts: {}", same_as(p, c, &same[i]));
-                if same[i].tokens != c.tokens { self.drafts_changed += 1; }
+            let same_pieces = |r: &(Run, Run)| (split.seen(&r.0.outputs[i], None), split.seen(&r.1.outputs[i], None));
+            let nothing = Seen::NotRun("no beginning was shared");
+            let (shared, pieces) = read.as_ref().map_or((nothing, nothing), same_pieces);
+            let controls = [
+                (UNDRAFTED, split.seen(&undrafted[i], None)),
+                (SAME_PASSES, match &same_passes {
+                    Some(_) if test.passes[i].is_empty() => Seen::NotRun("the reply ended with its first token"),
+                    Some(r) => split.seen(&r.outputs[i], r.unlike[i]),
+                    None => Seen::NotRun("no drafts were checked"),
+                }),
+                (SHARED, shared),
+                (PIECES, pieces),
+            ];
+            for (control, seen) in controls {
+                println!("    {control}: {seen}");
+                *self.controls.entry((control, seen)).or_default() += 1;
             }
-            if let (Some(s), Some(w)) = (&mut shared, &mut pieced) {
-                println!("    Plain with the same shared beginning: {}", same_as(p, c, &s.outputs[i]));
-                println!("    Plain, nothing shared, but read in the same pieces: {}", same_as(p, c, &w.outputs[i]));
-                let exact = w.outputs[i] == s.outputs[i] && caches_apart(&mut w.caches[k], &mut s.caches[k], prompts[i].len()).is_none();
-                println!("    Restoring the beginning instead of reading it: {}", if exact { "the same cache, scores and reply, to the last bit" } else { "NOT THE SAME" });
-                if !exact { self.restored_differently += 1; }
-            }
+            println!("    Restoring the beginning instead of reading it: {}", match exact[i] {
+                None => "not compared, no beginning was shared",
+                Some(true) => "the same cache, reply and scores, to the last bit",
+                Some(false) => "NOT THE SAME",
+            });
             let (was, now) = (&plain_again.pieces[i], &test_again.pieces[i]);
-            println!("    Read in pieces of {was:?}, candidate {now:?}. {}", match caches_apart(&mut plain_again.caches[k], &mut test_again.caches[k], prompts[i].len()) {
+            println!("    Read in pieces of {was:?}, candidate {now:?}. {}", match &test_again.apart[k] {
                 None => "The caches are the same after that".to_string(),
-                Some(d) => format!("The caches part at position {}, which was in a piece of {} and of {} tokens, from layer {} on, by {:.1e} of its size. {} of the last {} positions differ",
+                Some(d) => format!("The caches part at position {}, which was in a piece of {} and of {} tokens, from layer {} on, by {:.1e} of its size. {} of {} positions differ",
                     d.position, piece_of(was, d.position).unwrap_or(0), piece_of(now, d.position).unwrap_or(0), d.layer, d.gap, d.positions, d.of),
             });
-            let cause = Tried { plain: p, candidate: c, undrafted: &undrafted[i], pieces: pieced.as_ref().map(|r| &r.outputs[i]), shared: shared.as_ref().map(|r| &r.outputs[i]) }.cause();
-            println!("    Cause: {cause}");
-            *self.causes.entry(cause).or_default() += 1;
             if args.paged_controls {
-                let score = |r: &Scored, id: Option<&u32>| id.and_then(|id| r.best.get(at)?.iter().find(|x| x.0 == *id)).map(|x| x.1);
-                let tokens = [p.tokens.get(at), c.tokens.get(at)];
-                println!("SPLIT {}", serde_json::json!({
-                    "case": name, "slot": i, "output": at, "position": prompts[i].len() + at, "tokens": tokens,
-                    "plain_scores": tokens.map(|t| score(p, t)), "candidate_scores": tokens.map(|t| score(c, t)),
-                    "pieces": was, "candidate_pieces": now, "shared_prefix": test.prefix, "graphs": !args.no_cuda_graph, "verification_rows": test.verify_rows,
-                    "cause": cause, "plain_reply": p.tokens, "candidate_reply": c.tokens,
-                }));
+                let mut record = split.json();
+                let more = serde_json::json!({
+                    "case": name, "slot": i, "position": prompts[i].len() + at, "pieces": was, "candidate_pieces": now, "shared_prefix": test.prefix,
+                    "graphs": !args.no_cuda_graph, "verification_rows": test.verify_rows, "restored_exactly": exact[i],
+                    "controls": controls.iter().map(|(control, seen)| (control.to_string(), seen.to_string())).collect::<BTreeMap<_, _>>(),
+                    // Kernels and rows that this token of the candidate went through. The first one comes from the prompt.
+                    "pass": at.checked_sub(1).and_then(|n| test.passes[i].get(n)).map(|p| format!("{p:?}")),
+                });
+                record.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+                println!("SPLIT {record}");
             }
         }
         Ok(())
     }
 
-    fn note(&mut self, name: &str, replies: usize, different: usize) {
+    fn note(&mut self, name: &str, sampled: bool, replies: usize, different: usize) {
         self.cases += 1;
-        self.replies += replies;
-        self.different += different;
+        self.replies[usize::from(sampled)] += replies;
+        self.different[usize::from(sampled)] += different;
         if different > 0 { self.failed.push(format!("{name} ({different} of {replies})")); }
     }
 
@@ -461,13 +586,22 @@ impl Parity {
     }
 
     fn finish(&self) -> Result<()> {
-        println!("{} of {} cases and {} of {} replies differ", self.failed.len(), self.cases, self.different, self.replies);
+        println!("{} of {} cases differ: {} of {} greedy replies, {} of {} sampled replies",
+            self.failed.len(), self.cases, self.different[0], self.replies[0], self.different[1], self.replies[1]);
         if let Some((lead, place)) = &self.clearest { println!("The clearest greedy difference has a lead of {lead:.3}: {place}"); }
-        for (cause, n) in &self.causes { println!("  {n} because of {cause}"); }
-        if self.different > 0 { println!("  {} because of the drafts themselves: the others are the same if nothing is drafted in the same kernels", self.drafts_changed); }
+        if !self.failed.is_empty() {
+            println!("What the controls wrote. The same reply is not proof of the only cause:");
+            for control in [UNDRAFTED, SAME_PASSES, SHARED, PIECES] {
+                let seen: Vec<String> = self.controls.iter().filter(|((c, _), _)| *c == control).map(|((_, seen), n)| format!("{n} {seen}")).collect();
+                println!("  {control}: {}", seen.join("; "));
+            }
+        }
+        if self.restored + self.nothing_restored > 0 {
+            println!("Restored beginnings: {} compared with reading them, {} not the same. {} replies had none", self.restored, self.restored_differently, self.nothing_restored);
+        }
         ensure!(self.restored_differently == 0, "restoring a shared beginning changed {} replies or their caches", self.restored_differently);
         if self.changed > 0 { println!("{} replies changed when the same run was repeated", self.changed); }
-        if self.control_only > 0 { println!("{} more replies differ only without drafts", self.control_only); }
+        for (control, n) in &self.control_only { println!("{n} more replies differ only in a control: {control}"); }
         ensure!(self.failed.is_empty(), "paged parity failed in {} of {} cases: {}", self.failed.len(), self.cases, self.failed.join(", "));
         Ok(())
     }
@@ -520,7 +654,7 @@ pub(super) fn run(e: &mut GlimmerEngine, args: &Args) -> Result<()> {
             } else {
                 for trial in 0..=args.repeats {
                     let sample = SampleParams { seed: params.seed.wrapping_add(trial.saturating_sub(1) as u64), ..params };
-                    let run = execute(e, args, &prompts, sample, Mode::Production, false, &[])?;
+                    let run = execute(e, args, &prompts, sample, Mode::Production, false, Caches::Ignore)?;
                     if trial == 0 { continue; } // Discard graph capture and initial warmup.
                     let tokens: usize = run.outputs.iter().map(|o| o.tokens.len() - 1).sum();
                     ensure!(tokens > 0 && run.steps > 0, "all rows stopped at prefill");
@@ -547,7 +681,7 @@ mod tests {
     use super::*;
 
     fn reply(tokens: &[u32], best: &[&[(u32, f64)]]) -> Scored {
-        Scored { tokens: tokens.to_vec(), best: best.iter().map(|b| b.to_vec()).collect() }
+        Scored { tokens: tokens.to_vec(), best: best.iter().map(|b| b.to_vec()).collect(), ..Default::default() }
     }
 
     #[test]
@@ -562,29 +696,6 @@ mod tests {
     }
 
     #[test]
-    fn the_cause_is_the_first_thing_that_changes_the_reply() {
-        let (a, b, c) = (reply(&[1, 2], &[]), reply(&[1, 3], &[]), reply(&[1, 4], &[]));
-        let cause = |candidate, undrafted, read: Option<(_, _)>| Tried { plain: &a, candidate, undrafted, pieces: read.map(|r| r.0), shared: read.map(|r| r.1) }.cause();
-        assert_eq!(cause(&b, &b, Some((&b, &b))), "the pieces in which the prompt is read");
-        assert_eq!(cause(&b, &b, Some((&a, &b))), "restoring the shared beginning");
-        assert_eq!(cause(&b, &a, Some((&a, &a))), "drafts");
-        assert_eq!(cause(&b, &a, None), "drafts");
-        assert_eq!(cause(&b, &c, Some((&c, &c))), "the pieces in which the prompt is read, and drafts");
-        assert_eq!(cause(&b, &b, Some((&a, &a))), "graphs, or how the replies are packed");
-        assert_eq!(cause(&b, &b, None), "graphs, or how the replies are packed");
-        assert_eq!(cause(&b, &c, None), "more than one thing");
-    }
-
-    #[test]
-    fn the_best_scores_come_in_the_engines_order() {
-        let row: Vec<f32> = (0..200).map(|i| (i * 37 % 50) as f32).collect();
-        let best = best_scores(&row);
-        assert_eq!(best.len(), 64);
-        assert!(best.windows(2).all(|w| w[0].1 > w[1].1 || (w[0].1 == w[1].1 && w[0].0 < w[1].0)));
-        assert!((0..200u32).all(|id| best.iter().any(|b| b.0 == id) || f64::from(row[id as usize]) <= best[63].1));
-    }
-
-    #[test]
     fn every_different_reply_counts() {
         let of = |replies: &[&[u32]]| replies.iter().map(|t| reply(t, &[])).collect::<Vec<_>>();
         let (plain, test) = (of(&[&[1, 2, 3], &[1, 2], &[4, 5], &[6]]), of(&[&[1, 9, 3], &[1, 2], &[4, 5, 6], &[7]]));
@@ -592,11 +703,11 @@ mod tests {
         assert!(differences(&plain, &plain).unwrap().is_empty() && differences(&plain, &test[..3]).is_err());
 
         let mut parity = Parity::default();
-        parity.note("first", 4, 0);
+        parity.note("first", false, 4, 0);
         assert!(parity.finish().is_ok());
-        parity.note("second", 4, 3);
-        parity.note("third", 8, 1);
-        assert_eq!((parity.cases, parity.replies, parity.different), (3, 16, 4));
+        parity.note("second", false, 4, 3);
+        parity.note("third", true, 8, 1);
+        assert_eq!((parity.cases, parity.replies, parity.different), (3, [8, 8], [3, 1]));
         assert_eq!(parity.finish().unwrap_err().to_string(),
             "paged parity failed in 2 of 3 cases: second (3 of 4), third (1 of 8)");
     }
@@ -632,10 +743,61 @@ mod tests {
     }
 
     #[test]
-    fn a_control_is_named_after_the_reply_it_repeats() {
-        let [a, b, c] = [1, 2, 3].map(|t| reply(&[t], &[]));
-        assert_eq!([&a, &b, &c].map(|x| same_as(&a, &b, x)),
-            ["the same reply as plain", "the same reply as the candidate", "a third reply"]);
-        assert_eq!(same_as(&a, &a, &a), "the same reply as both");
+    fn a_control_is_an_observation_and_can_be_inconclusive() {
+        let [a, b, c] = [&[1, 2, 3][..], &[1, 4, 5], &[1, 4, 6]].map(|t| reply(t, &[]));
+        let split = Split { at: 1, plain: [&a, &a], candidate: [&b, &b] };
+        assert_eq!([&a, &b, &c].map(|x| split.seen(x, None)), [Seen::Plain, Seen::Candidate, Seen::Third]);
+        // Another pass matters up to the token where the control leaves the candidate.
+        let unclear = Seen::Unclear("the same kernels and rows were not possible");
+        assert_eq!([1, 2].map(|u| split.seen(&a, Some(u))), [unclear, Seen::Plain]);
+        assert_eq!([1, 2].map(|u| split.seen(&c, Some(u))), [unclear, unclear]);
+        assert_eq!(split.seen(&b, Some(2)), unclear, "all of it has to be alike for the same reply");
+        // A run that doesn't repeat its reply, wherever that shows, makes every control useless.
+        for other in [&[1, 2, 9][..], &[7], &[1, 2, 3, 4]] {
+            let other = reply(other, &[]);
+            for split in [Split { at: 1, plain: [&a, &other], candidate: [&b, &b] }, Split { at: 1, plain: [&a, &a], candidate: [&b, &other] }] {
+                assert!(matches!(split.seen(&b, None), Seen::Unclear(why) if why.contains("ran again")));
+            }
+        }
+    }
+
+    #[test]
+    fn a_report_keeps_the_replies_of_the_first_runs() {
+        // Codex's example: 1 against 2 at first, and 1 against 1 when repeated.
+        let r = |t| reply(&[t], &[&[(1, 4.0), (2, 3.0)]]);
+        let (one, two) = (r(1), r(2));
+        let changed = Split { at: 0, plain: [&one, &one], candidate: [&two, &one] };
+        assert_eq!((changed.tokens(), changed.unstable()), ([Some(1), Some(2)], [None, Some(0)]));
+        assert_eq!(changed.scores(), [Some([Some(4.0), Some(3.0)]), None]);
+        let json = changed.json();
+        assert_eq!(json["tokens"], serde_json::json!([1, 2]));
+        assert_eq!((&json["plain_reply"], &json["candidate_reply"]), (&serde_json::json!([1]), &serde_json::json!([2])));
+        assert!(json["leads"].is_null() && json["candidate_scores"].is_null() && json["repeated"] == false && json["candidate_changed_at"] == 0);
+        assert!(json["no_leads_because"].as_str().unwrap().contains("did not repeat"));
+        // And one that repeats.
+        let json = Split { at: 0, plain: [&one, &one], candidate: [&two, &two] }.json();
+        assert_eq!((&json["leads"], &json["no_leads_because"]), (&serde_json::json!([1.0, -1.0]), &serde_json::Value::Null));
+        assert!(json["repeated"] == true && json["candidate_scores"] == serde_json::json!([4.0, 3.0]));
+        // A change after the split leaves the scores alone, but not the controls.
+        let (long, longer) = (reply(&[1, 5], &one_best()), reply(&[1, 6], &one_best()));
+        let late = Split { at: 0, plain: [&long, &longer], candidate: [&two, &two] };
+        assert!(late.leads().is_ok() && late.json()["plain_changed_at"] == 1 && matches!(late.seen(&two, None), Seen::Unclear(_)));
+    }
+
+    #[test]
+    fn the_kernels_of_a_run_are_counted_by_token() {
+        let solo = Pass { solo: true, tree: true, graph: true, own: 16, launched: 16 };
+        let packed = Pass { solo: false, graph: false, own: 5, launched: 11, ..solo };
+        assert_eq!(kernels(&[vec![packed, packed, solo], vec![packed]]),
+            "3 tokens packed tree 5 of 11 rows without a graph, 1 tokens solo tree 16 of 16 rows in a graph");
+        assert_eq!(kernels(&[Vec::new()]), "no drafts were checked");
+    }
+
+    fn one_best() -> [&'static [(u32, f64)]; 2] { [&[(1, 4.0), (2, 3.0)], &[]] }
+
+    #[test]
+    fn a_beginning_that_was_restored_differently_fails_even_if_all_is_well_otherwise() {
+        let parity = Parity { restored: 3, restored_differently: 1, ..Default::default() };
+        assert!(parity.finish().unwrap_err().to_string().contains("restoring a shared beginning changed 1"));
     }
 }

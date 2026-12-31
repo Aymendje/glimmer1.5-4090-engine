@@ -93,6 +93,8 @@ impl Row {
 pub(super) struct Scored {
     pub tokens: Vec<u32>,
     pub best: Vec<Vec<(u32, f64)>>,
+    /// Hashes of all scores behind each token, to the last bit. Only the parity check has them.
+    pub bits: Vec<u64>,
 }
 
 impl Scored {
@@ -216,7 +218,7 @@ fn write(e: &mut GlimmerEngine, args: &Args, name: &str, sample: SampleParams, b
         let mut guards = guards.clone();
         let (first, _) = e.sample_from_prefill_logits(&params, &mut rng, &empty, Some(&guards), None)?;
         guards.commit_token(first, &e.tokenizer);
-        let reply = Scored { tokens: vec![first], best: vec![Vec::new()] };
+        let reply = Scored { tokens: vec![first], best: vec![Vec::new()], ..Default::default() };
         rows.push(Row { history: prompt.clone(), table, reply, params, rng, guards });
     }
     for step in 0.. {
@@ -439,7 +441,7 @@ mod tests {
     #[test]
     fn a_parting_shows_the_scores_of_both_tokens() {
         let reply = |tokens: &[u32], best: &[&[(u32, f64)]]| Scored {
-            tokens: tokens.to_vec(), best: best.iter().map(|b| b.to_vec()).collect(),
+            tokens: tokens.to_vec(), best: best.iter().map(|b| b.to_vec()).collect(), ..Default::default()
         };
         let a = reply(&[1, 2, 3], &[&[], &[(2, 9.0), (5, 1.0)], &[(3, 7.5), (4, 7.25)]]);
         let b = reply(&[1, 2, 4], &[&[], &[(2, 9.5), (6, 1.0)], &[(4, 7.5), (3, 7.0)]]);

@@ -1,4 +1,4 @@
-use std::os::raw::{c_char, c_float, c_int, c_void};
+use std::os::raw::{c_char, c_float, c_int, c_uint, c_void};
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -227,6 +227,7 @@ extern "C" {
     ) -> c_int;
     pub fn glimmer_rt_set_f16_sums(choice: c_int) -> c_int;
     pub fn glimmer_rt_same_rows() -> c_int;
+    pub fn glimmer_rt_arithmetic() -> c_uint;
     pub fn glimmer_rt_exl3_linear_ks(
         stream: *mut c_void, cublas_handle: *mut c_void,
         x: *const c_float, suh_f16: *const c_void, svh_f16: *const c_void, trellis_u32: *const c_void,

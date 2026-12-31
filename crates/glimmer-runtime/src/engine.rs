@@ -1,10 +1,10 @@
 mod decision_check;
-pub use decision_check::{check_cutoffs, CacheCopy, CacheRows, CheckedDecision, Decision, Expected, FedRow, Trace};
+pub use decision_check::{check_cutoffs, describe_row, Apart, CacheCopy, CacheRows, CheckedDecision, Decision, Expected, FedRow, Trace};
 
 use crate::abl::AblSwitch;
 use crate::zero_entropy::Race;
 use crate::dflash::{
-    allocate_joint_trees, find_suffix_continuation, graft_suffix_into_tree, suffix_draft_enabled, DFlash2Drafter,
+    find_suffix_continuation, graft_suffix_into_tree, suffix_draft_enabled, DFlash2Drafter,
     DraftTree,
 };
 use crate::kv_cache::{drafter_needs, HybridKvCache, LayerKv, SlotPlan, SwaLayerKv, SwaStorage};
@@ -30,7 +30,7 @@ use glimmer_cuda::runtime::{
     rt_global_decode_q4_paged_batched, rt_global_decode_q4_paged_batched_qtiled,
     rt_global_prefill_q4_paged, rt_global_verify_q4_paged, rt_global_verify_q4_paged_tree, rt_logit_softcap_argmax,
     rt_postnorm_abl_res_add, rt_postnorm_res_add, rt_q6k_gemm_m16, rt_q6k_linear,
-    rt_qk_norm_rope, rt_same_rows, rt_qk_norm_rope_batched, rt_qk_norm_rope_tree, rt_rmsnorm, rt_sigmoid_mul,
+    rt_arithmetic, rt_qk_norm_rope, rt_same_rows, rt_qk_norm_rope_batched, rt_qk_norm_rope_tree, rt_rmsnorm, rt_sigmoid_mul,
     rt_swa_attn_q8_slot, rt_swa_attn_slot, rt_swa_attn_tree,
     rt_swa_compact_f16_all_layers, rt_swa_decode_batched, rt_swa_decode_batched_q8,
     rt_swa_decode_batched_tree, rt_swiglu, CublasHandle, CudaEvent, CudaGraphExec, CudaStream,
@@ -144,6 +144,36 @@ pub struct DFlashStepOutcome {
     pub accepted: usize,
     pub draft_ms: f64,
     pub verify_ms: f64,
+    pub pass: Pass,
+}
+
+/// The kernels that checked the drafts of a reply, and for how many rows. Both decide how sums are rounded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Pass {
+    /// The kernels for a single reply, not those for several.
+    pub solo: bool,
+    pub tree: bool,
+    /// Whether a recorded CUDA graph really ran.
+    pub graph: bool,
+    /// Rows of this reply.
+    pub own: usize,
+    /// All rows, with those of other replies and with padding.
+    pub launched: usize,
+}
+
+/// Several replies in one pass: the first row of each, the length of a block table on the GPU, and what ran.
+struct Packed {
+    first: Vec<usize>,
+    rows: usize,
+    table_len: usize,
+    launched: usize,
+    graph: bool,
+}
+
+impl Packed {
+    fn pass(&self, tree: bool, own: usize) -> Pass {
+        Pass { solo: false, tree, graph: self.graph, own, launched: self.launched }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -473,8 +503,6 @@ pub struct GlimmerEngine {
     greedy_argmax: bool,
     split_prefill: bool,
     verify_timer: Option<(CudaEvent, CudaEvent)>,
-    /// For checks: steps with drafts go through the same kernels, but nothing is drafted.
-    pub draft_nothing: bool,
     /// The choices made since the last check. `None` unless they are being checked.
     trace: Option<Trace>,
     /// v2.13.0 (Perf #4a): Static device pointer tables for fused 2-launch 52-layer KV compaction (1 KiB VRAM!).
@@ -484,6 +512,12 @@ pub struct GlimmerEngine {
     d_glob_ksc_ptrs: GpuBuf,
     d_glob_vqs_ptrs: GpuBuf,
     d_glob_vsc_ptrs: GpuBuf,
+}
+
+/// What the snapshots of another arithmetic are told apart by. Nothing for the usual one, so that those of earlier
+/// versions stay valid.
+fn arithmetic_name(arithmetic: u32) -> String {
+    if arithmetic == 0 { String::new() } else { format!(" arithmetic {arithmetic}") }
 }
 
 fn feature(name: &str) -> bool {
@@ -679,7 +713,6 @@ impl GlimmerEngine {
             solo_resident: feature("GLIMMER_SOLO_RESIDENT"),
             greedy_argmax: feature("GLIMMER_GREEDY_ARGMAX"),
             split_prefill: feature("GLIMMER_SPLIT_PREFILL"),
-            draft_nothing: false,
             trace: None,
             verify_timer: if feature("GLIMMER_PROFILE_VERIFY") {
                 Some((CudaEvent::timing()?, CudaEvent::timing()?))
@@ -711,7 +744,7 @@ impl GlimmerEngine {
         files.extend(self.abl.as_ref().map(|abl| abl.stamp.clone()));
         let content = hash_loaded(&files)?;
         let hp = &self.weights.hparams;
-        let settings = format!(
+        let mut settings = format!(
             "glimmer-kv-fp-v3 {:?} {:?}",
             (hp.n_layers, hp.d_model, hp.d_ff, hp.vocab_size, hp.swa_window, hp.rope_base, hp.rms_eps, &hp.swa_pattern),
             (
@@ -722,6 +755,7 @@ impl GlimmerEngine {
                 self.abl.as_ref().map(|_| self.opts.abl_scale),
             ),
         );
+        settings.push_str(&arithmetic_name(rt_arithmetic()));
         self.kv.config_fingerprint = Some(hash_bytes(content, settings.as_bytes()));
         // On its own, so that changing the drafter costs its rings and not the whole cache.
         self.kv.drafter_fingerprint = match &self.dflash {
@@ -2587,7 +2621,7 @@ impl GlimmerEngine {
     }
 
     /// Run the model over the draft tree of one reply. Node `j` gets row `j` and is stored at `pos + j`.
-    fn run_draft_tree(&mut self, swa_slot: usize, block_table: &[i32], pos: usize, tree: &DraftTree, abl_on: bool) -> Result<()> {
+    fn run_draft_tree(&mut self, swa_slot: usize, block_table: &[i32], pos: usize, tree: &DraftTree, abl_on: bool) -> Result<Pass> {
         let m = tree.nodes.len();
         ensure_reserved(block_table, pos, m, self.kv.max_ctx)?;
         let batch: Vec<u32> = tree.nodes.iter().map(|n| n.token).collect();
@@ -2601,7 +2635,8 @@ impl GlimmerEngine {
             slot: swa_slot, position: pos + tree.depths[j] as usize, token: batch[j], parent: tree_parent(tree.masks[j], j),
         }));
 
-        if self.opts.use_cuda_graphs && m == 16 {
+        let graph = self.opts.use_cuda_graphs && m == 16;
+        if graph {
             let pos_i32 = pos as i32;
             let slot_i32 = swa_slot as i32;
             self.ws.d_pos.copy_from_host(&pos_i32.to_le_bytes(), &self.stream)?;
@@ -2618,13 +2653,45 @@ impl GlimmerEngine {
         } else {
             self.record_verify_paged(swa_slot, m, pos, false, abl_on, true)?;
         }
-        Ok(())
+        Ok(Pass { solo: true, tree: true, graph, own: m, launched: m })
     }
 
-    /// The same for several replies in one pass. Returns the first row of each, the number of rows, and the
-    /// length of a block table on the GPU.
-    fn run_draft_trees(&mut self, swa_slots: &[usize], block_tables: &[&[i32]], positions: &[usize], trees: &[DraftTree], abl_on: bool)
-        -> Result<(Vec<usize>, usize, usize)> {
+    /// The same for a chain: `batch` has the token that is due, and the drafts after it.
+    fn run_draft_chain(&mut self, swa_slot: usize, block_table: &[i32], pos: usize, batch: &[u32], abl_on: bool) -> Result<Pass> {
+        let m = batch.len();
+        ensure_reserved(block_table, pos, m, self.kv.max_ctx)?;
+
+        self.upload_embeddings(batch, None, m)?;
+        self.upload_solo_table(block_table)?;
+        self.note_rows((0..m).map(|j| FedRow { slot: swa_slot, position: pos + j, token: batch[j], parent: j.checked_sub(1) }));
+
+        let graph = self.opts.use_cuda_graphs && m == 16;
+        if graph {
+            let pos_i32 = pos as i32;
+            let slot_i32 = swa_slot as i32;
+            self.ws.d_pos.copy_from_host(&pos_i32.to_le_bytes(), &self.stream)?;
+            if !self.kv.swa_q8 {
+                self.ws.d_batch_slots.copy_from_host(&slot_i32.to_le_bytes(), &self.stream)?;
+            }
+            let key = (if self.kv.swa_q8 { swa_slot } else { 0 }, abl_on, false);
+            if !self.verify_paged_graphs.contains_key(&key) {
+                self.stream.sync()?;
+                let exec = CudaGraphExec::capture(&self.stream, || {
+                    self.record_verify_paged(swa_slot, 16, 0, true, abl_on, false)
+                })?;
+                self.verify_paged_graphs.insert(key, exec);
+            }
+            self.verify_paged_graphs.get(&key).unwrap().launch(&self.stream)?;
+        } else {
+            self.record_verify_paged(swa_slot, m, pos, false, abl_on, false)?;
+        }
+        Ok(Pass { solo: true, tree: false, graph, own: m, launched: m })
+    }
+
+    /// The same for the trees of several replies in one pass. Without a graph, at least `least` rows run; the ones
+    /// that nobody needs stay empty.
+    fn run_draft_trees(&mut self, swa_slots: &[usize], block_tables: &[&[i32]], positions: &[usize], trees: &[DraftTree], least: usize, abl_on: bool)
+        -> Result<Packed> {
         let b = trees.len();
         let mut row_offsets = Vec::with_capacity(b);
         let mut seq_lens = Vec::with_capacity(b);
@@ -2662,7 +2729,7 @@ impl GlimmerEngine {
 
         let (tile_starts, tile_counts, _) = pack_batch_qtiles(&seq_lens);
         let use_graph = self.opts.use_cuda_graphs && max_bt_len <= self.ws.graph_stride;
-        let launch_b = if use_graph { 16 } else { total_rows };
+        let launch_b = if use_graph { 16 } else { total_rows.max(least) };
         let bt_stride = if use_graph { self.ws.graph_stride } else { max_bt_len };
         self.upload_embeddings(&row_tokens, None, launch_b)?;
         let slot_bytes = unsafe { std::slice::from_raw_parts(pad_slots.as_ptr() as *const u8, launch_b * 4) };
@@ -2702,15 +2769,91 @@ impl GlimmerEngine {
             self.batched_graphs.get(&key).unwrap().launch(&self.stream)?;
         } else {
             self.resident_bt_valid = false;
-            let mut flat_bt = vec![0i32; total_rows * max_bt_len];
+            let mut flat_bt = vec![0i32; launch_b * max_bt_len];
             for (r, bt) in row_bts.iter().enumerate() {
                 flat_bt[r * max_bt_len..r * max_bt_len + bt.len()].copy_from_slice(bt);
             }
             let bt_bytes = unsafe { std::slice::from_raw_parts(flat_bt.as_ptr() as *const u8, flat_bt.len() * 4) };
             self.ws.d_batch_bt.copy_from_host(bt_bytes, &self.stream)?;
-            self.record_batched_decode_forward(total_rows, max_bt_len, abl_on, false, true, true, true, false)?;
+            self.record_batched_decode_forward(launch_b, max_bt_len, abl_on, false, true, true, true, false)?;
         }
-        Ok((row_offsets, total_rows, bt_stride))
+        Ok(Packed { first: row_offsets, rows: total_rows, table_len: bt_stride, launched: launch_b, graph: use_graph })
+    }
+
+    /// The same for the chains of several replies.
+    fn run_draft_chains(&mut self, swa_slots: &[usize], block_tables: &[&[i32]], positions: &[usize], chains: &[Vec<u32>], least: usize, abl_on: bool)
+        -> Result<Packed> {
+        let b = chains.len();
+        let mut row_offsets = Vec::with_capacity(b);
+        let mut row_lens = Vec::with_capacity(b);
+        let mut pad_slots = [-1i32; 16];
+        let mut pad_pos = [-1i32; 16];
+        let mut row_bts: Vec<&[i32]> = Vec::with_capacity(16);
+        let mut total_rows = 0usize;
+        let mut max_bt_len = 1usize;
+
+        let mut row_tokens = Vec::with_capacity(16);
+        for s in 0..b {
+            let start_r = total_rows;
+            let len_s = chains[s].len();
+            ensure!(total_rows + len_s <= 16, "batched dflash total rows {} > 16", total_rows + len_s);
+            ensure_reserved(block_tables[s], positions[s], len_s, self.kv.max_ctx)?;
+            row_offsets.push(start_r);
+            row_lens.push(len_s);
+            max_bt_len = max_bt_len.max(block_tables[s].len());
+
+            for j in 0..len_s {
+                let r = start_r + j;
+                row_tokens.push(chains[s][j]);
+                pad_slots[r] = swa_slots[s] as i32;
+                pad_pos[r] = (positions[s] + j) as i32;
+                row_bts.push(block_tables[s]);
+            }
+            total_rows += len_s;
+        }
+
+        let (tile_starts, tile_counts, _) = pack_batch_qtiles(&row_lens);
+        let use_graph = self.opts.use_cuda_graphs && max_bt_len <= self.ws.graph_stride;
+        let launch_b = if use_graph { 16 } else { total_rows.max(least) };
+        self.upload_embeddings(&row_tokens, None, launch_b)?;
+        let slot_bytes = unsafe { std::slice::from_raw_parts(pad_slots.as_ptr() as *const u8, launch_b * 4) };
+        let pos_bytes = unsafe { std::slice::from_raw_parts(pad_pos.as_ptr() as *const u8, launch_b * 4) };
+        let tstart_bytes = unsafe { std::slice::from_raw_parts(tile_starts.as_ptr() as *const u8, MAX_BATCH_QTILES * 4) };
+        let tcnt_bytes = unsafe { std::slice::from_raw_parts(tile_counts.as_ptr() as *const u8, MAX_BATCH_QTILES * 4) };
+        self.ws.d_batch_slots.copy_from_host(slot_bytes, &self.stream)?;
+        self.ws.d_batch_pos.copy_from_host(pos_bytes, &self.stream)?;
+        self.ws.d_tile_row_start.copy_from_host(tstart_bytes, &self.stream)?;
+        self.ws.d_tile_row_count.copy_from_host(tcnt_bytes, &self.stream)?;
+        self.note_rows((0..total_rows).map(|r| FedRow {
+            slot: pad_slots[r] as usize, position: pad_pos[r] as usize, token: row_tokens[r],
+            parent: (!row_offsets.contains(&r)).then(|| r - 1),
+        }));
+
+        if use_graph {
+            for (r, bt) in row_bts.iter().enumerate() {
+                self.upload_resident_table(r, bt)?;
+            }
+            let key = (16, abl_on, false, true, true, false, false);
+            if !self.batched_graphs.contains_key(&key) {
+                self.stream.sync()?;
+                let exec = CudaGraphExec::capture(&self.stream, || {
+                    self.record_batched_decode_forward(16, self.ws.graph_stride, abl_on, false, true, true, false, false)
+                })?;
+                self.batched_graphs.insert(key, exec);
+            }
+            self.batched_graphs.get(&key).unwrap().launch(&self.stream)?;
+        } else {
+            self.resident_bt_valid = false;
+            let mut flat_bt = vec![0i32; launch_b * max_bt_len];
+            for (r, bt) in row_bts.iter().enumerate() {
+                flat_bt[r * max_bt_len..r * max_bt_len + bt.len()].copy_from_slice(bt);
+            }
+            let bt_bytes = unsafe { std::slice::from_raw_parts(flat_bt.as_ptr() as *const u8, flat_bt.len() * 4) };
+            self.ws.d_batch_bt.copy_from_host(bt_bytes, &self.stream)?;
+            self.record_batched_decode_forward(launch_b, max_bt_len, abl_on, false, true, true, false, false)?;
+        }
+        let table_len = if use_graph { self.ws.graph_stride } else { max_bt_len };
+        Ok(Packed { first: row_offsets, rows: total_rows, table_len, launched: launch_b, graph: use_graph })
     }
 
     /// Execute one Unified Paged DFlash 2 step (`draft -> verify -> lossless check -> compact -> inject_taps`)!
@@ -2739,10 +2882,7 @@ impl GlimmerEngine {
         if use_tree {
             // --- v2.10.0–v2.15.0 DDTree 16-Row Tree Verification + Suffix Grafting (100% Lossless!) ---
             let t_dr = Instant::now();
-            let mut tree = if self.draft_nothing {
-                // A single row goes through other kernels, so there is a second one. Whether it is right doesn't matter.
-                crate::dflash::junk_draft(next_tok)
-            } else { self.dflash.as_mut().unwrap().draft_tree_slot(
+            let mut tree = self.dflash.as_mut().unwrap().draft_tree_slot(
                 df_slot,
                 &self.stream,
                 &self.cublas,
@@ -2760,10 +2900,10 @@ impl GlimmerEngine {
                 self.opts.use_cuda_graphs,
                 params.temperature,
                 params.race(),
-            )? };
+            )?;
             // Research 6.2 (Graft / Hybrid Verified Decoding): text copied from the prompt or the reply so
             // far replaces the drafter's weakest proposals. Everything is verified by the target model.
-            if suffix_draft_enabled() && !self.draft_nothing && max_offer >= 2 && history_tokens.len() >= 16 {
+            if suffix_draft_enabled() && max_offer >= 2 && history_tokens.len() >= 16 {
                 if let Some((mlen, chain)) = find_suffix_continuation(history_tokens, next_tok, max_offer.min(15)) {
                     // The scheduler reserved cache pages for `next_tok` plus `max_offer` drafts.
                     graft_suffix_into_tree(&mut tree, &chain, mlen, max_offer + 1);
@@ -2773,7 +2913,7 @@ impl GlimmerEngine {
 
             let t_vf = self.start_verify()?;
             let m = tree.nodes.len();
-            self.run_draft_tree(swa_slot, block_table, pos, &tree, abl_on)?;
+            let pass = self.run_draft_tree(swa_slot, block_table, pos, &tree, abl_on)?;
 
             let need_full_host = needs_full_host_logits_multi(params, logit_bias);
 
@@ -2896,6 +3036,7 @@ impl GlimmerEngine {
                 accepted: accept,
                 draft_ms,
                 verify_ms,
+                pass,
             });
         }
 
@@ -2928,37 +3069,9 @@ impl GlimmerEngine {
         let draft_ms = t_dr.elapsed().as_secs_f64() * 1000.0;
 
         let t_vf = self.start_verify()?;
-        let mut batch = Vec::with_capacity(16);
-        batch.push(next_tok);
-        for p in &proposals {
-            batch.push(p.token);
-        }
+        let batch: Vec<u32> = std::iter::once(next_tok).chain(proposals.iter().map(|p| p.token)).collect();
         let m = batch.len();
-        ensure_reserved(block_table, pos, m, self.kv.max_ctx)?;
-
-        self.upload_embeddings(&batch, None, m)?;
-        self.upload_solo_table(block_table)?;
-        self.note_rows((0..m).map(|j| FedRow { slot: swa_slot, position: pos + j, token: batch[j], parent: j.checked_sub(1) }));
-
-        if self.opts.use_cuda_graphs && m == 16 {
-            let pos_i32 = pos as i32;
-            let slot_i32 = swa_slot as i32;
-            self.ws.d_pos.copy_from_host(&pos_i32.to_le_bytes(), &self.stream)?;
-            if !self.kv.swa_q8 {
-                self.ws.d_batch_slots.copy_from_host(&slot_i32.to_le_bytes(), &self.stream)?;
-            }
-            let key = (if self.kv.swa_q8 { swa_slot } else { 0 }, abl_on, false);
-            if !self.verify_paged_graphs.contains_key(&key) {
-                self.stream.sync()?;
-                let exec = CudaGraphExec::capture(&self.stream, || {
-                    self.record_verify_paged(swa_slot, 16, 0, true, abl_on, false)
-                })?;
-                self.verify_paged_graphs.insert(key, exec);
-            }
-            self.verify_paged_graphs.get(&key).unwrap().launch(&self.stream)?;
-        } else {
-            self.record_verify_paged(swa_slot, m, pos, false, abl_on, false)?;
-        }
+        let pass = self.run_draft_chain(swa_slot, block_table, pos, &batch, abl_on)?;
 
         let need_full_host = needs_full_host_logits_multi(params, logit_bias);
 
@@ -3054,6 +3167,7 @@ impl GlimmerEngine {
             accepted: accept,
             draft_ms,
             verify_ms,
+            pass,
         })
     }
 
@@ -3100,9 +3214,7 @@ impl GlimmerEngine {
                     }
                 })
                 .collect();
-            let trees = if self.draft_nothing {
-                allocate_joint_trees(next_toks, &vec![0; b], &vec![1; b], 16, 1, 0.0, |_, _, _, _| Ok(()))?
-            } else {
+            let trees = {
                 let df = self.dflash.as_mut().unwrap();
                 df.draft_trees_batched(
                     df_slots,
@@ -3128,7 +3240,8 @@ impl GlimmerEngine {
             let draft_ms_per = (t_dr.elapsed().as_secs_f64() * 1000.0) / (b as f64);
 
             let t_vf = self.start_verify()?;
-            let (row_offsets, total_rows, bt_stride) = self.run_draft_trees(swa_slots, block_tables, positions, &trees, abl_on)?;
+            let packed = self.run_draft_trees(swa_slots, block_tables, positions, &trees, 0, abl_on)?;
+            let (total_rows, bt_stride) = (packed.rows, packed.table_len);
 
             // Copy lightweight GPU Top-64 (<= 8 KiB) for all rows, and ONLY copy full pinned logits for
             // individual sequences that actually need them (so 1 logprobs/masked seq NEVER slows its neighbors!).
@@ -3149,7 +3262,7 @@ impl GlimmerEngine {
             let mut inj_df_slots = [-1i32; 16];
             let mut inj_positions = [-1i32; 16];
             for s in 0..b {
-                let r0 = row_offsets[s];
+                let r0 = packed.first[s];
                 let len_s = trees[s].nodes.len();
                 let use_top64_s = !need_full_seq[s];
                 let (path, emitted_tokens) = self.verify_tree_rows(
@@ -3191,6 +3304,7 @@ impl GlimmerEngine {
                     accepted: accept,
                     draft_ms: draft_ms_per,
                     verify_ms: 0.0,
+                    pass: packed.pass(true, len_s),
                 });
             }
             let use_cg = self.opts.use_cuda_graphs;
@@ -3234,75 +3348,10 @@ impl GlimmerEngine {
 
         // 2. Pack all `total_rows <= 16` into one M=16 batched causal forward pass with tap recording!
         let t_vf = self.start_verify()?;
-        let mut row_offsets = Vec::with_capacity(b);
-        let mut row_lens = Vec::with_capacity(b);
-        let mut pad_slots = [-1i32; 16];
-        let mut pad_pos = [-1i32; 16];
-        let mut row_bts: Vec<&[i32]> = Vec::with_capacity(16);
-        let mut total_rows = 0usize;
-        let mut max_bt_len = 1usize;
-
-        let mut row_tokens = Vec::with_capacity(16);
-        for s in 0..b {
-            let start_r = total_rows;
-            let len_s = 1 + all_proposals[s].len();
-            ensure!(total_rows + len_s <= 16, "batched dflash total rows {} > 16", total_rows + len_s);
-            ensure_reserved(block_tables[s], positions[s], len_s, self.kv.max_ctx)?;
-            row_offsets.push(start_r);
-            row_lens.push(len_s);
-            max_bt_len = max_bt_len.max(block_tables[s].len());
-
-            for j in 0..len_s {
-                let r = start_r + j;
-                let tok = if j == 0 { next_toks[s] } else { all_proposals[s][j - 1].token };
-                row_tokens.push(tok);
-                pad_slots[r] = swa_slots[s] as i32;
-                pad_pos[r] = (positions[s] + j) as i32;
-                row_bts.push(block_tables[s]);
-            }
-            total_rows += len_s;
-        }
-
-        let (tile_starts, tile_counts, _) = pack_batch_qtiles(&row_lens);
-        let use_graph = self.opts.use_cuda_graphs && max_bt_len <= self.ws.graph_stride;
-        let launch_b = if use_graph { 16 } else { total_rows };
-        self.upload_embeddings(&row_tokens, None, launch_b)?;
-        let slot_bytes = unsafe { std::slice::from_raw_parts(pad_slots.as_ptr() as *const u8, launch_b * 4) };
-        let pos_bytes = unsafe { std::slice::from_raw_parts(pad_pos.as_ptr() as *const u8, launch_b * 4) };
-        let tstart_bytes = unsafe { std::slice::from_raw_parts(tile_starts.as_ptr() as *const u8, MAX_BATCH_QTILES * 4) };
-        let tcnt_bytes = unsafe { std::slice::from_raw_parts(tile_counts.as_ptr() as *const u8, MAX_BATCH_QTILES * 4) };
-        self.ws.d_batch_slots.copy_from_host(slot_bytes, &self.stream)?;
-        self.ws.d_batch_pos.copy_from_host(pos_bytes, &self.stream)?;
-        self.ws.d_tile_row_start.copy_from_host(tstart_bytes, &self.stream)?;
-        self.ws.d_tile_row_count.copy_from_host(tcnt_bytes, &self.stream)?;
-        self.note_rows((0..total_rows).map(|r| FedRow {
-            slot: pad_slots[r] as usize, position: pad_pos[r] as usize, token: row_tokens[r],
-            parent: (!row_offsets.contains(&r)).then(|| r - 1),
-        }));
-
-        if use_graph {
-            for (r, bt) in row_bts.iter().enumerate() {
-                self.upload_resident_table(r, bt)?;
-            }
-            let key = (16, abl_on, false, true, true, false, false);
-            if !self.batched_graphs.contains_key(&key) {
-                self.stream.sync()?;
-                let exec = CudaGraphExec::capture(&self.stream, || {
-                    self.record_batched_decode_forward(16, self.ws.graph_stride, abl_on, false, true, true, false, false)
-                })?;
-                self.batched_graphs.insert(key, exec);
-            }
-            self.batched_graphs.get(&key).unwrap().launch(&self.stream)?;
-        } else {
-            self.resident_bt_valid = false;
-            let mut flat_bt = vec![0i32; total_rows * max_bt_len];
-            for (r, bt) in row_bts.iter().enumerate() {
-                flat_bt[r * max_bt_len..r * max_bt_len + bt.len()].copy_from_slice(bt);
-            }
-            let bt_bytes = unsafe { std::slice::from_raw_parts(flat_bt.as_ptr() as *const u8, flat_bt.len() * 4) };
-            self.ws.d_batch_bt.copy_from_host(bt_bytes, &self.stream)?;
-            self.record_batched_decode_forward(total_rows, max_bt_len, abl_on, false, true, true, false, false)?;
-        }
+        let chains: Vec<Vec<u32>> = next_toks.iter().zip(&all_proposals)
+            .map(|(&next, drafts)| std::iter::once(next).chain(drafts.iter().map(|p| p.token)).collect()).collect();
+        let packed = self.run_draft_chains(swa_slots, block_tables, positions, &chains, 0, abl_on)?;
+        let total_rows = packed.rows;
 
         // 3. Read back lightweight Top-64 for fast sequences, and full pinned logits ONLY for sequences needing them!
         let need_full_seq: Vec<bool> = (0..b)
@@ -3323,8 +3372,8 @@ impl GlimmerEngine {
         let mut inj_df_slots = [-1i32; 16];
         let mut inj_positions = [-1i32; 16];
         for s in 0..b {
-            let r0 = row_offsets[s];
-            let m_s = row_lens[s];
+            let r0 = packed.first[s];
+            let m_s = chains[s].len();
             let use_top64_s = !need_full_seq[s];
             let (accept, bonus) = self.verify_sequence_rows(
                 r0,
@@ -3373,6 +3422,7 @@ impl GlimmerEngine {
                 accepted: accept,
                 draft_ms: draft_ms_per,
                 verify_ms: 0.0, // filled below once loop finishes
+                pass: packed.pass(false, m_s),
             });
         }
         let use_cg = self.opts.use_cuda_graphs;
@@ -6548,6 +6598,34 @@ mod tests {
         let e: Vec<f64> = row.iter().map(|&v| f64::from(v / t).exp()).collect();
         let sum: f64 = e.iter().sum();
         e.iter().map(|v| v / sum).collect()
+    }
+
+    #[test]
+    fn filler_is_never_accepted_even_if_the_model_repeats_the_root() {
+        let certain = [(5u32, 1.0f32)];
+        for n in [1, 2, 16] {
+            let tree = crate::dflash::root_and_filler(5, n);
+            assert_eq!(tree.nodes.len(), n);
+            for (j, node) in tree.nodes.iter().enumerate() {
+                assert!(node.children.is_empty() && node.token == 5);
+                assert_eq!((node.anc_mask, node.depth as i32), (tree.masks[j], tree.depths[j]));
+                assert_eq!(tree_parent(node.anc_mask, j), (j > 0).then_some(0));
+            }
+            for race in [None, Some(crate::zero_entropy::Race { seed: 1, position: 0 })] {
+                assert_eq!(verify_tree_step_stochastic(&certain, &tree, 0, race, &mut 1), (5, None));
+            }
+        }
+        // The same tree with the child listed goes on, which is what the control did before.
+        let mut tree = crate::dflash::root_and_filler(5, 2);
+        tree.nodes[0].children.push(1);
+        assert_eq!(verify_tree_step_stochastic(&certain, &tree, 0, None, &mut 1), (5, Some(1)));
+    }
+
+    #[test]
+    fn snapshots_of_another_arithmetic_have_another_name() {
+        assert_eq!(arithmetic_name(0), "", "snapshots of earlier versions stay valid");
+        let names: std::collections::HashSet<String> = (0..16).map(arithmetic_name).collect();
+        assert_eq!(names.len(), 16);
     }
 
     #[test]

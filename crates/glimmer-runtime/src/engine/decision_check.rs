@@ -5,9 +5,13 @@
 //! [`GlimmerEngine::check_decisions`] works them out again from the complete row, by the definition, for the
 //! guards and settings that the caller expects at that point.
 
-use super::{dist_from_top64, target_dist_guarded, GlimmerEngine, JsonChannelGuard, Limits, SampleParams, SamplingGuards};
+use super::{
+    dist_from_top64, needs_full_host_logits_multi, target_dist_guarded, GlimmerEngine, JsonChannelGuard, Limits, Pass, SampleParams,
+    SamplingGuards,
+};
 use anyhow::{ensure, Context, Result};
-use crate::dflash::DraftTree;
+use crate::dflash::{root_and_filler, DraftTree};
+use glimmer_core::digest::hash_bytes;
 use glimmer_core::tokenizer::{GlimmerTokenizer, EOS_ID, EOT_ID, MESSAGE_ID};
 use crate::paged_kv::PAGE_SIZE;
 use glimmer_cuda::runtime::{
@@ -58,8 +62,21 @@ pub struct CheckedDecision {
     pub definition: Vec<(u32, f64)>,
     /// The 64 best legal tokens and their scores.
     pub best: Vec<(u32, f64)>,
+    /// A hash of every bit of the row.
+    pub bits: u64,
     /// How the engine's own distribution or choice differs from the definition.
     pub problem: Option<String>,
+}
+
+/// The 64 best scores of a row, and a hash of every bit of it.
+pub fn describe_row(row: &[f32]) -> Result<(Vec<(u32, f64)>, u64)> {
+    ensure!(row.iter().all(|v| v.is_finite()), "a score that is not a finite number");
+    Ok((ranked(row, 64, |_| true), row_bits(row)))
+}
+
+fn row_bits(row: &[f32]) -> u64 {
+    // SAFETY: every bit pattern is a valid byte.
+    hash_bytes(0, unsafe { std::slice::from_raw_parts(row.as_ptr().cast(), std::mem::size_of_val(row)) })
 }
 
 /// The allowed tokens, ranked like on the GPU: the best score first, and equal numbers (also -0 and +0) by
@@ -310,11 +327,53 @@ impl GlimmerEngine {
             self.run_draft_tree(slots[0], tables[0], positions[0], &trees[0], false)?;
             (vec![0], 0)
         } else {
-            let (first, _, stride) = self.run_draft_trees(slots, tables, positions, trees, false)?;
-            (first, stride)
+            let packed = self.run_draft_trees(slots, tables, positions, trees, 0, false)?;
+            (packed.first, packed.table_len)
         };
         let scores = first.iter().zip(trees).map(|(&r, tree)| self.row_scores(r, tree.nodes.len())).collect::<Result<_>>()?;
         Ok((scores, first.into_iter().map(|r| r * stride * 4).collect()))
+    }
+
+    /// Write one token through the kernels that check drafts, with nothing drafted. `like` says which ones, and for
+    /// how many rows. The other rows are filler that can't be accepted. Returns the token and what really ran, which is
+    /// something else if the context has no room for that many rows. The drafter is not involved and learns nothing.
+    #[allow(clippy::too_many_arguments)]
+    pub fn undrafted_step(&mut self, slot: usize, table: &[i32], position: usize, token: u32, like: Pass, params: &SampleParams, rng: &mut u64)
+        -> Result<(u32, Pass)> {
+        ensure!((1..=16).contains(&like.own) && like.launched <= 16, "no step has {like:?}");
+        let own = like.own.min(self.kv.max_ctx.saturating_sub(position));
+        let tree = root_and_filler(token, own);
+        let chain = vec![token; own];
+        let pass = match (like.solo, like.tree) {
+            (true, true) => self.run_draft_tree(slot, table, position, &tree, false)?,
+            (true, false) => self.run_draft_chain(slot, table, position, &chain, false)?,
+            (false, true) => self.run_draft_trees(&[slot], &[table], &[position], &[tree], like.launched, false)?.pass(true, own),
+            (false, false) => self.run_draft_chains(&[slot], &[table], &[position], &[chain], like.launched, false)?.pass(false, own),
+        };
+        let top64 = !needs_full_host_logits_multi(params, None);
+        if top64 {
+            let ws = &self.ws;
+            if like.solo {
+                rt_batch_top64(&self.stream, &ws.logits_m16, 1, self.weights.hparams.vocab_size as i32, self.weights.order,
+                    &ws.d_top64_ids, &ws.d_top64_vals, &ws.ws_top64_tmp)?;
+            }
+            let mut ids = [0u8; 256];
+            ws.d_top64_ids.copy_to_host(&mut ids, &self.stream)?;
+            ws.d_top64_vals.copy_to_f32(&mut self.host_top64_vals[..64], &self.stream)?;
+            self.stream.sync()?;
+            self.host_top64_ids.iter_mut().zip(ids.chunks_exact(4)).for_each(|(to, b)| *to = u32::from_le_bytes(b.try_into().unwrap()));
+        }
+        let empty = HashMap::new();
+        let chosen = if like.tree {
+            let (path, tokens) = self.verify_tree_rows(0, &root_and_filler(token, 1), params, rng, &empty, None, None, top64)?;
+            ensure!(path == [0] && tokens.len() == 1, "a step without drafts accepted some");
+            tokens[0]
+        } else {
+            let (accepted, chosen) = self.verify_sequence_rows(0, 1, &[], params, rng, &empty, None, None, top64)?;
+            ensure!(accepted == 0, "a step without drafts accepted some");
+            chosen
+        };
+        Ok((chosen, pass))
     }
 
     /// The complete scores of some rows of the last step.
@@ -351,6 +410,17 @@ pub struct CacheCopy {
     pages: PinnedHostBuf,
     ring: usize,
     n_pages: usize,
+}
+
+/// Where two caches part: the first position, its first layer, how far that one is off relative to its size, and how many
+/// of the positions differ.
+#[derive(Debug, PartialEq)]
+pub struct Apart {
+    pub position: usize,
+    pub layer: usize,
+    pub gap: f64,
+    pub positions: usize,
+    pub of: usize,
 }
 
 /// Keys and values of some positions as numbers, `[position][layer]`: first the sliding-window layers, then the others.
@@ -404,6 +474,39 @@ impl CacheCopy {
             && self.rings.as_mut_slice() == other.rings.as_mut_slice() && self.pages.as_mut_slice() == other.pages.as_mut_slice()
     }
 
+    /// Where this cache and another one part after reading the same `len` tokens. Compares every byte that a next token
+    /// can use: all positions of the layers that see everything, and the last `window` of the sliding-window layers.
+    /// Padding and what the rings have not overwritten yet don't count.
+    pub fn apart(&mut self, other: &mut CacheCopy, len: usize, window: usize) -> Result<Option<Apart>> {
+        ensure!(len > 0 && window <= self.ring && window <= other.ring, "nothing to compare");
+        ensure!(len <= self.n_pages.min(other.n_pages) * PAGE_SIZE, "a cache without all of its {len} positions");
+        let mut found: Option<Apart> = None;
+        for at in 0..len {
+            let live = at + window >= len;
+            let places = |c: &CacheCopy| -> [Vec<(usize, usize)>; 2] {
+                [c.ring_places(at).filter(|_| live).map(|p| (p, 256)).collect(), c.page_places(at).collect()]
+            };
+            let ([rings, pages], [other_rings, other_pages]) = (places(self), places(other));
+            ensure!(!pages.is_empty() && pages.len() == other_pages.len() && rings.len() == other_rings.len(), "two caches of another shape");
+            let first = |a: &[u8], b: &[u8], here: &[(usize, usize)], there: &[(usize, usize)]| {
+                here.iter().zip(there).position(|(&(p, n), &(q, _))| a[p..p + n] != b[q..q + n])
+            };
+            // Four places make a sliding-window layer, two heads of keys and of values. The others keep codes and scales
+            // apart, which makes eight, and there is one of them after every three.
+            let sliding = first(self.rings.as_mut_slice(), other.rings.as_mut_slice(), &rings, &other_rings).map(|k| k / 4 + k / 12);
+            let complete = first(self.pages.as_mut_slice(), other.pages.as_mut_slice(), &pages, &other_pages).map(|k| k / 8 * 4 + 3);
+            let Some(layer) = sliding.into_iter().chain(complete).min() else { continue };
+            if let Some(f) = &mut found { f.positions += 1; continue; }
+            // `rows` lists the sliding-window layers first. The gap can be 0: other codes with a scale of 0 are the same numbers.
+            let k = if layer % 4 == 3 { self.rings.len_bytes() / (self.ring * 1024) + layer / 4 } else { layer - layer / 4 };
+            let (x, y) = (self.rows(at..at + 1).remove(0).swap_remove(k), other.rows(at..at + 1).remove(0).swap_remove(k));
+            let sum = |f: &dyn Fn(f64, f64) -> f64| x.iter().zip(&y).map(|(&p, &q)| f(f64::from(p), f64::from(q))).sum::<f64>();
+            let gap = (sum(&|p, q| (p - q).powi(2)) / sum(&|p, _| p * p)).sqrt();
+            found = Some(Apart { position: at, layer, gap, positions: 1, of: len });
+        }
+        Ok(found)
+    }
+
     pub fn rows(&mut self, positions: std::ops::Range<usize>) -> CacheRows {
         let half = |b: &[u8]| fp16(u16::from_le_bytes([b[0], b[1]]));
         positions.map(|at| {
@@ -429,6 +532,77 @@ impl CacheCopy {
 #[cfg(test)]
 mod cache_copy_tests {
     use super::*;
+
+    /// Two groups of four layers, a window of 2,048 and 2,625 positions. Everything has a value of its own.
+    fn full(ring: usize) -> CacheCopy {
+        let n_pages = 42;
+        let mut copy = CacheCopy { ring, n_pages, rings: PinnedHostBuf::alloc(6 * 4 * 256 * ring).unwrap(),
+            pages: PinnedHostBuf::alloc(n_pages * PAGE_SIZE * 2 * 288).unwrap() };
+        copy.rings.as_mut_slice().chunks_mut(2).enumerate().for_each(|(i, b)| b.copy_from_slice(&(0x3800 + (i % 1000) as u16).to_le_bytes()));
+        copy.pages.as_mut_slice().chunks_mut(2).enumerate().for_each(|(i, b)| b.copy_from_slice(&(0x3800 + (i % 999) as u16).to_le_bytes()));
+        copy
+    }
+
+    #[test]
+    fn a_changed_byte_is_found_wherever_a_next_token_can_see_it() {
+        const LEN: usize = 2625;
+        let (mut a, mut b) = (full(2560), full(2560));
+        assert_eq!(a.apart(&mut b, LEN, 2048).unwrap(), None);
+        // The layers that see everything: the first position, both sides of the window's start, the last one.
+        for at in [0, 1, LEN - 2049, LEN - 2048, LEN - 1] {
+            for (k, (place, n)) in b.page_places(at).collect::<Vec<_>>().into_iter().enumerate() {
+                for byte in [place, place + n - 1] {
+                    b.pages.as_mut_slice()[byte] ^= 1;
+                    let found = a.apart(&mut b, LEN, 2048).unwrap().expect("a changed byte");
+                    assert_eq!((found.position, found.layer, found.positions, found.of), (at, if k < 8 { 3 } else { 7 }, 1, LEN));
+                    b.pages.as_mut_slice()[byte] ^= 1;
+                }
+            }
+        }
+        // The rings: only what the window still reaches, although they hold 512 positions more.
+        for (at, seen) in [(LEN - 2560, false), (LEN - 2049, false), (LEN - 2048, true), (LEN - 1, true)] {
+            let place = b.ring_places(at).nth(4 * 3 + 2).unwrap(); // the fourth sliding-window layer is layer 4
+            b.rings.as_mut_slice()[place + 255] ^= 1;
+            assert_eq!(a.apart(&mut b, LEN, 2048).unwrap().map(|f| (f.position, f.layer)), seen.then_some((at, 4)), "position {at}");
+            b.rings.as_mut_slice()[place + 255] ^= 1;
+        }
+        // What comes after the text doesn't count.
+        let (place, _) = b.page_places(LEN).next().unwrap();
+        b.pages.as_mut_slice()[place] ^= 1;
+        assert_eq!(a.apart(&mut b, LEN, 2048).unwrap(), None);
+        assert!(a.apart(&mut b, LEN + 1, 2048).unwrap().is_some());
+        assert!(a.apart(&mut b, 42 * PAGE_SIZE + 1, 2048).is_err() && a.apart(&mut b, 0, 2048).is_err() && a.apart(&mut b, LEN, 2561).is_err());
+    }
+
+    #[test]
+    fn other_codes_with_a_scale_of_zero_are_not_the_same_bytes() {
+        let (mut a, mut b) = (full(2560), full(2560));
+        for copy in [&mut a, &mut b] {
+            let scales: Vec<_> = copy.page_places(7).filter(|p| p.1 == SCALES).collect();
+            for (p, n) in scales { copy.pages.as_mut_slice()[p..p + n].fill(0); }
+        }
+        let (place, _) = b.page_places(7).next().unwrap();
+        b.pages.as_mut_slice()[place] ^= 1;
+        assert_eq!(a.rows(7..8), b.rows(7..8));
+        let found = a.apart(&mut b, 100, 100).unwrap().unwrap();
+        assert_eq!((found.position, found.layer), (7, 3));
+    }
+
+    #[test]
+    fn the_hash_of_a_row_sees_what_the_best_scores_do_not() {
+        let mut row: Vec<f32> = (0..200).map(|i| i as f32).collect();
+        let (best, bits) = describe_row(&row).unwrap();
+        assert_eq!((best.len(), best[0], best[63]), (64, (199, 199.0), (136, 136.0)));
+        row[0] = -0.0; // the last of all, and equal to what it was
+        let (same_best, other_bits) = describe_row(&row).unwrap();
+        assert!(same_best == best && other_bits != bits);
+        // Equal scores go by ID, and -0 equals +0.
+        let mut zeros = vec![0.0f32; 65];
+        zeros[0] = -0.0;
+        assert!(describe_row(&zeros).unwrap().0.iter().map(|p| p.0).eq(0..64));
+        zeros[64] = f32::NAN;
+        assert!(describe_row(&zeros).is_err());
+    }
 
     #[test]
     fn every_fp16_number_is_read_right() {
@@ -505,7 +679,7 @@ fn check_decision(x: &Expected, row: &[f32], listed: &[u32], tok: &GlimmerTokeni
         Some(Limits::Ending) => "must not end",
         Some(Limits::Matched) => "matched",
     };
-    Ok(CheckedDecision { guard, definition, best, problem })
+    Ok(CheckedDecision { guard, definition, best, bits: row_bits(row), problem })
 }
 
 const CUTOFF_VOCAB: usize = 202_048;

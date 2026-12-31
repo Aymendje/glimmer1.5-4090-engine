@@ -684,6 +684,12 @@ pub fn rt_same_rows() -> bool {
     unsafe { ffi::glimmer_rt_same_rows() != 0 }
 }
 
+/// Which settings change how the model's sums are rounded (`GLIMMER_SAME_ROWS`, `GLIMMER_FP16_SUMS`,
+/// `GLIMMER_EXL3_BM32`). 0 if all are the usual ones.
+pub fn rt_arithmetic() -> u32 {
+    unsafe { ffi::glimmer_rt_arithmetic() }
+}
+
 pub fn rt_sigmoid_mul_prerot(
     stream: &CudaStream, attn_out: &GpuBuf, gate: &GpuBuf,
     next_suh: &GpuBuf, next_xr: &GpuBuf, m: i32, n: i32,

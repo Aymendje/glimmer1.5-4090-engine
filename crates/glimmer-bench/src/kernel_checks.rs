@@ -1,7 +1,7 @@
 //! Checks of single kernels against the CPU, on inputs a normal run of the model rarely produces.
 //! They need the card but no model: `glimmer-bench --check-kernels`.
 
-use anyhow::{ensure, Result};
+use anyhow::{bail, ensure, Context, Result};
 use glimmer_cuda::runtime::{
     rt_abl_gate_dot, rt_add_f32, rt_batch_softcap_argmax, rt_batch_softcap_top64, rt_batch_top16, rt_batch_top64,
     rt_exl3_linear_epilogue, rt_f16_linear_rows, rt_logit_softcap_argmax, rt_postnorm_abl_res_add, rt_rmsnorm, rt_sigmoid_mul, rt_swiglu,
@@ -287,6 +287,7 @@ fn exl3_in_place(stream: &CudaStream) -> Result<()> {
             let size = (want.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>() / want.len() as f64).sqrt();
             ensure!(size.is_finite() && size > 0.0, "EXL3 with {m} rows gives nothing to compare: {size}");
             // Sums that are split up can add their parts in another order each time.
+            ensure!(got.iter().all(|v| v.is_finite()), "EXL3, {m} rows, end {mode}: writing into its input gives something that is no number");
             let off = want.iter().zip(&got).map(|(a, b)| f64::from((a - b).abs())).fold(0.0, f64::max);
             ensure!(off < 1e-4 * size, "EXL3, {m} rows, end {mode}: writing into its input is off by {off}, of {size}");
         }
@@ -346,16 +347,14 @@ fn exl3_long(stream: &CudaStream) -> Result<()> {
 /// them it is. Compared with the CPU as well.
 fn fp16_rows(stream: &CudaStream) -> Result<()> {
     let mut rng = Rng(808);
-    let mut worst = 0.0f64;
-    let mut compared = 0;
+    let (mut worst, mut compared) = (0.0f64, 0);
     // The last one is wide enough not to be split into parts.
     for (k, n) in [(6656usize, 256usize), (4096, 6656), (64, 8194)] {
-        const ROWS: usize = 512;
-        let x = numbers(&mut rng, ROWS * k);
+        let x = numbers(&mut rng, F16_ROWS * k);
         // FP16 numbers of all sizes up to 1/2.
         let bits: Vec<u16> = (0..k * n).map(|_| (rng.next() & 0xBBFF) as u16).map(|b| if b & 0x7C00 >= 0x3800 { b & !0x2000 } else { b }).collect();
         let w = GpuBuf::from_bytes(&bits.iter().flat_map(|b| b.to_le_bytes()).collect::<Vec<u8>>(), stream)?;
-        let (x16, parts) = (GpuBuf::alloc(ROWS * k * 2)?, GpuBuf::alloc(ROWS * n.max(1024) * 4 * if n <= 1024 { 16 } else { 2 })?);
+        let (x16, parts) = (GpuBuf::alloc(F16_ROWS * k * 2)?, GpuBuf::alloc(F16_ROWS * n.max(1024) * 4 * if n <= 1024 { 16 } else { 2 })?);
         // Into a buffer of its own, and into the one for the parts, as the engine does.
         let run = |from: usize, rows: usize, apart: bool| -> Result<Vec<f32>> {
             let x = GpuBuf::from_f32(&x[from * k..(from + rows) * k], stream)?;
@@ -364,30 +363,57 @@ fn fp16_rows(stream: &CudaStream) -> Result<()> {
             rt_f16_linear_rows(stream, &x, &w, y, &x16, &parts, rows as i32, k as i32, n as i32)?;
             read_f32(y, rows * n, stream)
         };
-        let all = run(0, ROWS, true)?;
-        for (from, rows) in [(0, 2), (0, 3), (5, 4), (0, 15), (7, 16), (0, 17), (3, 33), (0, 64), (64, 65), (1, 96), (100, 128), (0, 256), (9, 257), (0, 448), (1, 511), (0, 512)] {
-            for apart in [true, false] {
-                let got = run(from, rows, apart)?;
-                let same = got.iter().zip(&all[from * n..]).all(|(a, b)| a.to_bits() == b.to_bits());
-                ensure!(same, "FP16 {k}x{n}: rows {from}..{} are not the same alone as among {ROWS}", from + rows);
-                compared += rows;
-            }
-        }
-        let value = |b: u16| { let (e, f) = (i32::from(b >> 10 & 31), f64::from(b & 1023) / 1024.0); (if b >> 15 == 1 { -1.0 } else { 1.0 }) * if e == 0 { f * 2f64.powi(-14) } else { (1.0 + f) * 2f64.powi(e - 15) } };
-        for row in [0, 1, 200, ROWS - 1] {
-            let (mut off, mut size) = (0.0, 0.0);
-            for out in (0..n).step_by(n / 64) {
-                // The inputs become FP16 first. These have at most 20 digits, so that matters a little.
-                let want: f64 = (0..k).map(|i| f64::from(x[row * k + i]) * value(bits[out * k + i])).sum();
-                off += (f64::from(all[row * n + out]) - want).powi(2);
-                size += want * want;
-            }
-            worst = worst.max((off / size).sqrt());
-        }
+        let (off, rows) = check_f16_rows(&x, &bits, k, n, run)?;
+        worst = worst.max(off);
+        compared += rows;
     }
     ensure!(worst < 1e-3, "FP16 matrices are off by {worst:.1e} from the CPU (relative)");
     println!("PASS FP16 matrices: {compared} rows are the same in any company, and at most {worst:.1e} from the CPU");
     Ok(())
+}
+
+const F16_ROWS: usize = 512;
+
+/// `run` multiplies some rows of `x` by the matrix `bits`: from which row, how many, and into which buffer. Returns how
+/// far it is off at most, and how many rows were compared.
+fn check_f16_rows(x: &[f32], bits: &[u16], k: usize, n: usize, run: impl Fn(usize, usize, bool) -> Result<Vec<f32>>) -> Result<(f64, usize)> {
+    let run = |from: usize, rows: usize, apart: bool| -> Result<Vec<f32>> {
+        let got = run(from, rows, apart)?;
+        ensure!(got.len() == rows * n, "FP16 {k}x{n}: {} numbers instead of {}", got.len(), rows * n);
+        // Comparing bits would accept the same wrong pattern twice, and a maximum passes over what is not a number.
+        if let Some(at) = got.iter().position(|v| !v.is_finite()) {
+            bail!("FP16 {k}x{n}: {} at row {}, column {} of rows {from}..{}", got[at], at / n, at % n, from + rows);
+        }
+        Ok(got)
+    };
+    let all = run(0, F16_ROWS, true)?;
+    let mut compared = 0;
+    for (from, rows) in [(0, 2), (0, 3), (5, 4), (0, 15), (7, 16), (0, 17), (3, 33), (0, 64), (64, 65), (1, 96), (100, 128), (0, 256), (9, 257), (0, 448), (1, 511), (0, 512)] {
+        for apart in [true, false] {
+            let got = run(from, rows, apart)?;
+            let same = got.iter().zip(&all[from * n..]).all(|(a, b)| a.to_bits() == b.to_bits());
+            ensure!(same, "FP16 {k}x{n}: rows {from}..{} are not the same alone as among {F16_ROWS}", from + rows);
+            compared += rows;
+        }
+    }
+    let value = |b: u16| { let (e, f) = (i32::from(b >> 10 & 31), f64::from(b & 1023) / 1024.0); (if b >> 15 == 1 { -1.0 } else { 1.0 }) * if e == 0 { f * 2f64.powi(-14) } else { (1.0 + f) * 2f64.powi(e - 15) } };
+    let mut worst = 0.0f64;
+    for row in [0, 1, 200, F16_ROWS - 1] {
+        let columns = || (0..n).step_by((n / 64).max(1));
+        // The inputs become FP16 first. These have at most 20 digits, so that matters a little.
+        let want: Vec<f64> = columns().map(|out| (0..k).map(|i| f64::from(x[row * k + i]) * value(bits[out * k + i])).sum()).collect();
+        let got: Vec<f64> = columns().map(|out| f64::from(all[row * n + out])).collect();
+        worst = worst.max(relative_error(&got, &want).with_context(|| format!("FP16 {k}x{n}, row {row}"))?);
+    }
+    Ok((worst, compared))
+}
+
+/// How far a row is off, relative to its size. An error if that isn't a number, which every limit would let through.
+fn relative_error(got: &[f64], want: &[f64]) -> Result<f64> {
+    let off: f64 = got.iter().zip(want).map(|(a, b)| (a - b).powi(2)).sum();
+    let size: f64 = want.iter().map(|b| b * b).sum();
+    ensure!(got.len() == want.len() && off.is_finite() && size.is_finite() && size > 0.0, "a row that can't be compared: off by {off}, size {size}");
+    Ok((off / size).sqrt())
 }
 
 /// The two kernels behind the `.abl2` sidecar, which none of the checks with the model load.
@@ -465,7 +491,7 @@ fn vision_rope(stream: &CudaStream) -> Result<()> {
                         let (s, c) = (f64::from(pos[t][half]) * freq).sin_cos();
                         let (a, b) = (f64::from(value(which, t, h, 2 * pair)), f64::from(value(which, t, h, 2 * pair + 1)));
                         let at = (t * HEADS + h) * DIM + 2 * pair;
-                        let off = (f64::from(q[at]) - (a * c - b * s)).abs().max((f64::from(q[at + 1]) - (a * s + b * c)).abs());
+                        let off = (f64::from(q[at]) - (a * c - b * s)).abs() + (f64::from(q[at + 1]) - (a * s + b * c)).abs();
                         ensure!(off < 1e-3, "{name}, {n_tok} patches: patch {t}, head {h}, pair {pair} is off by {off}");
                     }
                 }
@@ -610,4 +636,50 @@ fn failed_launch(stream: &CudaStream) -> Result<()> {
     ensure!(read_all(&ones, 1536, stream)?[0] != 1.0, "nothing runs after a launch that failed");
     println!("PASS a launch that fails is reported, and the next one runs");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The check with a CPU stand-in for the kernel, which `spoil` can change.
+    fn check(spoil: impl Fn(usize, usize, &mut [f32])) -> Result<(f64, usize)> {
+        let (k, n) = (16, 130);
+        let mut rng = Rng(808);
+        let x = numbers(&mut rng, F16_ROWS * k);
+        let bits: Vec<u16> = (0..k * n).map(|i| 0x3000 + (i % 700) as u16).collect(); // from 1/8 up
+        let value = |b: u16| (1.0 + f32::from(b & 1023) / 1024.0) * 0.125;
+        check_f16_rows(&x, &bits, k, n, |from, rows, _| {
+            let mut y: Vec<f32> = (from..from + rows)
+                .flat_map(|r| (0..n).map(move |o| (r, o)))
+                .map(|(r, o)| (0..k).map(|i| x[r * k + i] * value(bits[o * k + i])).sum()).collect();
+            spoil(from, rows, &mut y);
+            Ok(y)
+        })
+    }
+
+    #[test]
+    fn rows_without_numbers_never_pass() {
+        let (off, rows) = check(|_, _, _| ()).unwrap();
+        assert!(off < 1e-5 && rows == 4854, "{off} {rows}");
+        for bad in [f32::NAN, -f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(check(|_, _, y| y.fill(bad)).unwrap_err().to_string().contains("row 0, column 0"));
+            // Every 2nd column is compared with the CPU (130 / 64), and only four rows. This is neither.
+            assert!(check(|_, rows, y| if rows == F16_ROWS { y[77 * 130 + 1] = bad }).unwrap_err().to_string().contains("row 77, column 1 "));
+            // In a later run only.
+            assert!(check(|from, _, y| if from == 9 { y[256 * 130 + 129] = bad }).unwrap_err().to_string().contains("row 256, column 129 of rows 9..266"));
+        }
+        // Finite mistakes: another row than among all, or wrong in all of them.
+        assert!(check(|from, _, y| if from == 9 { y[0] += 1.0 }).unwrap_err().to_string().contains("not the same alone"));
+        assert!(check(|_, _, y| y.iter_mut().for_each(|v| *v *= 1.01)).unwrap().0 > 9e-3);
+    }
+
+    #[test]
+    fn an_error_that_is_no_number_is_refused() {
+        assert_eq!(relative_error(&[3.0, 4.0], &[3.0, 4.0]).unwrap(), 0.0);
+        assert_eq!(relative_error(&[3.0, 9.0], &[3.0, 4.0]).unwrap(), 1.0);
+        for (got, want) in [([f64::NAN, 0.0], [1.0, 1.0]), ([1.0, 1.0], [f64::NAN, 1.0]), ([1.0, 1.0], [0.0, 0.0]), ([f64::INFINITY, 1.0], [1.0, 1.0]), ([1.0, 1.0], [f64::INFINITY, 1.0])] {
+            assert!(relative_error(&got, &want).is_err());
+        }
+    }
 }
