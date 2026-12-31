@@ -250,6 +250,15 @@ pub type CacheRows = Vec<Vec<Vec<f32>>>;
 const CODES: usize = 4 * 16;
 const SCALES: usize = 4 * 2;
 
+fn fp16(bits: u16) -> f32 {
+    let (rest, sign) = (u32::from(bits & 0x7FFF), u32::from(bits & 0x8000) << 16);
+    if rest >= 0x7C00 {
+        return f32::from_bits(0x7F80_0000 | (rest & 0x3FF) << 13 | sign); // infinite, or not a number
+    }
+    // Multiplying puts the exponent right, for numbers too small for a leading 1 as well.
+    f32::from_bits(rest << 13 | sign) * f32::from_bits(0x7780_0000)
+}
+
 impl CacheCopy {
     /// The places of a position in `rings`, two heads each of keys and values for every layer. Each is 256 bytes.
     fn ring_places(&self, position: usize) -> impl Iterator<Item = usize> {
@@ -286,11 +295,7 @@ impl CacheCopy {
     }
 
     pub fn rows(&mut self, positions: std::ops::Range<usize>) -> CacheRows {
-        // FP16. Multiplying puts the exponent right, for numbers too small for a leading 1 as well.
-        let half = |b: &[u8]| {
-            let bits = u32::from(u16::from_le_bytes([b[0], b[1]]));
-            f32::from_bits((bits & 0x7FFF) << 13 | (bits & 0x8000) << 16) * f32::from_bits(0x7780_0000)
-        };
+        let half = |b: &[u8]| fp16(u16::from_le_bytes([b[0], b[1]]));
         positions.map(|at| {
             let (ring, page): (Vec<_>, Vec<_>) = (self.ring_places(at).collect(), self.page_places(at).collect());
             let rings = self.rings.as_mut_slice();
@@ -314,6 +319,20 @@ impl CacheCopy {
 #[cfg(test)]
 mod cache_copy_tests {
     use super::*;
+
+    #[test]
+    fn every_fp16_number_is_read_right() {
+        for bits in 0..=u16::MAX {
+            let (sign, exp, frac) = (if bits >> 15 == 1 { -1.0 } else { 1.0 }, i32::from(bits >> 10 & 31), f64::from(bits & 1023) / 1024.0);
+            let got = f64::from(fp16(bits));
+            match (exp, frac) {
+                (31, 0.0) => assert_eq!(got, sign * f64::INFINITY),
+                (31, _) => assert!(got.is_nan(), "{bits:#x}"),
+                (0, _) => assert_eq!(got, sign * frac * 2f64.powi(-14)),
+                _ => assert_eq!(got, sign * (1.0 + frac) * 2f64.powi(exp - 15), "{bits:#x}"),
+            }
+        }
+    }
 
     #[test]
     fn every_place_of_a_position_is_found_once() {

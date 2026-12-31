@@ -1428,6 +1428,8 @@ mod tests {
                 self.fill(1, text, pos..pos + if fails { kept / 2 } else { kept });
                 if fails {
                     self.kv.forget_taps();
+                    let taps = self.kv.active_taps;
+                    assert!(taps.end <= self.kv.seq_len(), "{taps:?} counts rows of a write that failed");
                     return false;
                 }
             }
@@ -1485,6 +1487,8 @@ mod tests {
         let back = [&text(2, 3696)[..], &text(3, 10)].concat();
         assert_eq!(rig.request("b", &back, 512, &[(3, 5)], Stop::Never, 0), Some(3696));
         assert_eq!(rig.kv.active_taps, RingSpan { start: 2048, end: 3709 });
+        rig.kv.clear_active();
+        assert_eq!((rig.kv.seq_len(), rig.kv.active_taps), (0, RingSpan::default()), "nothing is left of it");
         // The same after going back within one conversation, whose old end is where the drafter starts again.
         let mut rig = Rig::new(8);
         rig.request("a", &text(1, 1024), 512, &[], Stop::Never, 0);
