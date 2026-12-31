@@ -275,3 +275,15 @@ The rule was to keep a change only if its own workload gets faster, repeatably. 
 | Reading 16,385 tokens | 5.63 s | 5.69 s |
 | A step with 1, 2 and 4 replies, drafted or not | 24.38, 19.52, 24.01 ms | 24.48, 19.66, 24.17 ms |
 
+Replies that differ from plain decoding in `--paged-parity`, all 35 cases with 173 replies in each row, 1 to 16 at once:
+
+| Prompts | Temperature | Default | Own kernel | Now equal | Newly different |
+|---|---|---|---|---|---|
+| Code | 0 | 34 | 20 | 16 | 2 |
+| Story | 0 | 23 | 18 | 17 | 12 |
+| Explanation | 0 | 59 | 55 | 26 | 22 |
+| Code, `GLIMMER_ZE=1` | 0.6 | 50 | **59** | 22 | 31 |
+
+Greedy replies differ less often, sampled ones more often. A gain for one set of prompts says little about another, so any change to this has to be measured for all of them, greedy and sampled apart.
+
+The same code prompts through other paths, without the own kernel: chains instead of trees 31 greedy and 48 sampled replies differ, without graphs 34 and 50 (the same ones as with graphs), and with `GLIMMER_DRAFT_VOCAB=4096` 29 greedy ones.
