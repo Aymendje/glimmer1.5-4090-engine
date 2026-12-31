@@ -90,6 +90,8 @@ pub struct ModelHparams {
     pub logit_softcap: f32,
     pub swa_window: usize,
     pub swa_pattern: Vec<bool>,
+    /// The output matrix stays packed as `Q6_K` on the GPU. The drafter's kernels need that.
+    pub packed_head: bool,
 }
 
 pub struct ModelWeights {
@@ -434,6 +436,7 @@ impl ModelHparams {
             logit_softcap,
             swa_window,
             swa_pattern,
+            packed_head: false, // known once the EXL3 file is open
         })
     }
 
@@ -483,13 +486,14 @@ impl ModelSource {
         let stamps = files.content_files().iter().map(|p| FileStamp::of(p)).collect::<Result<_>>()?;
         let gguf = GgufFile::open(&files.gguf)?;
         let exl3 = Exl3Blob::open(&files.exl3_dir)?;
-        let hparams = ModelHparams::read(&gguf)?;
+        let mut hparams = ModelHparams::read(&gguf)?;
         for (name, len) in hparams.vectors() {
             gguf.check_tensor(&name, &[len])?;
         }
         for (name, k, n) in hparams.matrices() {
             check_linear(&name, k, n, &exl3, &gguf)?;
         }
+        hparams.packed_head = exl3.get("output.weight")?.is_none() && gguf.check_data("output.weight")?.dtype == GgmlType::Q6K;
         Ok(Self { files, stamps, gguf, exl3, hparams })
     }
 }
@@ -759,7 +763,7 @@ mod tests {
         let hp = ModelHparams {
             n_layers: c.n_layers, d_model: c.d_model, d_ff: c.d_ff, n_q_heads: c.n_heads_q, n_kv_heads: c.n_heads_kv, head_dim: c.head_dim,
             vocab_size: 202_048, rope_base: 5e5, rms_eps: 1e-5, post_norm_eps: 1e-8, logit_scale: 0.196, logit_softcap: 20.0,
-            swa_window: c.swa_window, swa_pattern: Vec::new(),
+            swa_window: c.swa_window, swa_pattern: Vec::new(), packed_head: true,
         };
         let mut gguf = Gguf::default();
         gguf.set("general.architecture", Meta::Text("muse-glimmer"));
@@ -792,7 +796,12 @@ mod tests {
         let good = open_model(&dir.0, &gguf, &exl3, 0).unwrap();
         assert_eq!((good.hparams.vocab_size, good.hparams.swa_pattern.len(), good.stamps.len()), (202_048, 52, 5));
         assert_eq!(gguf.tensors.len() + exl3.len(), 1 + 1 + 52 * 6 + 1 + 52 * 8, "every tensor is in one of the files");
+        assert!(good.hparams.packed_head);
         drop(good);
+        // Works without a drafter, which has to know.
+        let mut other = gguf.clone();
+        other.tensor("output.weight").dtype = 12;
+        assert!(!open_model(&dir.0, &other, &exl3, 0).unwrap().hparams.packed_head);
 
         let refused = |gguf: &Gguf, exl3: &[Exl3], cut: u64, parts: &[&str]| {
             let err = format!("{:#}", open_model(&dir.0, gguf, exl3, cut).err().unwrap_or_else(|| panic!("accepted, expected {parts:?}")));

@@ -376,6 +376,7 @@ impl DrafterShape {
             Ok(got)
         };
         expect_architecture(kv, "dflash")?;
+        ensure!(target.packed_head, "unsupported main model: to draft, its output.weight has to be Q6_K");
         fixed("dflash.conv_kernel_size", 2)?;
         fixed("dflash.attention.value_length", 128)?;
         ensure!(
@@ -2799,7 +2800,7 @@ mod tests {
         ModelHparams {
             n_layers: 52, d_model: 6656, d_ff: 19968, n_q_heads: 32, n_kv_heads: 2, head_dim: 128, vocab_size: 202_048,
             rope_base: 5e5, rms_eps: 1e-5, post_norm_eps: 1e-8, logit_scale: 0.196, logit_softcap: 20.0,
-            swa_window: 2048, swa_pattern: Vec::new(),
+            swa_window: 2048, swa_pattern: Vec::new(), packed_head: true,
         }
     }
 
@@ -2940,6 +2941,8 @@ mod tests {
         let shape = DrafterShape::read(&HashMap::new(), &target).unwrap();
         let good = drafter_file(&shape);
         assert_eq!(open(&good).unwrap().target_layers, [2, 14, 26, 38, 50]);
+        let other = ModelHparams { packed_head: false, ..hparams() };
+        assert!(DrafterShape::read(&HashMap::new(), &other).err().unwrap().to_string().contains("output.weight"));
         let refused = |change: &dyn Fn(&mut Gguf), parts: &[&str]| {
             let mut bad = good.clone();
             change(&mut bad);
