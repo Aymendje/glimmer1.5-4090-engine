@@ -5,5 +5,6 @@ pub mod gguf;
 pub mod json_fsm;
 pub mod json_schema;
 pub mod roofline;
+pub mod token_tree;
 pub mod tokenizer;
 pub mod tool_fsm;

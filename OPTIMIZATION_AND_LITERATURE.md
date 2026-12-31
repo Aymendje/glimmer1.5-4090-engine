@@ -244,3 +244,20 @@ One story prompt ran at 105.6 against 97.6 tok/s because the two versions wrote 
 | 14. Prompt and reply in one pass ([arXiv:2403.02310](https://arxiv.org/abs/2403.02310)) | Not built. Measured what it could save: a chunk of 512 tokens takes 177 ms and checking a draft 22 ms, so at best 11% per round, not 20–40%. The 16 rows would have to replace prompt tokens, because 528 rows take 235 ms, more than both apart. That leaves about 9% for the prompt and 12% for the reply (11% and 19% with chunks of 256), and only while both run. Attention and the output layer of the check would still run apart, so less in practice. A reply's rounding would also depend on what others are reading |
 | 15. Prefix cache in main memory | The live server used 1,256 of 16,384 pages, so nothing is evicted |
 | 16. Fused norm before the weights | Those reads come from the L2 cache, not from memory. Estimated at about 1% |
+
+## 8. Audit Experiments P01–P06 (December 2026)
+
+The rule was to keep a change only if its own workload gets faster, repeatably. All numbers are from an RTX 4090 with the real model, unless stated.
+
+| Experiment | Result | Decision |
+|---|---|---|
+| **P01. Constrained tokens from the short list** | The short list was already in use (`v2.19.0`). But half of the constrained rows of a sampled JSON reply (`top_k` 20) needed the complete scores, because so few tokens are legal between two strings. Then the CPU asked the matcher about most of the 202,048 tokens: 0.55 ms a row. A prefix tree of the tokens (`token_tree.rs`) lists the legal ones directly | **Kept.** At 0.7: voice commands `346 → 431 tok/s`, a long tool call `252 → 274`, JSON with `top_k: 0` `119 → 162`. JSON at 0.6 and 1.0: `184 → 195` and `195 → 207`. The replies are the same to the last byte |
+| P01, first attempt: tokens by first byte | Saved 0.2 of 1.5 ms. JSON allows spaces, and tokens that start with one are a large part of the vocabulary | Replaced by the tree |
+| **P02. Skip draft work nobody can use** | Fewer rows save nothing: the drafter takes 3.1 ms a step either way. If only one of 2 or 4 replies drafts, drafting deeper for it gives 13% or 16% more tokens per second. But that was the case in 1% of steps with 2 replies and never with 4. With 4, up to 18% of steps had 2 or 3 that draft | Not built. Estimated at 1% or less over all |
+| **P03. Reserve one row before 16** | 12 chats at once in a context of 8,192 tokens, three runs each: `28 → 14` pauses, `236 → 241 tok/s`, the same waiting times. The live server did not pause once in 72 hours | Not kept |
+| **P04. One pass over a shared prefix** | With 64K tokens in common, a step takes 26.8 ms for one reply, 27.9 for two and 27.0 for four. Sharing could save the difference at most, about 1 ms | Not built |
+| **P05. Faster search for a cached prefix** | Built and compared with the old search on random cases. For a million tokens `4.1 → 3.5 ms`, for a voice command nothing. The rest is hashing | Not kept |
+| **P05. Only the best token for greedy batches** | Ranking takes 0.06 ms for the best 64 and 0.02 ms for the best one, of 24 ms | Not built |
+| **P06. Zero Entropy** | 8–13% slower with one and with four replies | Stays off |
+| **P06. PASTree** | Scoring neighbouring tokens is what the selector does already. Without it: code +4%, a story −4%, reasoning −6%, four replies −1% | Nothing to add |
+| **P06. Coda** | Speeds up moving paused replies. There are none | Deferred |

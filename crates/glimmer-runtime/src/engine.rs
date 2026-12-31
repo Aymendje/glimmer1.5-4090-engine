@@ -4472,6 +4472,9 @@ enum Limits {
     Matched,
 }
 
+/// Steps in the tree of tokens after which looking at the whole vocabulary is no slower.
+const MOST_TREE_STEPS: usize = 4000;
+
 /// Cheap per-token checks for the guards' current state, computed once per sampled token. They decide
 /// almost the whole vocabulary without running a matcher.
 struct TokenPrefilter {
@@ -4565,6 +4568,23 @@ impl SamplingGuards {
             _ => (None, 0),
         };
         TokenPrefilter { only: None, first_byte, free_flags }
+    }
+
+    /// Every legal token inside a JSON answer or a tool call, or `None` if there are many. Between two strings only
+    /// a few can come next. Then this is far cheaper than asking about the whole vocabulary.
+    fn few_legal_tokens(&self, pre: &TokenPrefilter, tok: &GlimmerTokenizer) -> Option<Vec<u32>> {
+        if pre.free_flags != 0 {
+            return None; // inside free text
+        }
+        let json = self.json.as_ref().filter(|g| g.in_user);
+        let mut legal = match (json, self.tool.as_ref().and_then(|t| t.active_fsm.as_ref())) {
+            (Some(j), None) => tok.tree().accepted(&j.fsm, |fsm, b| fsm.advance_bytes(&[b]), MOST_TREE_STEPS)?,
+            (None, Some(fsm)) => tok.tree().accepted(fsm, |fsm, b| fsm.advance_bytes(&[b]), MOST_TREE_STEPS)?,
+            _ => return None,
+        };
+        // Of the tokens without bytes, only these can be legal here.
+        legal.extend([EOM_ID, EOT_ID, EOS_ID].into_iter().filter(|&id| self.allows_token(id, tok)));
+        Some(legal)
     }
 
     // A tool-only turn has its own end condition. A visible JSON reply, once
@@ -5019,7 +5039,8 @@ fn build_target_dist_guarded(
 ) -> Vec<(u32, f32)> {
     let pre = gd.prefilter(tok);
     let full_vocab = top_k == 0 || top_k >= logits.len();
-    let mut top: Vec<(u32, f32)> = if let Some(only) = &pre.only {
+    let few = if pre.only.is_none() { gd.few_legal_tokens(&pre, tok) } else { None };
+    let mut top: Vec<(u32, f32)> = if let Some(only) = pre.only.as_ref().or(few.as_ref()) {
         scores_of(only, logits).collect()
     } else if full_vocab {
         let mut all = Vec::new();
@@ -5722,6 +5743,7 @@ mod tests {
             in_header(false),
             in_header(true),
         ];
+        let mut listed = 0;
         for start in states {
             assert!(start.failure().is_none());
             // Walk every reachable state up to four tokens deep.
@@ -5730,6 +5752,14 @@ mod tests {
                 let mut next = Vec::new();
                 for gd in frontier {
                     let pre = gd.prefilter(&tok);
+                    if let Some(mut legal) = gd.few_legal_tokens(&pre, &tok) {
+                        legal.sort_unstable();
+                        let all = (0..pieces.len() as u32).chain([EOS_ID, START_ID, MESSAGE_ID, EOM_ID, EOT_ID]);
+                        let mut want: Vec<u32> = all.filter(|&id| gd.allows_token(id, &tok)).collect();
+                        want.sort_unstable();
+                        assert_eq!(legal, want);
+                        listed += 1;
+                    }
                     for id in (0..pieces.len() as u32).chain([START_ID, MESSAGE_ID, EOM_ID, EOT_ID, EOS_ID]) {
                         let want = gd.allows_token(id, &tok);
                         match &pre.only {
@@ -5747,6 +5777,7 @@ mod tests {
                 frontier = next;
             }
         }
+        assert!(listed > 100, "{listed} states with a list");
     }
 
     #[test]

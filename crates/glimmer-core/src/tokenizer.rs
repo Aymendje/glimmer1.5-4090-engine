@@ -1,4 +1,5 @@
 use crate::tool_fsm::{schema_types, tool_properties, TypeSet};
+use crate::token_tree::TokenTree;
 use anyhow::{bail, Context, Result};
 use fancy_regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -44,6 +45,7 @@ pub struct GlimmerTokenizer {
     token_bytes_pool: Vec<u8>,
     id_byte_spans: Vec<(u32, u32)>,
     id_by_bytes: OnceLock<HashMap<Box<[u8]>, u32>>,
+    tree: OnceLock<TokenTree>,
     /// `(left, right)` symbol pair -> `(rank, merged symbol)`.
     merges: HashMap<(u32, u32), (u32, u32), BuildPairHasher>,
     /// Starting symbol for each byte.
@@ -171,6 +173,7 @@ impl GlimmerTokenizer {
             token_bytes_pool,
             id_byte_spans,
             id_by_bytes: OnceLock::new(),
+            tree: OnceLock::new(),
             merges,
             byte_symbol,
             n_token_symbols: n_tokens,
@@ -261,6 +264,7 @@ impl GlimmerTokenizer {
             token_bytes_pool,
             id_byte_spans,
             id_by_bytes: OnceLock::new(),
+            tree: OnceLock::new(),
             merges,
             byte_symbol,
             n_token_symbols: n_tokens,
@@ -268,7 +272,9 @@ impl GlimmerTokenizer {
             chunk_cache: Mutex::default(),
             pre_regex,
         };
-        tok.token_with_bytes(b" "); // build the index now, not during the first request
+        // Build the indexes now, not during the first request.
+        tok.token_with_bytes(b" ");
+        tok.tree();
         Ok(tok)
     }
 
@@ -478,6 +484,13 @@ impl GlimmerTokenizer {
             ids.filter_map(|id| Some((self.token_bytes(id).filter(|b| !b.is_empty())?.into(), id))).collect()
         });
         index.get(bytes).copied()
+    }
+
+    /// All normal tokens by their bytes. The first call builds the tree.
+    pub fn tree(&self) -> &TokenTree {
+        self.tree.get_or_init(|| {
+            TokenTree::new((0..self.id_byte_spans.len() as u32).filter_map(|id| Some((id, self.token_bytes(id)?))))
+        })
     }
 
     /// Return the literal piece string of a special token (`id >= 200_000`), if present.

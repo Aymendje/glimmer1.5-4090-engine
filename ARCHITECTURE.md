@@ -86,6 +86,7 @@ Every architectural decision obeys four non-negotiable invariants:
 - **`json_schema.rs`** (`CompiledSchema`): Compiles a JSON Schema into a node arena (`MAX_SCHEMA_NODES=4096`, `MAX_UNION_ALTERNATIVES=256`). A schema is either enforced exactly or refused with HTTP 400 and the reason: unsupported keywords, `$ref` loops that consume nothing, options of a `oneOf` that can overlap, and schemas nothing can satisfy. `allOf` is merged. Tool parameters use the `lenient` mode, where unsupported keywords are hints.
 - **`json_fsm.rs`** (`JsonFsm`): Byte-level matcher for a compiled schema (`MAX_JSON_DEPTH=256`). Branches share a linked stack and are deduplicated, and the text of free strings isn't stored, so cost doesn't grow with reply length. `tests/json_guard_differential.rs` compares it with an independent validator on random schemas and documents.
 - **`tool_fsm.rs`** (`ToolCallFsm`): Incremental validator for `<atem:parameter name="...">val</atem:parameter>`, enforcing parameter names, required fields and value types.
+- **`token_tree.rs`** (`TokenTree`): All tokens as a prefix tree (420,757 nodes, about 6 MB). Between two strings of a JSON answer or tool call, it lists the few legal tokens by following the matcher, and leaves out everything that starts with an illegal byte sequence.
 - **`digest.rs`**: Parallel hash over the full content of the model files, for the snapshot fingerprint.
 - **`roofline.rs`**: Theoretical RTX 4090 FLOPs/bandwidth ceilings used by `glimmer-bench`.
 
