@@ -4,7 +4,7 @@ pub use decision_check::{check_cutoffs, CacheCopy, CacheRows, CheckedDecision, D
 use crate::abl::AblSwitch;
 use crate::zero_entropy::Race;
 use crate::dflash::{
-    find_suffix_continuation, graft_suffix_into_tree, suffix_draft_enabled, DFlash2Drafter,
+    allocate_joint_trees, find_suffix_continuation, graft_suffix_into_tree, suffix_draft_enabled, DFlash2Drafter,
     DraftTree,
 };
 use crate::kv_cache::{drafter_needs, HybridKvCache, LayerKv, SlotPlan, SwaLayerKv, SwaStorage};
@@ -473,6 +473,8 @@ pub struct GlimmerEngine {
     greedy_argmax: bool,
     split_prefill: bool,
     verify_timer: Option<(CudaEvent, CudaEvent)>,
+    /// For checks: steps with drafts go through the same kernels, but nothing is drafted.
+    pub draft_nothing: bool,
     /// The choices made since the last check. `None` unless they are being checked.
     trace: Option<Trace>,
     /// v2.13.0 (Perf #4a): Static device pointer tables for fused 2-launch 52-layer KV compaction (1 KiB VRAM!).
@@ -677,6 +679,7 @@ impl GlimmerEngine {
             solo_resident: feature("GLIMMER_SOLO_RESIDENT"),
             greedy_argmax: feature("GLIMMER_GREEDY_ARGMAX"),
             split_prefill: feature("GLIMMER_SPLIT_PREFILL"),
+            draft_nothing: false,
             trace: None,
             verify_timer: if feature("GLIMMER_PROFILE_VERIFY") {
                 Some((CudaEvent::timing()?, CudaEvent::timing()?))
@@ -2736,8 +2739,10 @@ impl GlimmerEngine {
         if use_tree {
             // --- v2.10.0–v2.15.0 DDTree 16-Row Tree Verification + Suffix Grafting (100% Lossless!) ---
             let t_dr = Instant::now();
-            let df = self.dflash.as_mut().unwrap();
-            let mut tree = df.draft_tree_slot(
+            let mut tree = if self.draft_nothing {
+                // A single row goes through other kernels, so there is a second one. Whether it is right doesn't matter.
+                crate::dflash::junk_draft(next_tok)
+            } else { self.dflash.as_mut().unwrap().draft_tree_slot(
                 df_slot,
                 &self.stream,
                 &self.cublas,
@@ -2755,10 +2760,10 @@ impl GlimmerEngine {
                 self.opts.use_cuda_graphs,
                 params.temperature,
                 params.race(),
-            )?;
+            )? };
             // Research 6.2 (Graft / Hybrid Verified Decoding): text copied from the prompt or the reply so
             // far replaces the drafter's weakest proposals. Everything is verified by the target model.
-            if suffix_draft_enabled() && max_offer >= 2 && history_tokens.len() >= 16 {
+            if suffix_draft_enabled() && !self.draft_nothing && max_offer >= 2 && history_tokens.len() >= 16 {
                 if let Some((mlen, chain)) = find_suffix_continuation(history_tokens, next_tok, max_offer.min(15)) {
                     // The scheduler reserved cache pages for `next_tok` plus `max_offer` drafts.
                     graft_suffix_into_tree(&mut tree, &chain, mlen, max_offer + 1);
@@ -3095,7 +3100,9 @@ impl GlimmerEngine {
                     }
                 })
                 .collect();
-            let trees = {
+            let trees = if self.draft_nothing {
+                allocate_joint_trees(next_toks, &vec![0; b], &vec![1; b], 16, 1, 0.0, |_, _, _, _| Ok(()))?
+            } else {
                 let df = self.dflash.as_mut().unwrap();
                 df.draft_trees_batched(
                     df_slots,

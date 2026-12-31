@@ -87,9 +87,9 @@ impl Row {
     }
 }
 
-/// A reply, and for each of its tokens the best legal ones with their scores. The first token comes from the
-/// prompt's scores and has none here.
-#[derive(Default)]
+/// A reply, and for each of its tokens the best legal ones with their scores. Some runs leave out the first token,
+/// which comes from the prompt's scores.
+#[derive(Default, PartialEq)]
 pub(super) struct Scored {
     pub tokens: Vec<u32>,
     pub best: Vec<Vec<(u32, f64)>>,

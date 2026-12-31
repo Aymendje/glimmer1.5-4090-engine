@@ -2629,6 +2629,14 @@ pub fn find_suffix_continuation(
     Some((mlen, chain))
 }
 
+/// A tree of `root` and one draft that is as good as random. For checks.
+pub(crate) fn junk_draft(root: u32) -> DraftTree {
+    let node = |token, parent, depth, anc_mask, children| DraftTreeNode { token, parent, depth, anc_mask, children, score: 1.0 };
+    let mut tree = DraftTree { nodes: vec![node(root, -1, 0, 1, vec![1]), node(root, 0, 1, 3, Vec::new())], depths: [0; 16], masks: [1; 16] };
+    (tree.depths[1], tree.masks[1]) = (1, 3);
+    tree
+}
+
 /// Losslessly graft a retrieved suffix continuation chain into a DDTree of at most `max_nodes` nodes
 /// (Research 6.2). The caller has reserved cache pages for exactly that many rows, so the tree must
 /// not grow past it.
