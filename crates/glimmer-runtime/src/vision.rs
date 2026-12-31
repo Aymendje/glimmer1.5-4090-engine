@@ -432,6 +432,12 @@ struct VisionShape {
     pos_grid_side: usize,
 }
 
+/// The side of the square grid that `positions` embeddings form, if they do.
+fn grid_side(positions: u64) -> Option<usize> {
+    let side = (positions as f64).sqrt().round() as u64;
+    (side > 0 && side.checked_mul(side) == Some(positions)).then_some(side as usize)
+}
+
 impl VisionShape {
     fn of(gguf: &GgufFile, d_model: usize) -> Result<Self> {
         expect_architecture(&gguf.kv, "clip")?;
@@ -442,7 +448,10 @@ impl VisionShape {
         };
         let n_layers = whole_number(&gguf.kv, "clip.vision.block_count", 50)?;
         ensure!((1..=64).contains(&n_layers), "clip.vision.block_count is {n_layers}, expected 1 to 64");
-        let positions = gguf.tensors.get("v.position_embd.weight").and_then(|t| t.dims.get(1)).copied().unwrap_or(0);
+        let positions = gguf.check_data("v.position_embd.weight")?;
+        let pos_grid_side = positions.dims.get(1).and_then(|&n| grid_side(n)).with_context(|| {
+            format!("GGUF tensor v.position_embd.weight has shape {:?}, expected a square number of positions", positions.dims)
+        })?;
         let shape = Self {
             n_layers,
             d_vit: fixed("clip.vision.embedding_length", 1536)?,
@@ -453,10 +462,9 @@ impl VisionShape {
             proj_dim: fixed("clip.vision.projection_dim", d_model)?,
             eps: positive_number(&gguf.kv, "clip.vision.attention.layer_norm_epsilon", 1e-5)?,
             has_patch_embd_1: gguf.tensors.contains_key("v.patch_embd.weight.1"),
-            // At least 1, so that a missing or empty tensor doesn't pass for a grid without positions.
-            pos_grid_side: ((positions as f64).sqrt().round() as usize).max(1),
+            pos_grid_side,
         };
-        gguf.check_tensor("v.position_embd.weight", &[shape.d_vit, shape.pos_grid_side * shape.pos_grid_side])?;
+        gguf.expect_dims("v.position_embd.weight", &[shape.d_vit, pos_grid_side * pos_grid_side])?;
         for (name, dims) in shape.tensors() {
             let got = gguf.check_tensor(&name, &dims)?.dtype;
             let wanted = if dims.len() == 1 { GgmlType::F32 } else { GgmlType::F16 };
@@ -2025,9 +2033,13 @@ mod tests {
         refused(&|f| f.tensor("v.blk.0.ffn_up.weight").dims.reverse(), &["v.blk.0.ffn_up.weight", "[8960, 1536]"]);
         refused(&|f| f.tensor("v.blk.0.ffn_up.bias").dims[0] = 8959, &["v.blk.0.ffn_up.bias"]);
         refused(&|f| f.tensor("v.patch_embd.weight.1").dims[2] = 1, &["v.patch_embd.weight.1"]);
-        for positions in [0, 1000] {
-            refused(&|f| f.tensor("v.position_embd.weight").dims[1] = positions, &["v.position_embd.weight"]);
+        for dims in [vec![1536, 0], vec![1536, 1000], vec![1535, 1024], vec![1536], vec![0, usize::MAX], vec![usize::MAX, 0], vec![1, 1 << 40]] {
+            refused(&|f| f.tensor("v.position_embd.weight").dims = dims.clone(), &["v.position_embd.weight"]);
         }
+        refused(&|f| f.tensors.retain(|t| t.name != "v.position_embd.weight"), &["missing", "v.position_embd.weight"]);
+        assert_eq!([1, 1024, 1 << 32].map(grid_side), [Some(1), Some(32), Some(1 << 16)]);
+        // The root of the largest is rounded up to 2^32, whose square no longer fits.
+        assert_eq!([0, 2, 1000, 1023, u64::MAX].map(grid_side), [None; 5]);
         refused(&|f| f.cut = 1, &["out of bounds"]);
         refused(&|f| f.tensors.retain(|t| t.name != "v.blk.49.attn_out.bias"), &["missing", "v.blk.49.attn_out.bias"]);
     }

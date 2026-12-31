@@ -1,4 +1,4 @@
-use crate::weights::{list_files, FileStamp};
+use crate::weights::{list_files, only_one, FileStamp};
 use anyhow::{bail, ensure, Context, Result};
 use glimmer_cuda::runtime::{CudaStream, GpuBuf};
 use std::path::{Path, PathBuf};
@@ -36,12 +36,12 @@ pub struct AblSwitch {
     pub vram_bytes: usize,
 }
 
-/// The first `.abl*` file by name, if there is one.
+/// The only `.abl*` file, if there is one.
 fn find_abl_file(model_dir: &Path) -> Result<Option<PathBuf>> {
     let found = list_files(model_dir, |name, path| {
         [".abl2", ".abl3", ".ablq"].iter().any(|ext| name.ends_with(ext)) && path.is_file()
     })?;
-    Ok(found.into_iter().next())
+    only_one(found, "the .abl2 file", model_dir)
 }
 
 fn read_i32_le(data: &[u8], off: &mut usize) -> Result<i32> {
@@ -263,6 +263,17 @@ mod tests {
     }
 
     fn parse(data: &[u8]) -> Result<AblFile> { AblFile::parse(data, LAYERS, WIDTH, 2.0) }
+
+    #[test]
+    fn two_sidecars_are_refused() {
+        let dir = crate::test_files::Dir::new("sidecars");
+        assert_eq!(find_abl_file(&dir.0).unwrap(), None);
+        for name in [".hidden.abl2", "switch.ABL2", "switch.abl2.json"] { std::fs::write(dir.0.join(name), "x").unwrap(); }
+        assert_eq!(find_abl_file(&dir.0).unwrap(), Some(dir.0.join("switch.ABL2")));
+        std::fs::write(dir.0.join("other.ablq"), "x").unwrap();
+        let err = find_abl_file(&dir.0).unwrap_err().to_string();
+        assert!(err.contains("keep only one"), "{err}");
+    }
 
     #[test]
     fn a_damaged_sidecar_is_refused_and_never_loses_its_gate() {

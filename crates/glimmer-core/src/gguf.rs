@@ -242,13 +242,14 @@ impl GgufFile {
         for _ in 0..n_tensors {
             let name = cur.string()?;
             let ndim = cur.u32()? as usize;
-            ensure!(ndim <= 8, "GGUF tensor {name} has {ndim} dimensions");
+            ensure!((1..=8).contains(&ndim), "GGUF tensor {name} has {ndim} dimensions");
             let mut dims = Vec::with_capacity(ndim);
             for _ in 0..ndim {
                 dims.push(cur.u64()?);
             }
             let elements = dims.iter().try_fold(1u64, |n, &d| n.checked_mul(d));
-            ensure!(elements.is_some_and(|n| n < 1 << 48), "GGUF tensor {name} has impossible dimensions {dims:?}");
+            // An empty tensor is of no use either, and its other dimensions could be anything.
+            ensure!(elements.is_some_and(|n| (1..1 << 48).contains(&n)), "GGUF tensor {name} has impossible dimensions {dims:?}");
             let dtype = GgmlType::from_u32(cur.u32()?);
             let offset = cur.u64()?;
             ensure!(offset % alignment as u64 == 0, "GGUF tensor {name} is at {offset}, not a multiple of {alignment}");
@@ -723,6 +724,14 @@ mod tests {
         assert_eq!(open(&good).unwrap(), vec![1.5; 8]);
         for len in 0..good.len() {
             assert!(open(&good[..len]).is_err(), "truncated to {len} bytes");
+        }
+        // Dimensions whose product is 0 or too large, or none at all.
+        let shape = |dims: &[u64]| [&(dims.len() as u32).to_le_bytes()[..], &dims.iter().flat_map(|d| d.to_le_bytes()).collect::<Vec<u8>>()].concat();
+        let at = good.windows(20).position(|w| w == shape(&[4, 2])).unwrap();
+        for dims in [&[0, 2][..], &[4, 0], &[0, u64::MAX], &[u64::MAX, 0], &[u64::MAX, 2], &[1 << 24, 1 << 24], &[]] {
+            let bad = [&good[..at], &shape(dims), &good[at + 20..]].concat();
+            let err = open(&bad).unwrap_err().to_string();
+            assert!(err.contains("impossible dimensions") || err.contains("has 0 dimensions"), "{dims:?}: {err}");
         }
         // Any single damaged byte may or may not matter, but it must never panic.
         for i in 0..good.len() {

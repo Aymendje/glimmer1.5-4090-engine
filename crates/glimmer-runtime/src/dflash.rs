@@ -279,6 +279,15 @@ pub struct DFlash2Drafter {
     pub total_vram_bytes: usize,
 }
 
+/// Bytes of FP16 inputs that a pass over 16 rows needs. Up to three matrices run at once, and their inputs
+/// are 256 KiB apart. The widest, `ffn_down`, runs alone.
+const PASS_INPUT_BYTES: usize = 3 * 256 * 1024;
+
+/// Size of the drafter's FP16 inputs: the target layers of a chunk side by side, or those of one pass.
+fn input_scratch_bytes(chunk: usize, n_taps: usize, d_model: usize) -> usize {
+    (chunk * n_taps * d_model * 2).max(PASS_INPUT_BYTES)
+}
+
 fn load_drafter_linear(
     gguf: &GgufFile,
     name: &str,
@@ -610,7 +619,7 @@ impl DFlash2Drafter {
 
         // Pre-allocate scratch buffers (inject scratch capped at 512 tokens -> saves ~50 MiB at ubatch=1024!)
         let ws_taps = GpuBuf::alloc(ubatch * n_taps * d_model * 4)?;
-        let ws_x16 = GpuBuf::alloc(inj_cap * n_taps * d_model * 2)?;
+        let ws_x16 = GpuBuf::alloc(input_scratch_bytes(inj_cap, n_taps, d_model))?;
         let ws_enc = GpuBuf::alloc(inj_cap * d_model * 4)?;
         let ws_inj_k = GpuBuf::alloc(inj_cap * kv_dim * 4)?;
         let ws_inj_v = GpuBuf::alloc(inj_cap * kv_dim * 4)?;
@@ -2905,6 +2914,19 @@ mod tests {
             Tensor { name: t.name, dims, dtype }
         }).collect();
         file
+    }
+
+    #[test]
+    fn a_pass_fits_into_the_scratch_of_the_smallest_chunk() {
+        let shape = DrafterShape::read(&HashMap::new(), &hparams()).unwrap();
+        let rows = |width: usize| shape.block_size * width * 2;
+        for (chunk, taps) in [(32, 1), (32, 2), (57, 1), (512, 1), (512, 5)] {
+            let bytes = input_scratch_bytes(chunk, taps, shape.d_model);
+            assert!(bytes >= chunk * taps * shape.d_model * 2, "a chunk of {chunk}, {taps} layers");
+            assert!(rows(shape.d_model) <= 256 * 1024 && 2 * 256 * 1024 + rows(shape.d_model) <= bytes, "three at once");
+            assert!(rows(shape.d_ff) <= bytes && rows(taps * shape.d_model) <= bytes, "the widest alone");
+        }
+        assert_eq!(input_scratch_bytes(512, 5, 6656), 34_078_720, "unchanged for the real drafter");
     }
 
     #[test]

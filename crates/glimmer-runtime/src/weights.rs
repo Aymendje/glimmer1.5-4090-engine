@@ -157,7 +157,7 @@ pub(crate) fn list_files(model_dir: &Path, is_it: impl Fn(&str, &Path) -> bool) 
 }
 
 /// The only one of `found`, if there is any. Which of several comes first would be up to chance.
-fn only_one(mut found: Vec<PathBuf>, what: &str, model_dir: &Path) -> Result<Option<PathBuf>> {
+pub(crate) fn only_one(mut found: Vec<PathBuf>, what: &str, model_dir: &Path) -> Result<Option<PathBuf>> {
     ensure!(
         found.len() <= 1,
         "found {} candidates for {what} in {}: {found:?}; keep only one",

@@ -273,7 +273,7 @@ With `reasoning_effort: "off"`, this model rarely calls a tool. It answers direc
 
 ### Upgrading from `v2.21.1`
 
-- **Model folder**: the server checks every tensor's shape, type and place in its file before loading it, and stops with the name of the first one that can't work. That includes the picture encoder and the `.abl2` file. Two drafters or two picture encoders in the folder are an error, as two main models were already; hidden files don't count.
+- **Model folder**: the server checks every tensor's shape, type and place in its file before loading it, and stops with the name of the first one that can't work. That includes the picture encoder and the `.abl2` file. Two drafters, two picture encoders or two `.abl2` files in the folder are an error, as two main models were already; hidden files don't count.
 - **Saved cache**: stays valid. If a model file is replaced while the server is starting, saving is off until the next start.
 
 ### Upgrading from `v2.19.0`
