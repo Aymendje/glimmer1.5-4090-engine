@@ -10,7 +10,10 @@ use anyhow::{ensure, Context, Result};
 use crate::dflash::DraftTree;
 use glimmer_core::tokenizer::{GlimmerTokenizer, EOS_ID, EOT_ID, MESSAGE_ID};
 use crate::paged_kv::PAGE_SIZE;
-use glimmer_cuda::runtime::{rt_batch_top64, CudaStream, GpuBuf, PinnedHostBuf, VocabOrder};
+use glimmer_cuda::runtime::{
+    rt_batch_softcap_argmax, rt_batch_top64, rt_logit_softcap_argmax, CudaGraphExec, CudaStream, GpuBuf, PinnedHostBuf, VocabOrder,
+};
+use std::collections::HashMap;
 
 /// What one row of a step was given. Its scores are for the token after that.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -170,7 +173,114 @@ pub(super) fn difference(got: &[(u32, f32)], want: &[(u32, f64)]) -> Option<Stri
     Some(format!("place {at}: token {} with {} instead of {} with {}", got[at].0, got[at].1, want[at].0, want[at].1))
 }
 
+/// Scores by token, each row with ties in a place where the wrong order would show.
+fn tied_rows(vocab: usize) -> Vec<(&'static str, Vec<f32>)> {
+    let noise = |seed: u64| -> Vec<f32> {
+        let mut state = seed;
+        (0..vocab).map(|_| {
+            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            ((state >> 33) % 80) as f32 * 0.125 - 30.0
+        }).collect()
+    };
+    let special = 200_000; // the first of the special tokens, which a shortlist moves to the front
+    let with = |seed: u64, at: &[(usize, f32)]| { let mut row = noise(seed); at.iter().for_each(|&(id, v)| row[id] = v); row };
+    let last_places: Vec<(usize, f32)> = (0..60).map(|i| (1000 + 3301 * i, 5.0 + i as f32 * 0.125))
+        .chain([2_048, 2_049, 60_000, 150_000, 199_999, special + 1, special + 8, vocab - 1].map(|id| (id, 4.0))).collect();
+    let near: Vec<(usize, f32)> = (0..90).map(|i| (vocab - 1 - 2207 * i, f32::from_bits(4f32.to_bits() + (i % 3) as u32))).collect();
+    let zeros: Vec<(usize, f32)> = (0..100).map(|i| (7 + 1999 * i, if i % 2 == 0 { 0.0 } else { -0.0 })).collect();
+    vec![
+        ("first place: token 2048 and the end of the text", with(1, &[(2_048, 9.0), (EOS_ID as usize, 9.0)])),
+        ("first place: both ends of each part", with(2, &[(vocab - 1, 9.0), (special, 9.0), (special - 1, 9.0), (2_047, 9.0)])),
+        ("places 61 to 64: ordinary and special tokens", with(3, &last_places)),
+        ("many near ties", with(4, &near)),
+        ("zeros of both signs", with(5, &zeros)),
+        ("all equal", vec![1.5; vocab]),
+        ("only the noise", noise(6)),
+    ]
+}
+
 impl GlimmerEngine {
+    /// Put scores with ties where the model writes its own, and compare what the engine chooses from them with the
+    /// definition: the best score first, and among equal scores the lower token. Returns how many choices were checked.
+    ///
+    /// This covers one row and several, with and without CUDA graphs, the short list and complete rows, and logprobs.
+    /// With `GLIMMER_DRAFT_VOCAB`, the rows of the output matrix are in another order, which must not show.
+    pub fn check_ties(&mut self) -> Result<usize> {
+        let vocab = self.weights.hparams.vocab_size;
+        let order = self.weights.order;
+        let rows = tied_rows(vocab);
+        let stored: Vec<f32> = rows.iter().flat_map(|(_, r)| (0..vocab as u32).map(|p| r[order.id(p) as usize])).collect();
+        let sampled = SampleParams { temperature: 0.7, top_p: 1.0, min_p: 0.0, ..Default::default() };
+        let settings: Vec<SampleParams> = [(1, 1.0), (2, 1.0), (20, 0.9), (61, 1.0), (62, 1.0), (63, 1.0), (64, 1.0), (64, 0.97)]
+            .iter().map(|&(top_k, top_p)| SampleParams { top_k, top_p, ..sampled }).collect();
+        let mut checked = 0;
+        // Several rows, as in a drafted or batched step.
+        for (n, graph) in [(1, false), (rows.len(), false), (1, true), (rows.len(), true)] {
+            self.ws.logits_m16.copy_from_f32(&stored[..n * vocab], &self.stream)?;
+            let ws = &self.ws;
+            let rank = || -> Result<()> {
+                rt_batch_softcap_argmax(&self.stream, &ws.logits_m16, n as i32, vocab as i32, 1.0, 0.0, true, order,
+                    Some(&ws.d_argmax_m16), Some(&ws.ws_top64_tmp))?;
+                rt_batch_top64(&self.stream, &ws.logits_m16, n as i32, vocab as i32, order, &ws.d_top64_ids, &ws.d_top64_vals, &ws.ws_top64_tmp)
+            };
+            if graph {
+                self.stream.sync()?;
+                CudaGraphExec::capture(&self.stream, rank)?.launch(&self.stream)?;
+                self.stream.sync()?;
+            } else {
+                rank()?;
+            }
+            let (mut best, mut ids) = (vec![0u8; n * 4], vec![0u8; n * 256]);
+            ws.d_argmax_m16.copy_to_host(&mut best, &self.stream)?;
+            ws.d_top64_ids.copy_to_host(&mut ids, &self.stream)?;
+            ws.d_top64_vals.copy_to_f32(&mut self.host_top64_vals[..n * 64], &self.stream)?;
+            self.stream.sync()?;
+            let id = |b: &[u8]| u32::from_le_bytes(b.try_into().unwrap());
+            self.host_top64_ids.iter_mut().zip(ids.chunks_exact(4)).for_each(|(to, b)| *to = id(b));
+            for (r, (name, row)) in rows[..n].iter().enumerate() {
+                let what = format!("\"{name}\", row {r} of {n}, graph {graph}");
+                let want = ranked(row, 1, |_| true)[0].0;
+                let got = [id(&best[r * 4..r * 4 + 4]), self.host_top64_ids[r * 64], self.best_legal(self.host_top64_ids[r * 64], r, None)?];
+                ensure!(got == [want; 3], "{what}: the best token is {want}, not {got:?}");
+                for p in &settings {
+                    let dist = self.row_dist(r, p, None)?.0;
+                    if let Some(problem) = difference(&dist, &definition(row, p, |_| true)) {
+                        anyhow::bail!("{what}, top-k {}, top-p {}: {problem}", p.top_k, p.top_p);
+                    }
+                }
+                self.fetch_logits_m16_rows(r, 1)?;
+                ensure!(self.host_logits_m16_slice()[r * vocab..][..vocab].iter().zip(row).all(|(a, b)| a == b), "{what}: another complete row");
+                checked += 2 + settings.len();
+            }
+        }
+        // One row, as after reading a prompt.
+        let greedy = SampleParams { temperature: 0.0, ..sampled };
+        let empty = HashMap::new();
+        for (r, (name, row)) in rows.iter().enumerate() {
+            self.ws.logits.copy_from_f32(&stored[r * vocab..(r + 1) * vocab], &self.stream)?;
+            rt_logit_softcap_argmax(&self.stream, &self.ws.logits, vocab as i32, 1.0, 0.0, order, Some(&self.ws.d_argmax))?;
+            let top_k_100 = SampleParams { top_k: 100, ..sampled }; // more than the short list has
+            for p in settings.iter().chain([&greedy, &top_k_100]) {
+                for want_logprobs in [false, true] {
+                    let p = SampleParams { want_logprobs, top_logprobs: 20, ..*p };
+                    let what = format!("\"{name}\", after a prompt, temperature {}, top-k {}, logprobs {want_logprobs}", p.temperature, p.top_k);
+                    let mut rng = 0x5EED ^ checked as u64;
+                    let (token, logprob) = self.sample_from_prefill_logits(&p, &mut rng, &empty, None, None)?;
+                    let list = if p.temperature > 0.0 { definition(row, &p, |_| true) } else { ranked(row, 1, |_| true) };
+                    ensure!(list.iter().any(|x| x.0 == token), "{what}: token {token} is none of {} tokens", list.len());
+                    if let Some(lp) = logprob {
+                        let text = |id: u32| self.tokenizer.decode_token(id);
+                        let want: Vec<String> = ranked(row, 20, |_| true).iter().map(|x| text(x.0)).collect();
+                        let got: Vec<String> = lp.top_logprobs.into_iter().map(|t| t.token).collect();
+                        ensure!(got == want && lp.token == text(token), "{what}: the alternatives are {got:?} and not {want:?}");
+                    }
+                    checked += 1;
+                }
+            }
+        }
+        Ok(checked)
+    }
+
     /// Note every choice from now on, or stop doing so. Not for requests with penalties or a logit bias.
     pub fn trace_decisions(&mut self, on: bool) {
         self.trace = on.then(Trace::default);

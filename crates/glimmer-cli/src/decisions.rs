@@ -339,6 +339,8 @@ fn write(e: &mut GlimmerEngine, args: &Args, name: &str, sample: SampleParams, b
 
 pub(super) fn run(e: &mut GlimmerEngine, args: &Args) -> Result<()> {
     ensure!(e.dflash.is_some(), "this check needs the drafter");
+    println!("PASS ties: {} choices from scores with ties, output matrix {}", e.check_ties()?,
+        if e.weights.is_output_permuted() { "in another order" } else { "in order" });
     e.trace_decisions(true);
     let base = SampleParams { max_tokens: args.max_tokens, temperature: 0.8, ..SampleParams::default() };
     let settings = [

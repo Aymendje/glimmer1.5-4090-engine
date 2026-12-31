@@ -5,7 +5,8 @@ use anyhow::{ensure, Result};
 use glimmer_cuda::runtime::{
     rt_abl_gate_dot, rt_add_f32, rt_batch_softcap_argmax, rt_batch_softcap_top64, rt_batch_top16, rt_batch_top64,
     rt_exl3_linear_epilogue, rt_logit_softcap_argmax, rt_postnorm_abl_res_add, rt_rmsnorm, rt_sigmoid_mul, rt_swiglu,
-    rt_vit_rope_2d, CublasHandle, CudaStream, GpuBuf, VocabOrder,
+    rt_vit_add_bias_residual_off, rt_vit_attn, rt_vit_avgpool_2x2, rt_vit_gather_rows, rt_vit_layernorm, rt_vit_pixel_shuffle,
+    rt_vit_resize_patchify_rgb8, rt_vit_rope_2d, CublasHandle, CudaStream, GpuBuf, VocabOrder,
 };
 
 const VOCAB: usize = 202_048;
@@ -35,7 +36,9 @@ pub fn run() -> Result<()> {
     exl3_in_place(&stream)?;
     exl3_long(&stream)?;
     abl(&stream)?;
-    vision_rope(&stream)
+    vision_rope(&stream)?;
+    vision_layers(&stream)?;
+    failed_launch(&stream)
 }
 
 fn read_f32(buf: &GpuBuf, n: usize, stream: &CudaStream) -> Result<Vec<f32>> {
@@ -421,5 +424,141 @@ fn vision_rope(stream: &CudaStream) -> Result<()> {
         }
         println!("PASS vision rotary embedding: {n_tok} patches");
     }
+    Ok(())
+}
+
+fn read_all(buf: &GpuBuf, n: usize, stream: &CudaStream) -> Result<Vec<f32>> {
+    let mut out = vec![0.0f32; n];
+    buf.copy_to_f32(&mut out, stream)?;
+    stream.sync()?;
+    Ok(out)
+}
+
+fn ints(v: &[i32], stream: &CudaStream) -> Result<GpuBuf> {
+    GpuBuf::from_bytes(&v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>(), stream)
+}
+
+/// The other kernels of the vision encoder with as many patches as the largest pair of frames has, and one less.
+/// Every row is checked, so one that is left out or taken from another place shows.
+fn vision_layers(stream: &CudaStream) -> Result<()> {
+    const HEADS: usize = 16;
+    const DIM: usize = 96;
+    const D: usize = HEADS * DIM;
+    for n in [65_535usize, 65_536] {
+        let rows = n as i32;
+        // Attention. A key is its patch number in binary, six times over, and a query asks for one patch. That one
+        // outweighs all others by far, so the answer is its value. Values are different in every patch and head.
+        let code = |t: usize, i: usize| if t >> (i % 16) & 1 == 1 { 4.0f32 } else { -4.0 };
+        let value = |t: usize, h: usize, i: usize| ((t * 31 + h * 7 + i * 13) % 1021) as f32 / 512.0 - 1.0; // exact in FP16
+        let k: Vec<f32> = (0..n * D).map(|at| code(at / D, at % DIM)).collect();
+        let v: Vec<f32> = (0..n * D).map(|at| value(at / D, at / DIM % HEADS, at % DIM)).collect();
+        let (d_k, d_v) = (GpuBuf::from_f32(&k, stream)?, GpuBuf::from_f32(&v, stream)?);
+        drop((k, v));
+        let (d_o, scratch) = (GpuBuf::alloc(n * D * 4)?, GpuBuf::alloc(n * D * 4)?);
+        // Everything, then windows of 1,024 patches like those of the sparse layers. The last one can be shorter.
+        for global in [true, false] {
+            let window = |t: usize| if global { (0, n) } else { (t / 1024 * 1024, (t / 1024 * 1024 + 1024).min(n)) };
+            let target = |t: usize, h: usize| {
+                let (from, to) = window(t);
+                match t % 4 { 0 => from, 1 => to - 1, _ => from + (t * 40_503 + h * 977) % (to - from) }
+            };
+            let q: Vec<f32> = (0..n * D).map(|at| code(target(at / D, at / DIM % HEADS), at % DIM)).collect();
+            let d_q = GpuBuf::from_f32(&q, stream)?;
+            let (from, to): (Vec<i32>, Vec<i32>) = (0..n).map(|t| window(t)).map(|(a, b)| (a as i32, b as i32)).unzip();
+            let (d_from, d_to) = (ints(&from, stream)?, ints(&to, stream)?);
+            let bounds = if global { (None, None) } else { (Some(&d_from), Some(&d_to)) };
+            rt_vit_attn(stream, &d_q, &d_k, &d_v, &d_o, &scratch, bounds.0, bounds.1, rows, global)?;
+            let o = read_all(&d_o, n * D, stream)?;
+            for (at, &got) in o.iter().enumerate() {
+                let (t, h, i) = (at / D, at / DIM % HEADS, at % DIM);
+                let want = value(target(t, h), h, i);
+                ensure!((got - want).abs() < 2e-3, "attention, {n} patches, global {global}: patch {t}, head {h}, number {i} is {got} and not {want}");
+            }
+        }
+        drop((d_k, scratch));
+
+        // Moving rows, with the first and the last changing places.
+        let perm: Vec<i32> = (0..rows).rev().collect();
+        rt_vit_gather_rows(stream, &d_v, &ints(&perm, stream)?, &d_o, rows, D as i32)?;
+        let o = read_all(&d_o, n * D, stream)?;
+        for (at, &got) in o.iter().enumerate() {
+            let t = n - 1 - at / D;
+            ensure!(got == value(t, at / DIM % HEADS, at % DIM), "moving rows, {n} patches: row {}, number {}", at / D, at % D);
+        }
+
+        // Normalizing, and adding a bias and what was there before.
+        let mut rng = Rng(31);
+        let (w, b) = (numbers(&mut rng, D), numbers(&mut rng, D));
+        let (d_w, d_b) = (GpuBuf::from_f32(&w, stream)?, GpuBuf::from_f32(&b, stream)?);
+        rt_vit_layernorm(stream, &d_v, &d_w, &d_b, &d_o, rows, D as i32, 1e-5)?;
+        let normed = read_all(&d_o, n * D, stream)?;
+        rt_vit_add_bias_residual_off(stream, &d_o, 0, &d_v, 0, &d_b, 0, rows, D as i32)?;
+        let added = read_all(&d_o, n * D, stream)?;
+        for t in 0..n {
+            let x: Vec<f64> = (0..D).map(|i| f64::from(value(t, i / DIM, i % DIM))).collect();
+            let mean = x.iter().sum::<f64>() / D as f64;
+            let var = x.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / D as f64;
+            for i in 0..D {
+                let want = (x[i] - mean) / (var + 1e-5).sqrt() * f64::from(w[i]) + f64::from(b[i]);
+                let (got, sum) = (f64::from(normed[t * D + i]), f64::from(added[t * D + i]));
+                ensure!((got - want).abs() < 1e-4, "normalizing, {n} patches: row {t}, number {i} is {got} and not {want}");
+                ensure!((sum - (got + x[i] + f64::from(b[i]))).abs() < 1e-5, "adding, {n} patches: row {t}, number {i} is {sum}");
+            }
+        }
+        println!("PASS vision layers: {n} patches, attention over all and in windows, moving, normalizing, adding");
+    }
+
+    // 256 x 256 patches, halved in both directions and then folded four into one, as for a pair of frames.
+    let side = 256usize;
+    let value = |y: usize, x: usize, c: usize| ((y * 263 + x * 7 + c * 3) % 4093) as f32;
+    let src: Vec<f32> = (0..side * side * D).map(|at| value(at / D / side, at / D % side, at % D)).collect();
+    let (d_src, d_half) = (GpuBuf::from_f32(&src, stream)?, GpuBuf::alloc(side * side / 4 * D * 4)?);
+    rt_vit_avgpool_2x2(stream, &d_src, &d_half, side as i32, side as i32, D as i32)?;
+    let half = read_all(&d_half, side * side / 4 * D, stream)?;
+    let of = |y: usize, x: usize, c: usize| (0..4).map(|i| value(2 * y + i / 2, 2 * x + i % 2, c)).sum::<f32>() / 4.0;
+    for (at, &got) in half.iter().enumerate() {
+        let (y, x, c) = (at / D / 128, at / D % 128, at % D);
+        ensure!(got == of(y, x, c), "halving: {y}, {x}, number {c} is {got}");
+    }
+    let perm: Vec<i32> = (0..64 * 64).flat_map(|o| (0..4).map(move |s| ((o / 64 * 2 + s / 2) * 128 + o % 64 * 2 + s % 2) as i32)).collect();
+    rt_vit_pixel_shuffle(stream, &d_half, &ints(&perm, stream)?, &d_src, 4096, D as i32)?;
+    let folded = read_all(&d_src, 4096 * 4 * D, stream)?;
+    for (at, &got) in folded.iter().enumerate() {
+        let (o, c, s) = (at / (4 * D), at % (4 * D) / 4, at % 4);
+        ensure!(got == of(o / 64 * 2 + s / 2, o % 64 * 2 + s % 2, c), "folding: token {o}, number {c}, part {s} is {got}");
+    }
+    drop((d_src, d_half));
+
+    // A picture of 3,584 x 3,584 pixels, cut into 65,536 patches without changing its size.
+    let (pixels, patch) = (3584usize, 14usize);
+    let colour = |y: usize, x: usize, c: usize| ((y * 5 + x * 3 + c * 101) % 256) as u8;
+    let rgb: Vec<u8> = (0..pixels * pixels * 3).map(|at| colour(at / 3 / pixels, at / 3 % pixels, at % 3)).collect();
+    let (mean, std) = ([0.5f32, 0.4, 0.3], [0.25f32, 0.5, 0.2]);
+    let size = 3 * patch * patch;
+    let d_out = GpuBuf::alloc(side * side * size * 4)?;
+    let p = pixels as i32;
+    rt_vit_resize_patchify_rgb8(stream, &GpuBuf::from_bytes(&rgb, stream)?, &d_out, p, p, p, p, patch as i32, mean, std)?;
+    stream.sync()?;
+    for (at, &got) in read_all(&d_out, side * side * size, stream)?.iter().enumerate() {
+        let (t, c, k) = (at / size, at % size / (patch * patch), at % (patch * patch));
+        let want = (f32::from(colour(t / side * patch + k / patch, t % side * patch + k % patch, c)) / 255.0 - mean[c]) / std[c];
+        ensure!((got - want).abs() < 1e-5, "patches: patch {t}, colour {c}, pixel {k} is {got} and not {want}");
+    }
+    println!("PASS vision grid: 65,536 patches cut, halved and folded into 4,096 tokens");
+    Ok(())
+}
+
+/// A launch returns nothing, so one that fails has to show at the next sync, once, and not hurt what follows.
+fn failed_launch(stream: &CudaStream) -> Result<()> {
+    let ones = GpuBuf::from_f32(&[1.0; 1536], stream)?;
+    let pos = ints(&[1], stream)?;
+    stream.sync()?;
+    eprintln!("The next message is expected:");
+    rt_vit_rope_2d(stream, &ones, &ones, &pos, &pos, 0, 10_000.0)?; // a grid of 0
+    ensure!(stream.sync().is_err(), "a launch that failed was not reported");
+    stream.sync()?;
+    rt_vit_rope_2d(stream, &ones, &ones, &pos, &pos, 1, 10_000.0)?;
+    ensure!(read_all(&ones, 1536, stream)?[0] != 1.0, "nothing runs after a launch that failed");
+    println!("PASS a launch that fails is reported, and the next one runs");
     Ok(())
 }
