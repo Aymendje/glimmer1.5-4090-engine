@@ -127,7 +127,9 @@ impl Exl3Blob {
         let mmap = unsafe { Mmap::map(&file)? };
         let mut records = HashMap::with_capacity(inv.records.len());
         for rec in inv.records {
-            records.insert(rec.name.clone(), rec);
+            if let Some(twice) = records.insert(rec.name.clone(), rec) {
+                bail!("dense_exl3.txt lists {} twice", twice.name);
+            }
         }
         Ok(Self { mmap, records })
     }
@@ -145,6 +147,8 @@ impl Exl3Blob {
         let svh_end = suh_end + 2 * n as u128;
         let tile_words = u128::from(rec.k2) * 4;
         let tr_end = svh_end + (k as u128 / 16) * (n as u128 / 16) * tile_words * 4;
+        let listed = u128::from(rec.offset) + u128::from(rec.bytes);
+        ensure!(tr_end <= listed, "EXL3 tensor {name} needs more bytes than the {} that dense_exl3.txt lists", rec.bytes);
         ensure!(
             tr_end <= self.mmap.len() as u128,
             "EXL3 tensor {name} out of bounds ({tr_end} > {})",
@@ -171,13 +175,19 @@ mod tests {
     fn impossible_shapes_are_refused() {
         let path = std::env::temp_dir().join(format!("glimmer-exl3-{}", std::process::id()));
         std::fs::write(&path, [0u8; 4096]).unwrap();
-        let get = |k: u32, n: u32, k2: u16| {
-            let rec = Exl3Record { name: "w".into(), offset: 0, bytes: 0, groups: 0, k2, cb: 2, k, n };
+        let get_listed = |k: u32, n: u32, k2: u16, bytes: u64| {
+            let rec = Exl3Record { name: "w".into(), offset: 0, bytes, groups: 0, k2, cb: 2, k, n };
             let mmap = unsafe { Mmap::map(&File::open(&path).unwrap()).unwrap() };
             let blob = Exl3Blob { mmap, records: HashMap::from([("w".to_string(), rec)]) };
             blob.get("w").map(|t| t.unwrap().trellis.len()).map_err(|e| e.to_string())
         };
-        assert_eq!(get(32, 64, 8), Ok(2 * 4 * 8 * 16));
+        let get = |k, n, k2| get_listed(k, n, k2, u64::from(u32::MAX) * 16);
+        let size = 2 * 4 * 8 * 16;
+        assert_eq!(get(32, 64, 8), Ok(size));
+        // Exactly as long as listed, and one byte longer.
+        let all = (16 + 2 * 32 + 2 * 64 + size) as u64;
+        assert_eq!(get_listed(32, 64, 8, all), Ok(size));
+        assert!(get_listed(32, 64, 8, all - 1).unwrap_err().contains("dense_exl3.txt lists"));
         for (k, n, k2) in [(40, 64, 8), (32, 65, 8), (32, 64, 0), (0, 64, 8), (32, 0, 8)] {
             assert!(get(k, n, k2).unwrap_err().contains("invalid shape"), "{k} x {n}, {k2}");
         }

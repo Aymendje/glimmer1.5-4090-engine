@@ -1,4 +1,5 @@
 use anyhow::{bail, ensure, Result};
+use glimmer_core::digest::hash_large;
 use glimmer_cuda::runtime::PinnedHostBuf;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
@@ -102,7 +103,8 @@ pub fn compute_page_hashes_ex(
 /// - Tier 2: NVMe spill file (`/slots/paused/<id>.bin`) if DDR4 pause budget is exceeded!
 enum OffloadedInner {
     Pinned(PinnedHostBuf),
-    Nvme { path: PathBuf, len: usize },
+    /// With the hash of its content: a damaged file must not change the rest of a reply.
+    Nvme { path: PathBuf, len: usize, hash: u64 },
 }
 
 #[derive(Default)]
@@ -133,10 +135,13 @@ impl OffloadedBuf {
                 std::fs::create_dir_all(parent)?;
             }
             let len = buf.len_bytes();
-            let mut f = std::fs::File::create(&path)?;
             let slice = unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u8, len) };
-            f.write_all(slice)?;
-            self.0 = Some(OffloadedInner::Nvme { path, len });
+            if let Err(e) = std::fs::File::create(&path).and_then(|mut f| f.write_all(slice)) {
+                // Half a file is of no use, and the disk may be full.
+                let _ = std::fs::remove_file(&path);
+                return Err(e.into());
+            }
+            self.0 = Some(OffloadedInner::Nvme { path, len, hash: hash_large(slice) });
         }
         Ok(())
     }
@@ -145,7 +150,7 @@ impl OffloadedBuf {
     pub fn into_pinned(mut self) -> Result<PinnedHostBuf> {
         match self.0.take() {
             Some(OffloadedInner::Pinned(b)) => Ok(b),
-            Some(OffloadedInner::Nvme { path, len }) => {
+            Some(OffloadedInner::Nvme { path, len, hash }) => {
                 struct RemoveOnDrop(PathBuf);
                 impl Drop for RemoveOnDrop {
                     fn drop(&mut self) {
@@ -158,6 +163,7 @@ impl OffloadedBuf {
                 let mut buf = PinnedHostBuf::alloc(len)?;
                 let mut f = std::fs::File::open(&path)?;
                 f.read_exact(buf.as_mut_slice())?;
+                ensure!(hash_large(buf.as_mut_slice()) == hash, "the saved state of the paused request is damaged");
                 Ok(buf)
             }
             None => bail!("OffloadedBuf already consumed"),

@@ -1,4 +1,6 @@
-use crate::weights::{positive_number, whole_number, ModelHparams, ModelWeights};
+use crate::weights::{
+    expect_architecture, find_optional_gguf, positive_number, whole_number, FileStamp, ModelHparams, ModelWeights,
+};
 use crate::zero_entropy::Race;
 use anyhow::{bail, ensure, Context, Result};
 use glimmer_core::gguf::{
@@ -13,7 +15,7 @@ use glimmer_cuda::runtime::{
     rt_swiglu, CublasHandle, CudaEvent, CudaGraphExec, CudaStream, GpuBuf, PinnedHostBuf,
 };
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Instant;
 
 /// Replies that can be drafted for in one step.
@@ -190,7 +192,7 @@ pub struct DrafterLayer {
 
 pub struct DFlash2Drafter {
     /// The file it was loaded from. Its content decides whether saved rings can be used again.
-    pub path: PathBuf,
+    pub stamp: FileStamp,
     /// Kept mmap'd in host RAM so the 197 MiB BF16 selector_predecessor/successor tables stay off VRAM!
     gguf: GgufFile,
     pub n_layers: usize,
@@ -277,20 +279,6 @@ pub struct DFlash2Drafter {
     pub total_vram_bytes: usize,
 }
 
-fn find_dflash_gguf(model_dir: &Path) -> Option<PathBuf> {
-    let entries = std::fs::read_dir(model_dir).ok()?;
-    for entry in entries.flatten() {
-        let p = entry.path();
-        if p.is_file() {
-            let name = entry.file_name().to_string_lossy().to_lowercase();
-            if name.ends_with(".gguf") && name.contains("dflash") {
-                return Some(p);
-            }
-        }
-    }
-    None
-}
-
 fn load_drafter_linear(
     gguf: &GgufFile,
     name: &str,
@@ -298,12 +286,8 @@ fn load_drafter_linear(
     expected_n: usize,
     stream: &CudaStream,
 ) -> Result<DrafterLinear> {
+    gguf.expect_dims(name, &[expected_k, expected_n])?;
     let (info, raw) = gguf.tensor_bytes(name)?;
-    ensure!(
-        info.dims.len() == 2 && info.dims[0] as usize == expected_k && info.dims[1] as usize == expected_n,
-        "DFlash {name} shape mismatch: got {:?}, expected [{expected_k}, {expected_n}]",
-        info.dims
-    );
     let repack = |qtype: i32| -> Result<GpuBuf> {
         ensure!(expected_n % 8 == 0 && expected_k % 256 == 0, "DFlash {name} K-quant dims not aligned");
         let raw_gpu = GpuBuf::from_bytes(raw, stream)?;
@@ -366,6 +350,14 @@ struct DrafterShape {
 }
 
 impl DrafterShape {
+    /// The shape of the drafter in `gguf`, after checking all of the file.
+    fn of(gguf: &GgufFile, target: &ModelHparams) -> Result<Self> {
+        let shape = Self::read(&gguf.kv, target)?;
+        shape.check_tensors(&gguf.tensors, target.vocab_size)?;
+        shape.check_data(gguf)?;
+        Ok(shape)
+    }
+
     fn read(kv: &HashMap<String, GgufValue>, target: &ModelHparams) -> Result<Self> {
         let size = |key: &str, fallback: usize| whole_number(kv, key, fallback);
         // The kernels are written for exactly these.
@@ -374,8 +366,23 @@ impl DrafterShape {
             ensure!(got == value, "unsupported DFlash drafter: {key} is {got}, expected {value}");
             Ok(got)
         };
+        expect_architecture(kv, "dflash")?;
+        fixed("dflash.conv_kernel_size", 2)?;
+        fixed("dflash.attention.value_length", 128)?;
+        ensure!(
+            matches!(kv.get("dflash.attention.causal"), None | Some(GgufValue::Bool(false))),
+            "unsupported DFlash drafter: its attention is causal"
+        );
         let n_layers = size("dflash.block_count", 5)?;
         ensure!((1..=64).contains(&n_layers), "unsupported DFlash drafter: {n_layers} layers");
+        ensure!(
+            match kv.get("dflash.attention.sliding_window_pattern") {
+                None => true,
+                Some(GgufValue::BoolArray(windowed)) => windowed.len() == n_layers && windowed.iter().all(|&w| w),
+                Some(_) => false,
+            },
+            "unsupported DFlash drafter: sliding_window_pattern must be true for each of {n_layers} layers"
+        );
         let d_model = fixed("dflash.embedding_length", target.d_model)?;
         let conv_group_size = size("dflash.conv_group_size", 16)?;
         ensure!(
@@ -486,18 +493,39 @@ impl DrafterShape {
         }
         Ok(())
     }
+
+    /// Check the file behind these shapes: every tensor has a type that can be used, and is completely there.
+    fn check_data(&self, gguf: &GgufFile) -> Result<()> {
+        for (name, dims) in self.tensors() {
+            let info = gguf.check_data(&name)?;
+            // These stay packed on the GPU, in groups of 8 rows.
+            let packed = matches!(info.dtype, GgmlType::Q2K | GgmlType::Q3K | GgmlType::Q4K);
+            ensure!(
+                dims.len() < 2 || !packed || dims[1] % 8 == 0,
+                "GGUF tensor {name} has {} rows of type {:?}, which must be a multiple of 8",
+                dims[1],
+                info.dtype
+            );
+        }
+        for il in 0..self.n_layers {
+            gguf.check_data(&format!("blk.{il}.attn_conv_base"))?;
+            gguf.check_data(&format!("blk.{il}.ffn_conv_base"))?;
+        }
+        gguf.check_data("selector_predecessor.weight")?;
+        gguf.check_data("selector_successor.weight")?;
+        Ok(())
+    }
 }
 
 impl DFlash2Drafter {
     pub fn try_load(model_dir: &Path, ubatch: usize, target: &ModelHparams, stream: &CudaStream) -> Result<Option<Self>> {
-        let Some(path) = find_dflash_gguf(model_dir) else {
+        let Some(path) = find_optional_gguf(model_dir, "dflash")? else {
             return Ok(None);
         };
         let t0 = Instant::now();
+        let stamp = FileStamp::of(&path)?;
         let gguf = GgufFile::open(&path)?;
-        let shape = DrafterShape::read(&gguf.kv, target)
-            .and_then(|s| s.check_tensors(&gguf.tensors, target.vocab_size).map(|()| s))
-            .with_context(|| format!("cannot use the drafter {}", path.display()))?;
+        let shape = DrafterShape::of(&gguf, target).with_context(|| format!("cannot use the drafter {}", path.display()))?;
         let DrafterShape {
             n_layers, d_model, d_ff, n_q_heads, n_kv_heads, head_dim, block_size, conv_groups, rank, top_k,
             swa_window, rope_base, eps, mask_token_id, target_layers,
@@ -629,7 +657,7 @@ impl DFlash2Drafter {
         );
 
         Ok(Some(Self {
-            path,
+            stamp,
             gguf,
             n_layers,
             d_model,
@@ -2756,6 +2784,7 @@ pub fn graft_suffix_into_tree(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_files::{Dir, Gguf, Meta, Tensor, F16, F32};
 
     fn hparams() -> ModelHparams {
         ModelHparams {
@@ -2855,6 +2884,75 @@ mod tests {
             wide.get_mut(table).unwrap().dims[0] = 257;
         }
         assert!(good.check_tensors(&wide, target.vocab_size).is_err());
+    }
+
+    /// A drafter file of the real size, with the formats of the real one.
+    fn drafter_file(shape: &DrafterShape) -> Gguf {
+        let mut file = Gguf::default();
+        file.set("general.architecture", Meta::Text("dflash"));
+        file.set("dflash.attention.sliding_window_pattern", Meta::Bools(vec![true; shape.n_layers]));
+        file.set("dflash.target_layers", Meta::Ints(shape.target_layers.iter().map(|&l| l as i32).collect()));
+        let mut all: Vec<_> = tensor_list(shape).into_values().collect();
+        all.sort_by(|a, b| a.name.cmp(&b.name));
+        file.tensors = all.into_iter().map(|t| {
+            let dims: Vec<usize> = t.dims.iter().map(|&d| d as usize).collect();
+            let dtype = match () {
+                _ if dims.len() == 1 || t.name.ends_with("_base") => F32,
+                _ if t.name.starts_with("selector") => 30,
+                _ if t.name.contains(".ffn_") && !t.name.contains("conv") => 11,
+                _ => 12,
+            };
+            Tensor { name: t.name, dims, dtype }
+        }).collect();
+        file
+    }
+
+    #[test]
+    fn a_drafter_file_is_checked_to_its_end() {
+        let (dir, target) = (Dir::new("drafter"), hparams());
+        let path = dir.0.join("dflash.gguf");
+        let open = |file: &Gguf| {
+            file.write(&path);
+            GgufFile::open(&path).and_then(|g| DrafterShape::of(&g, &target))
+        };
+        let shape = DrafterShape::read(&HashMap::new(), &target).unwrap();
+        let good = drafter_file(&shape);
+        assert_eq!(open(&good).unwrap().target_layers, [2, 14, 26, 38, 50]);
+        let refused = |change: &dyn Fn(&mut Gguf), parts: &[&str]| {
+            let mut bad = good.clone();
+            change(&mut bad);
+            let err = format!("{:#}", open(&bad).err().unwrap_or_else(|| panic!("accepted, expected {parts:?}")));
+            assert!(parts.iter().all(|p| err.contains(p)), "{err}\nexpected {parts:?}");
+        };
+        refused(&|f| f.set("general.architecture", Meta::Text("clip")), &["for clip"]);
+        refused(&|f| f.set("dflash.conv_kernel_size", Meta::Int(3)), &["conv_kernel_size is 3"]);
+        refused(&|f| f.set("dflash.attention.value_length", Meta::Int(64)), &["value_length is 64"]);
+        refused(&|f| f.set("dflash.attention.causal", Meta::Int(1)), &["causal"]);
+        refused(&|f| f.set("dflash.attention.sliding_window_pattern", Meta::Bools(vec![true, true, false, true, true])), &["sliding_window_pattern"]);
+        refused(&|f| f.set("dflash.attention.sliding_window_pattern", Meta::Bools(vec![true; 4])), &["sliding_window_pattern"]);
+        refused(&|f| f.set("dflash.target_layers", Meta::Ints(vec![2, 14, 26, 38])), &["fc.weight"]);
+        // The selector's tables are read on the CPU, row by row, while drafting.
+        for table in ["selector_predecessor.weight", "selector_successor.weight"] {
+            for dtype in [2, 8, 99] {
+                refused(&|f| f.tensor(table).dtype = dtype, &[table, "unsupported type"]);
+            }
+            refused(&|f| f.tensor(table).dims[1] = 202_047, &[table, "202048 tokens"]);
+            refused(&|f| f.tensor(table).dims[0] = 257, &[table, "257"]);
+        }
+        refused(&|f| f.tensor("blk.4.ffn_conv_base").dtype = 8, &["blk.4.ffn_conv_base", "unsupported type"]);
+        refused(&|f| f.tensor("fc.weight").dtype = 99, &["fc.weight", "unsupported type"]);
+        refused(&|f| f.cut = 1, &["out of bounds"]);
+        // A selector of another rank is fine, but 4-bit rows come in groups of 8.
+        let odd = |rank: usize, dtype: u32| {
+            let mut file = good.clone();
+            file.set("dflash.selector_rank", Meta::Int(rank as u32));
+            for table in ["selector_predecessor.weight", "selector_successor.weight"] { file.tensor(table).dims[0] = rank; }
+            file.tensor("selector_hidden.weight").dims[1] = rank;
+            file.tensor("selector_hidden.weight").dtype = dtype;
+            open(&file).map(|s| s.rank).map_err(|e| format!("{e:#}"))
+        };
+        assert_eq!((odd(100, F16), odd(96, 12)), (Ok(100), Ok(96)));
+        assert!(odd(100, 12).unwrap_err().contains("multiple of 8"));
     }
 
     #[test]

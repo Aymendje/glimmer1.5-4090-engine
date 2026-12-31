@@ -3,6 +3,7 @@ mod decisions;
 mod drafts;
 mod paged;
 mod prefill;
+mod snapshots;
 
 use anyhow::{ensure, Result};
 use clap::Parser;
@@ -45,6 +46,9 @@ struct Args {
     /// Check the cache for single conversations: going back, changing to another one, and little room (needs a GPU)
     #[arg(long, conflicts_with_all = ["check_drafts", "check_decisions", "check_prefill", "paged_parity", "paged_benchmark", "parity_suite", "no_dflash"])]
     check_cache: bool,
+    /// Save the cache to disk, damage the files in many ways, and compare what is restored with a fresh start.
+    #[arg(long, conflicts_with_all = ["check_cache", "check_drafts", "check_decisions", "check_prefill", "paged_parity", "paged_benchmark", "parity_suite", "no_dflash"])]
+    check_snapshots: bool,
 
     /// Compare what the model predicts in this text with fast (FP16) and with FP32 sums while reading it (needs a GPU)
     #[arg(long, value_name = "FILE", conflicts_with_all = ["check_drafts", "check_decisions", "paged_parity", "paged_benchmark", "parity_suite"])]
@@ -253,7 +257,7 @@ fn fmt_dflash(s: &glimmer_runtime::GenerationStats) -> String {
 
 fn main() -> Result<()> {
     let args = Args::parse();
-    let paged = args.paged_parity || args.paged_benchmark || args.check_decisions || args.check_drafts || args.check_prefill.is_some();
+    let paged = args.paged_parity || args.paged_benchmark || args.check_decisions || args.check_drafts || args.check_snapshots || args.check_prefill.is_some();
     let opts = EngineOptions {
         max_batch: if paged { 16 } else { 1 },
         // With a gated sidecar this path never continues from a cache, which the parity suite has to check.
@@ -277,6 +281,7 @@ fn main() -> Result<()> {
 
     let mut engine = GlimmerEngine::load(&args.model_dir, opts)?;
     if args.check_decisions { return decisions::run(&mut engine, &args); }
+    if args.check_snapshots { return snapshots::run(&mut engine); }
     if args.check_cache { return cache::run(&mut engine, &args); }
     if args.check_drafts { return drafts::run(&mut engine, &args); }
     if args.check_prefill.is_some() { return prefill::run(&mut engine, &args); }

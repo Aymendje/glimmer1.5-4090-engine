@@ -56,6 +56,11 @@ impl GgmlType {
             Self::Unknown(t) => bail!("unsupported GGML type {t}"),
         }
     }
+
+    /// Whether [`dequantize_slice`] can read it.
+    pub fn is_readable(self) -> bool {
+        !matches!(self, Self::Q4_0 | Self::Q8_0 | Self::Unknown(_))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -246,10 +251,9 @@ impl GgufFile {
             ensure!(elements.is_some_and(|n| n < 1 << 48), "GGUF tensor {name} has impossible dimensions {dims:?}");
             let dtype = GgmlType::from_u32(cur.u32()?);
             let offset = cur.u64()?;
-            tensors.insert(
-                name.clone(),
-                GgufTensorInfo { name, dims, dtype, offset },
-            );
+            ensure!(offset % alignment as u64 == 0, "GGUF tensor {name} is at {offset}, not a multiple of {alignment}");
+            let info = GgufTensorInfo { name: name.clone(), dims, dtype, offset };
+            ensure!(tensors.insert(name, info).is_none(), "GGUF file has two tensors of the same name");
         }
 
         let data_offset = (cur.pos + alignment - 1) / alignment * alignment;
@@ -279,6 +283,28 @@ impl GgufFile {
     /// Check that `name` exists with exactly these dimensions, before anything is computed from it.
     pub fn expect_dims(&self, name: &str, dims: &[usize]) -> Result<()> {
         expect_dims(&self.tensors, name, dims)
+    }
+
+    /// Check that all of `name` can be read: its type is supported, its rows are whole blocks, and the file
+    /// is long enough. Reads nothing yet.
+    pub fn check_data(&self, name: &str) -> Result<&GgufTensorInfo> {
+        let info = self.tensors.get(name).with_context(|| format!("missing GGUF tensor {name}"))?;
+        ensure!(info.dtype.is_readable(), "GGUF tensor {name} has the unsupported type {:?}", info.dtype);
+        let (block, _) = info.dtype.block_size_and_bytes()?;
+        ensure!(
+            info.dims.first().is_some_and(|&row| row > 0 && row % block as u64 == 0),
+            "GGUF tensor {name} has shape {:?}, but {:?} stores {block} values at a time",
+            info.dims,
+            info.dtype
+        );
+        self.span(info, info.byte_size()?)?;
+        Ok(info)
+    }
+
+    /// [`Self::expect_dims`] and [`Self::check_data`].
+    pub fn check_tensor(&self, name: &str, dims: &[usize]) -> Result<&GgufTensorInfo> {
+        self.expect_dims(name, dims)?;
+        self.check_data(name)
     }
 
     #[inline]
@@ -633,6 +659,15 @@ mod tests {
             assert!(!run(dtype, 2 * bytes - 1, 2 * block) && !run(dtype, bytes, 2 * block) && !run(dtype, 3 * bytes, 2 * block), "{dtype:?}");
         }
         assert!(!run(GgmlType::Q6K, 210, 255));
+    }
+
+    #[test]
+    fn a_type_counts_as_readable_only_if_it_can_be_read() {
+        for id in 0..64 {
+            let dtype = GgmlType::from_u32(id);
+            let read = dtype.block_size_and_bytes().and_then(|(n, bytes)| dequantize_slice(dtype, &vec![0; bytes], &mut vec![0.0; n]));
+            assert_eq!(read.is_ok(), dtype.is_readable(), "{dtype:?}");
+        }
     }
 
     #[test]

@@ -5,6 +5,8 @@ pub mod external;
 pub mod kv_cache;
 pub mod office;
 pub mod paged_kv;
+#[cfg(test)]
+mod test_files;
 pub mod vision;
 pub mod weights;
 pub mod zero_entropy;
@@ -17,7 +19,7 @@ pub use engine::{
     ToolCallChannelGuard, TopLogprobItem, Trace,
 };
 pub use glimmer_cuda::runtime::PinnedHostBuf;
-pub use kv_cache::{HybridKvCache, SwaStorage};
+pub use kv_cache::{snapshot_sections, HybridKvCache, SwaStorage};
 pub use office::extract_office_document_text;
 pub use paged_kv::{
     compute_page_hashes, compute_page_hashes_ex, MediaSpanIdentity, OffloadedBuf, PagedKvPool,

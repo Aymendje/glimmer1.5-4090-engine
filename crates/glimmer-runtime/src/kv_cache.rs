@@ -8,6 +8,7 @@ use glimmer_cuda::runtime::{
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Write};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -377,6 +378,19 @@ impl SnapshotHeader {
     }
 }
 
+/// Where the parts of a saved entry are in its file, for tests that damage them: the header, the tokens, the
+/// global pages, the sliding-window rings and the drafter's ring.
+pub fn snapshot_sections(path: &Path) -> Result<[Range<u64>; 5]> {
+    let mut raw = [0u8; SnapshotHeader::LEN];
+    File::open(path)?.read_exact(&mut raw)?;
+    let header = SnapshotHeader::from_bytes(&raw).context("the header is damaged")?;
+    let mut at = 0;
+    Ok([SnapshotHeader::LEN as u64, header.n_tokens * 4, header.global_bytes, header.swa_bytes, header.dflash_bytes].map(|len| {
+        at += len;
+        at - len..at
+    }))
+}
+
 /// Write one saved entry. `header` needs everything but the sizes and checksums of the sections.
 fn write_snapshot(
     out: &mut impl Write,
@@ -401,11 +415,11 @@ fn write_snapshot(
 /// version, which is normal after a change.
 fn read_snapshot_header(f: &mut impl Read, file_len: u64, layout: &SnapshotLayout) -> Result<Option<SnapshotHeader>> {
     let mut raw = [0u8; SnapshotHeader::LEN];
-    f.read_exact(&mut raw[..4])?;
+    f.read_exact(&mut raw[..4]).context("the file is cut off")?;
     if raw[..4] != layout.magic {
         return Ok(None);
     }
-    f.read_exact(&mut raw[4..])?;
+    f.read_exact(&mut raw[4..]).context("the file is cut off")?;
     let header = SnapshotHeader::from_bytes(&raw).context("the header is damaged")?;
     if header.fingerprint != layout.fingerprint || header.geometry != layout.geometry {
         return Ok(None);
@@ -632,6 +646,11 @@ impl HybridKvCache {
         }
         self.swa_allocated = self.swa_allocated.saturating_add(1);
         PinnedHostBuf::alloc(self.swa_slot_total_bytes())
+    }
+
+    /// Buffers in use outside the pools: for sliding-window rings, and for the drafter's.
+    pub fn pinned_in_use(&self) -> (usize, usize) {
+        (self.swa_allocated - self.swa_pinned_pool.len(), self.ring_allocated - self.ring_pinned_pool.len())
     }
 
     /// Allocate one more buffer for the prefix cache, up to what `entries` entries need. Returns false
@@ -1287,7 +1306,6 @@ impl HybridKvCache {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::ops::Range;
 
     /// A ring buffer that remembers which position each row belongs to.
     #[derive(Clone)]

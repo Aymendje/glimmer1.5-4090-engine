@@ -1,6 +1,7 @@
 use crate::external::{run_tool, Limits};
+use crate::weights::{expect_architecture, find_optional_gguf, positive_number, whole_number};
 use anyhow::{bail, ensure, Context, Result};
-use glimmer_core::gguf::{GgufFile, GgufValue};
+use glimmer_core::gguf::{GgmlType, GgufFile};
 use glimmer_cuda::runtime::{
     free_gpu_memory,
     rt_add_f32, rt_f16_linear_beta, rt_f16_linear_beta_off, rt_f16_linear_beta_xy_off,
@@ -177,20 +178,6 @@ pub struct GlimmerVisionEncoder {
     pub has_patch_embd_1: bool,
     pos_embd_f32: Vec<f32>,
     pos_grid_side: usize,
-}
-
-fn find_mmproj_gguf(model_dir: &Path) -> Option<PathBuf> {
-    let entries = std::fs::read_dir(model_dir).ok()?;
-    for entry in entries.flatten() {
-        let p = entry.path();
-        if p.is_file() {
-            let name = entry.file_name().to_string_lossy().to_lowercase();
-            if name.ends_with(".gguf") && name.contains("mmproj") {
-                return Some(p);
-            }
-        }
-    }
-    None
 }
 
 fn fnv1a_64(bytes: &[u8]) -> u64 {
@@ -426,46 +413,98 @@ fn workspace_bytes(rows: usize, out: usize, d: usize, ff: usize, patch: usize, p
     kept + patches.max(blocks).max(projector)
 }
 
+/// Between the encoder and the language model, the projector is this wide.
+const PROJECTOR_WIDTH: usize = 4096;
+
+/// The picture encoder's dimensions. Its layers are copied to the GPU byte by byte while a picture is encoded,
+/// so [`VisionShape::of`] checks shape and type of every tensor when the server starts. Otherwise, a file in
+/// another format would give wrong descriptions and no error.
+struct VisionShape {
+    n_layers: usize,
+    d_vit: usize,
+    d_ff: usize,
+    n_heads: usize,
+    patch_size: usize,
+    n_merge: usize,
+    proj_dim: usize,
+    eps: f32,
+    has_patch_embd_1: bool,
+    pos_grid_side: usize,
+}
+
+impl VisionShape {
+    fn of(gguf: &GgufFile, d_model: usize) -> Result<Self> {
+        expect_architecture(&gguf.kv, "clip")?;
+        let fixed = |key: &str, value: usize| -> Result<usize> {
+            let got = whole_number(&gguf.kv, key, value)?;
+            ensure!(got == value, "{key} is {got}, expected {value}");
+            Ok(got)
+        };
+        let n_layers = whole_number(&gguf.kv, "clip.vision.block_count", 50)?;
+        ensure!((1..=64).contains(&n_layers), "clip.vision.block_count is {n_layers}, expected 1 to 64");
+        let positions = gguf.tensors.get("v.position_embd.weight").and_then(|t| t.dims.get(1)).copied().unwrap_or(0);
+        let shape = Self {
+            n_layers,
+            d_vit: fixed("clip.vision.embedding_length", 1536)?,
+            d_ff: fixed("clip.vision.feed_forward_length", 8960)?,
+            n_heads: fixed("clip.vision.attention.head_count", 16)?,
+            patch_size: fixed("clip.vision.patch_size", 14)?,
+            n_merge: fixed("clip.vision.spatial_merge_size", 2)?,
+            proj_dim: fixed("clip.vision.projection_dim", d_model)?,
+            eps: positive_number(&gguf.kv, "clip.vision.attention.layer_norm_epsilon", 1e-5)?,
+            has_patch_embd_1: gguf.tensors.contains_key("v.patch_embd.weight.1"),
+            // At least 1, so that a missing or empty tensor doesn't pass for a grid without positions.
+            pos_grid_side: ((positions as f64).sqrt().round() as usize).max(1),
+        };
+        gguf.check_tensor("v.position_embd.weight", &[shape.d_vit, shape.pos_grid_side * shape.pos_grid_side])?;
+        for (name, dims) in shape.tensors() {
+            let got = gguf.check_tensor(&name, &dims)?.dtype;
+            let wanted = if dims.len() == 1 { GgmlType::F32 } else { GgmlType::F16 };
+            ensure!(got == wanted, "GGUF tensor {name} has type {got:?}, expected {wanted:?}");
+        }
+        Ok(shape)
+    }
+
+    /// Every tensor that is copied as it is, with the shape it must have. Vectors are FP32, all others FP16.
+    fn tensors(&self) -> Vec<(String, Vec<usize>)> {
+        let (d, ff, p, mid) = (self.d_vit, self.d_ff, self.patch_size, PROJECTOR_WIDTH);
+        let mut all = vec![
+            ("v.patch_embd.weight".to_string(), vec![p, p, 3, d]),
+            ("mm.0.weight".to_string(), vec![d * self.n_merge * self.n_merge, mid]),
+            ("mm.1.weight".to_string(), vec![mid, mid]),
+            ("mm.2.weight".to_string(), vec![mid, self.proj_dim]),
+        ];
+        if self.has_patch_embd_1 {
+            all.push(("v.patch_embd.weight.1".to_string(), vec![p, p, 3, d]));
+        }
+        for name in ["v.pre_ln", "v.post_ln"] {
+            all.push((format!("{name}.weight"), vec![d]));
+            all.push((format!("{name}.bias"), vec![d]));
+        }
+        for il in 0..self.n_layers {
+            for (name, weight) in [
+                ("ln1", vec![d]), ("ln2", vec![d]), ("attn_q", vec![d, d]), ("attn_k", vec![d, d]), ("attn_v", vec![d, d]),
+                ("attn_out", vec![d, d]), ("ffn_up", vec![d, ff]), ("ffn_down", vec![ff, d]),
+            ] {
+                all.push((format!("v.blk.{il}.{name}.bias"), vec![*weight.last().unwrap()]));
+                all.push((format!("v.blk.{il}.{name}.weight"), weight));
+            }
+        }
+        all
+    }
+}
+
 impl GlimmerVisionEncoder {
-    pub fn try_load(model_dir: &Path) -> Result<Option<Self>> {
-        let Some(path) = find_mmproj_gguf(model_dir) else {
+    /// `d_model` is the width of the language model that reads the encoded pictures.
+    pub fn try_load(model_dir: &Path, d_model: usize) -> Result<Option<Self>> {
+        let Some(path) = find_optional_gguf(model_dir, "mmproj")? else {
             return Ok(None);
         };
         let t0 = Instant::now();
         let gguf = GgufFile::open(&path)?;
-
-        let get_u32 = |k: &str, fb: usize| -> usize {
-            match gguf.kv.get(k) {
-                Some(GgufValue::U32(v)) => *v as usize,
-                Some(GgufValue::I32(v)) => *v as usize,
-                _ => fb,
-            }
-        };
-        let get_f32 = |k: &str, fb: f32| -> f32 {
-            match gguf.kv.get(k) {
-                Some(GgufValue::F32(v)) => *v,
-                Some(GgufValue::F64(v)) => *v as f32,
-                _ => fb,
-            }
-        };
-
-        let n_layers = get_u32("clip.vision.block_count", 50);
-        let d_vit = get_u32("clip.vision.embedding_length", 1536);
-        let d_ff = get_u32("clip.vision.feed_forward_length", 8960);
-        let n_heads = get_u32("clip.vision.attention.head_count", 16);
-        let patch_size = get_u32("clip.vision.patch_size", 14);
-        let n_merge = get_u32("clip.vision.spatial_merge_size", 2);
-        let proj_dim = get_u32("clip.vision.projection_dim", 6656);
-        let eps = get_f32("clip.vision.attention.layer_norm_epsilon", 1e-5);
-        let has_patch_embd_1 = gguf.tensors.contains_key("v.patch_embd.weight.1");
-
+        let VisionShape { n_layers, d_vit, d_ff, n_heads, patch_size, n_merge, proj_dim, eps, has_patch_embd_1, pos_grid_side } =
+            VisionShape::of(&gguf, d_model).with_context(|| format!("cannot use the picture encoder {}", path.display()))?;
         let pos_embd_f32 = gguf.read_f32_vec("v.position_embd.weight")?;
-        let pos_n = pos_embd_f32.len() / d_vit;
-        let pos_grid_side = (pos_n as f64).sqrt().round() as usize;
-        ensure!(
-            pos_grid_side * pos_grid_side == pos_n,
-            "unexpected position_embd size {pos_n}"
-        );
 
         // Allocate 2x pinned host staging buffers (~75 MiB each in DDR4) + async copy stream + events
         let slot_stride_bytes = ((4 * d_vit * d_vit * 2 + 2 * d_vit * d_ff * 2 + (9 * d_vit + d_ff) * 4 + 65536) + 4095) & !4095;
@@ -1840,6 +1879,7 @@ fn parse_ppm_p6(data: &[u8]) -> Result<(Vec<u8>, u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_files::{Dir, Gguf, Meta, Tensor, F16, F32};
 
     #[test]
     fn the_largest_frame_pair_is_sized_by_its_patches() {
@@ -1941,5 +1981,54 @@ mod tests {
         assert_eq!(pdf_scale_args(sizes.get(&1).copied(), 185), ["-r", "185"]);
         assert_eq!(pdf_scale_args(sizes.get(&2).copied(), 185), ["-scale-to", "4096"]);
         assert_eq!(pdf_scale_args(None, 200), ["-scale-to", "2200"]);
+    }
+
+    #[test]
+    fn a_picture_encoder_in_another_format_is_refused() {
+        let dir = Dir::new("mmproj");
+        let path = dir.0.join("mmproj.gguf");
+        let shape = VisionShape {
+            n_layers: 50, d_vit: 1536, d_ff: 8960, n_heads: 16, patch_size: 14, n_merge: 2, proj_dim: 6656, eps: 1e-5,
+            has_patch_embd_1: true, pos_grid_side: 32,
+        };
+        let mut good = Gguf::default();
+        good.set("general.architecture", Meta::Text("clip"));
+        good.tensors.push(Tensor { name: "v.position_embd.weight".into(), dims: vec![1536, 1024], dtype: F32 });
+        good.tensors.extend(shape.tensors().into_iter().map(|(name, dims)| Tensor { name, dtype: if dims.len() == 1 { F32 } else { F16 }, dims }));
+        assert_eq!(good.tensors.len(), 810, "as many as the real file has");
+        let open = |file: &Gguf| {
+            file.write(&path);
+            GgufFile::open(&path).and_then(|g| VisionShape::of(&g, 6656)).map(|s| (s.n_layers, s.pos_grid_side, s.has_patch_embd_1)).map_err(|e| format!("{e:#}"))
+        };
+        assert_eq!(open(&good), Ok((50, 32, true)));
+        // Still images only: without the weights for a second frame.
+        let mut still = good.clone();
+        still.tensors.retain(|t| t.name != "v.patch_embd.weight.1");
+        assert_eq!(open(&still), Ok((50, 32, false)));
+
+        let refused = |change: &dyn Fn(&mut Gguf), parts: &[&str]| {
+            let mut bad = good.clone();
+            change(&mut bad);
+            let err = open(&bad).expect_err(&format!("accepted, expected {parts:?}"));
+            assert!(parts.iter().all(|p| err.contains(p)), "{err}\nexpected {parts:?}");
+        };
+        for (key, value) in [("embedding_length", 0), ("embedding_length", 1024), ("attention.head_count", 0), ("feed_forward_length", 4096),
+                             ("patch_size", 16), ("spatial_merge_size", 0), ("projection_dim", 4096), ("block_count", 0), ("block_count", 4_000_000)] {
+            refused(&|f| f.set(&format!("clip.vision.{key}"), Meta::Int(value)), &[key]);
+        }
+        refused(&|f| f.set("clip.vision.block_count", Meta::Text("50")), &["block_count", "whole number"]);
+        refused(&|f| f.set("clip.vision.attention.layer_norm_epsilon", Meta::Float(0.0)), &["layer_norm_epsilon"]);
+        // Same size in bytes, or smaller: both were copied without a word.
+        refused(&|f| f.tensor("v.blk.7.attn_q.weight").dtype = 30, &["v.blk.7.attn_q.weight", "Bf16", "F16"]);
+        refused(&|f| f.tensor("mm.1.weight").dtype = 14, &["mm.1.weight", "Q6K"]);
+        refused(&|f| f.tensor("v.blk.49.ln2.bias").dtype = F16, &["v.blk.49.ln2.bias", "F16", "F32"]);
+        refused(&|f| f.tensor("v.blk.0.ffn_up.weight").dims.reverse(), &["v.blk.0.ffn_up.weight", "[8960, 1536]"]);
+        refused(&|f| f.tensor("v.blk.0.ffn_up.bias").dims[0] = 8959, &["v.blk.0.ffn_up.bias"]);
+        refused(&|f| f.tensor("v.patch_embd.weight.1").dims[2] = 1, &["v.patch_embd.weight.1"]);
+        for positions in [0, 1000] {
+            refused(&|f| f.tensor("v.position_embd.weight").dims[1] = positions, &["v.position_embd.weight"]);
+        }
+        refused(&|f| f.cut = 1, &["out of bounds"]);
+        refused(&|f| f.tensors.retain(|t| t.name != "v.blk.49.attn_out.bias"), &["missing", "v.blk.49.attn_out.bias"]);
     }
 }

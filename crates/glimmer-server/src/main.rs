@@ -1330,8 +1330,8 @@ async fn main() -> Result<()> {
     let mut engine = GlimmerEngine::load(&args.model_dir, opts)?;
     let mut slot_snapshot_dir = args.slot_snapshot_dir;
     if slot_snapshot_dir.is_some() {
-        if let Err(e) = engine.enable_snapshots(&args.model_dir) {
-            eprintln!("[glimmer-server] Warning: cache snapshots are off, because the model files could not be hashed: {e:#}");
+        if let Err(e) = engine.enable_snapshots() {
+            eprintln!("[glimmer-server] Warning: cache snapshots are off, because it is unclear which model files they would belong to: {e:#}");
             slot_snapshot_dir = None;
         }
     }

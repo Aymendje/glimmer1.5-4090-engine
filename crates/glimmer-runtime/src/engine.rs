@@ -13,9 +13,9 @@ use crate::vision::{
     compute_media_identity, hash_bytes_128, DecodedImage, EncodedMediaChunk, ExtractedVideoFrames,
     GlimmerVisionEncoder, MediaControl, PdfPageContent, PdfPageRaw,
 };
-use crate::weights::{LayerWeights, LinearWeight, ModelWeights, VisionEmbeddingMap};
+use crate::weights::{hash_loaded, LayerWeights, LinearWeight, ModelWeights, VisionEmbeddingMap};
 use anyhow::{bail, ensure, Context, Result};
-use glimmer_core::digest::{hash_bytes, hash_files};
+use glimmer_core::digest::hash_bytes;
 use glimmer_core::json_fsm::JsonFsm;
 use glimmer_core::json_schema::CompiledSchema;
 use glimmer_core::tokenizer::{
@@ -530,6 +530,12 @@ impl GlimmerEngine {
         let cublas = CublasHandle::new(&stream)?;
         let weights = ModelWeights::load_with_draft_vocab(model_dir, opts.draft_vocab, &stream)?;
         let tokenizer = Arc::new(GlimmerTokenizer::from_dir(&weights.files.tokenizer_dir)?);
+        ensure!(
+            tokenizer.vocab_size() <= weights.hparams.vocab_size,
+            "the tokenizer has {} tokens, but the model only {}",
+            tokenizer.vocab_size(),
+            weights.hparams.vocab_size
+        );
 
         // Keep swa_ring = 2560 (2048 + 512) even at ubatch=1024+: glimmer_rt_swa_attn sub-chunks >512 safely,
         // saving 312 MiB VRAM across 16 slots and preserving 100% /slots snapshot compatibility!
@@ -553,7 +559,7 @@ impl GlimmerEngine {
             None
         };
         kv.ring_bytes = dflash.as_ref().map_or(0, |d| d.ring_total_bytes());
-        let mut vision = GlimmerVisionEncoder::try_load(model_dir)?;
+        let mut vision = GlimmerVisionEncoder::try_load(model_dir, weights.hparams.d_model)?;
         if let Some(ref mut v) = vision {
             v.image_max_tokens = opts.image_max_tokens.clamp(64, 4096);
         }
@@ -694,14 +700,13 @@ impl GlimmerEngine {
     }
 
     /// Allow saving and restoring cache snapshots, which are tied to the exact weights, tokenizer and
-    /// settings that produced them. Hashes the model files in full, so call it only if snapshots are used.
-    pub fn enable_snapshots(&mut self, model_dir: &Path) -> Result<()> {
+    /// settings that produced them. Hashes the model files in full, so call it only if snapshots are used. Fails if
+    /// one of the files was replaced since it was loaded.
+    pub fn enable_snapshots(&mut self) -> Result<()> {
         let t0 = Instant::now();
-        let mut files = self.weights.files.content_files();
-        if self.abl.is_some() {
-            files.push(crate::abl::find_abl_file(model_dir).context("the loaded .abl file is gone")?);
-        }
-        let content = hash_files(files.iter().map(|p| p.as_path()))?;
+        let mut files = self.weights.stamps.clone();
+        files.extend(self.abl.as_ref().map(|abl| abl.stamp.clone()));
+        let content = hash_loaded(&files)?;
         let hp = &self.weights.hparams;
         let settings = format!(
             "glimmer-kv-fp-v3 {:?} {:?}",
@@ -717,7 +722,7 @@ impl GlimmerEngine {
         self.kv.config_fingerprint = Some(hash_bytes(content, settings.as_bytes()));
         // On its own, so that changing the drafter costs its rings and not the whole cache.
         self.kv.drafter_fingerprint = match &self.dflash {
-            Some(df) => Some(hash_files([df.path.as_path()])?),
+            Some(df) => Some(hash_loaded(std::slice::from_ref(&df.stamp))?),
             None => None,
         };
         eprintln!(

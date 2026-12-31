@@ -1,5 +1,6 @@
 use anyhow::{bail, ensure, Context, Result};
 use glimmer_core::config::Glimmer15Config;
+use glimmer_core::digest::hash_files;
 use glimmer_core::exl3::Exl3Blob;
 use glimmer_core::gguf::{dequantize_slice, GgmlType, GgufFile, GgufValue};
 use glimmer_cuda::runtime::{rt_repack_kquant, rt_repack_q6k_permuted, CudaStream, GpuBuf, VocabOrder};
@@ -93,6 +94,8 @@ pub struct ModelHparams {
 
 pub struct ModelWeights {
     pub files: ModelFiles,
+    /// The versions of these files that were loaded.
+    pub stamps: Vec<FileStamp>,
     pub hparams: ModelHparams,
     /// Kept mmap'd in host RAM (~720 MiB Q4_K) for instant <5 us CPU embedding row lookups!
     pub gguf: GgufFile,
@@ -108,6 +111,68 @@ pub struct ModelWeights {
     pub total_vram_bytes: usize,
 }
 
+/// Bits per weight times two that the EXL3 kernels are written for.
+const EXL3_RATES: [u16; 4] = [6, 7, 8, 10];
+
+/// Which version of a file was loaded. Replacing the file or writing to it changes this.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileStamp {
+    path: PathBuf,
+    /// Device, inode, size, and the times of the last change to the content and to the file itself.
+    version: [i64; 7],
+}
+
+impl FileStamp {
+    /// Take it before opening the file.
+    pub fn of(path: &Path) -> Result<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let m = std::fs::metadata(path).with_context(|| format!("cannot find {}", path.display()))?;
+        let version = [m.dev() as i64, m.ino() as i64, m.size() as i64, m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec()];
+        Ok(Self { path: path.to_owned(), version })
+    }
+}
+
+/// Hash of the files that were loaded. Fails if one of them is no longer the same: the hash would then name
+/// weights that are not the ones in use, and a cache saved under it would be wrong for both.
+pub fn hash_loaded(files: &[FileStamp]) -> Result<u64> {
+    let hash = hash_files(files.iter().map(|f| f.path.as_path()))?;
+    for file in files {
+        ensure!(FileStamp::of(&file.path)? == *file, "{} was changed after it was loaded", file.path.display());
+    }
+    Ok(hash)
+}
+
+/// The files in `model_dir` whose name (in lower case) and path `is_it` accepts, by name. Hidden files don't count.
+pub(crate) fn list_files(model_dir: &Path, is_it: impl Fn(&str, &Path) -> bool) -> Result<Vec<PathBuf>> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(model_dir).with_context(|| format!("failed to list model_dir {}", model_dir.display()))? {
+        let path = entry?.path();
+        let name = path.file_name().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
+        if !name.starts_with('.') && is_it(&name, &path) {
+            found.push(path);
+        }
+    }
+    found.sort();
+    Ok(found)
+}
+
+/// The only one of `found`, if there is any. Which of several comes first would be up to chance.
+fn only_one(mut found: Vec<PathBuf>, what: &str, model_dir: &Path) -> Result<Option<PathBuf>> {
+    ensure!(
+        found.len() <= 1,
+        "found {} candidates for {what} in {}: {found:?}; keep only one",
+        found.len(),
+        model_dir.display()
+    );
+    Ok(found.pop())
+}
+
+/// The `.gguf` file with `tag` in its name, for the drafter and the picture encoder. Both are optional.
+pub(crate) fn find_optional_gguf(model_dir: &Path, tag: &str) -> Result<Option<PathBuf>> {
+    let found = list_files(model_dir, |name, path| name.ends_with(".gguf") && name.contains(tag) && path.is_file())?;
+    only_one(found, &format!("the {tag} .gguf"), model_dir)
+}
+
 /// The files that make up the main model. Loading and fingerprinting both use this one list, so a
 /// saved cache can't outlive a file that the fingerprint forgot about.
 #[derive(Debug, Clone)]
@@ -120,31 +185,12 @@ pub struct ModelFiles {
 impl ModelFiles {
     /// Expects one main `.gguf`, one `<name>.exl3/` directory and `tokenizer/` in `model_dir`.
     pub fn find(model_dir: &Path) -> Result<Self> {
-        let mut ggufs = Vec::new();
-        let mut exl3_dirs = Vec::new();
-        for entry in std::fs::read_dir(model_dir)
-            .with_context(|| format!("failed to list model_dir {}", model_dir.display()))?
-        {
-            let path = entry?.path();
-            let name = path.file_name().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
-            if path.is_dir() && name.ends_with(".exl3") {
-                exl3_dirs.push(path);
-            } else if path.is_file()
-                && name.ends_with(".gguf")
-                && !["mmproj", "dflash", "drafter"].iter().any(|k| name.contains(k))
-            {
-                ggufs.push(path);
-            }
-        }
-        let only = |mut found: Vec<PathBuf>, what: &str| -> Result<PathBuf> {
-            found.sort();
-            ensure!(
-                found.len() <= 1,
-                "found {} candidates for {what} in {}: {found:?}; keep only one",
-                found.len(),
-                model_dir.display()
-            );
-            found.pop().with_context(|| format!("no {what} found in {}", model_dir.display()))
+        let ggufs = list_files(model_dir, |name, path| {
+            name.ends_with(".gguf") && !["mmproj", "dflash", "drafter"].iter().any(|k| name.contains(k)) && path.is_file()
+        })?;
+        let exl3_dirs = list_files(model_dir, |name, path| name.ends_with(".exl3") && path.is_dir())?;
+        let only = |found, what: &str| {
+            only_one(found, what, model_dir)?.with_context(|| format!("no {what} found in {}", model_dir.display()))
         };
         Ok(Self {
             gguf: only(ggufs, "the main model .gguf")?,
@@ -167,6 +213,14 @@ impl ModelFiles {
             files.push(meta);
         }
         files
+    }
+}
+
+/// Refuse a file for something else, if it says what it is for.
+pub(crate) fn expect_architecture(kv: &HashMap<String, GgufValue>, wanted: &str) -> Result<()> {
+    match kv.get("general.architecture") {
+        Some(GgufValue::Str(got)) if got != wanted => bail!("this file is for {got}, expected {wanted}"),
+        _ => Ok(()),
     }
 }
 
@@ -196,6 +250,22 @@ pub(crate) fn positive_number(kv: &HashMap<String, GgufValue>, key: &str, fallba
         .with_context(|| format!("GGUF field {key} must be a positive number, not {:?}", kv.get(key)))
 }
 
+/// Check that `name` is there in the right shape and in a format that the kernels can take. Loads nothing.
+fn check_linear(name: &str, k: usize, n: usize, exl3: &Exl3Blob, gguf: &GgufFile) -> Result<()> {
+    let Some(s) = exl3.get(name)? else {
+        return gguf.check_tensor(name, &[k, n]).map(|_| ());
+    };
+    ensure!(s.k == k && s.n == n, "EXL3 {name} has shape ({}, {}), expected ({k}, {n})", s.k, s.n);
+    ensure!(s.cb == 2, "EXL3 {name} unsupported codebook cb={}", s.cb);
+    ensure!(
+        EXL3_RATES.contains(&s.k2),
+        "EXL3 {name} has {} bits per weight, supported are {:?}",
+        f64::from(s.k2) * 0.5,
+        EXL3_RATES.map(|r| f64::from(r) * 0.5)
+    );
+    Ok(())
+}
+
 fn load_linear(
     name: &str,
     expected_k: usize,
@@ -204,13 +274,8 @@ fn load_linear(
     gguf: &GgufFile,
     stream: &CudaStream,
 ) -> Result<LinearWeight> {
+    check_linear(name, expected_k, expected_n, exl3, gguf)?;
     if let Some(s) = exl3.get(name)? {
-        ensure!(
-            s.k == expected_k && s.n == expected_n,
-            "EXL3 {name} shape mismatch: got ({}, {}), expected ({expected_k}, {expected_n})",
-            s.k, s.n
-        );
-        ensure!(s.cb == 2, "EXL3 {name} unsupported codebook cb={}", s.cb);
         let suh = GpuBuf::from_bytes(s.suh_f16, stream)?;
         let svh = GpuBuf::from_bytes(s.svh_f16, stream)?;
         let trellis = GpuBuf::from_bytes(s.trellis, stream)?;
@@ -225,12 +290,6 @@ fn load_linear(
     }
 
     let (info, raw) = gguf.tensor_bytes(name)?;
-    ensure!(
-        info.dims.len() == 2 && info.dims[0] as usize == expected_k && info.dims[1] as usize == expected_n,
-        "GGUF {name} shape mismatch: got {:?}, expected [{expected_k}, {expected_n}]",
-        info.dims
-    );
-
     // Keep large Q6_K tensors (output.weight, 2x FFN) compressed & repacked [nb, N/8, 8] on GPU;
     // dequantize small non-EXL3 tensors to FP16 (~245 MiB total) for direct cuBLAS / FP16 GEMV.
     if info.dtype == GgmlType::Q6K && expected_k * expected_n >= 6656 * 19968 {
@@ -317,21 +376,10 @@ fn load_f32_vec_gpu(gguf: &GgufFile, name: &str, len: usize, stream: &CudaStream
     GpuBuf::from_f32(&v, stream)
 }
 
-impl ModelWeights {
-    pub fn load(model_dir: &Path, stream: &CudaStream) -> Result<Self> {
-        Self::load_with_draft_vocab(model_dir, 0, stream)
-    }
-
-    pub fn load_with_draft_vocab(
-        model_dir: &Path,
-        draft_vocab_req: usize,
-        stream: &CudaStream,
-    ) -> Result<Self> {
-        let t0 = Instant::now();
-        let files = ModelFiles::find(model_dir)?;
-        let gguf = GgufFile::open(&files.gguf)?;
-        let exl3 = Exl3Blob::open(&files.exl3_dir)?;
-
+impl ModelHparams {
+    /// Read the dimensions and compare them with what the kernels are written for.
+    fn read(gguf: &GgufFile) -> Result<Self> {
+        expect_architecture(&gguf.kv, "muse-glimmer")?;
         let def = Glimmer15Config::DEFAULT;
         let dimension = |k: &str, fallback: usize| whole_number(&gguf.kv, k, fallback);
         let get_f32 = |k: &str, fallback: f32| positive_number(&gguf.kv, k, fallback);
@@ -363,17 +411,15 @@ impl ModelWeights {
 
         ensure!(swa_pattern.iter().enumerate().all(|(i, &swa)| swa != Glimmer15Config::is_global_layer(i)),
             "unsupported sliding-window layer pattern");
-        let (e_dt, e_off, e_rb, e_rows, e_cols) = gguf.tensor_data_span("token_embd.weight")
-            .context("missing token_embd.weight in GGUF")?;
+        gguf.check_data("token_embd.weight")?;
+        let (_, _, _, e_rows, e_cols) = gguf.tensor_data_span("token_embd.weight")?;
         ensure!(e_cols == d_model, "token_embd.weight cols {e_cols} != d_model {d_model}");
         let vocab_size = e_rows;
         ensure!(
             vocab_size > glimmer_core::tokenizer::MAX_CONTROL_ID as usize && vocab_size % 8 == 0,
             "token_embd.weight has {vocab_size} rows, which leaves out control tokens or is not a multiple of 8"
         );
-        let embd_span = (e_dt, e_off, e_rb, e_rows);
-
-        let hparams = ModelHparams {
+        Ok(Self {
             n_layers,
             d_model,
             d_ff,
@@ -388,7 +434,81 @@ impl ModelWeights {
             logit_softcap,
             swa_window,
             swa_pattern,
-        };
+        })
+    }
+
+    /// Every vector of the model with its length.
+    fn vectors(&self) -> Vec<(String, usize)> {
+        let mut all = vec![("output_norm.weight".to_string(), self.d_model)];
+        for il in 0..self.n_layers {
+            for name in ["attn_norm", "post_attention_norm", "ffn_norm", "post_ffw_norm"] {
+                all.push((format!("blk.{il}.{name}.weight"), self.d_model));
+            }
+            for name in ["attn_q_norm", "attn_k_norm"] {
+                all.push((format!("blk.{il}.{name}.weight"), self.head_dim));
+            }
+        }
+        all
+    }
+
+    /// Every matrix with the length of its inputs and outputs, except the embeddings.
+    fn matrices(&self) -> Vec<(String, usize, usize)> {
+        let (d, ff, q, kv) = (self.d_model, self.d_ff, self.n_q_heads * self.head_dim, self.n_kv_heads * self.head_dim);
+        let mut all = vec![("output.weight".to_string(), d, self.vocab_size)];
+        for il in 0..self.n_layers {
+            for (name, k, n) in [
+                ("attn_q", d, q), ("attn_k", d, kv), ("attn_v", d, kv), ("attn_gate", d, q), ("attn_output", q, d),
+                ("ffn_gate", d, ff), ("ffn_up", d, ff), ("ffn_down", ff, d),
+            ] {
+                all.push((format!("blk.{il}.{name}.weight"), k, n));
+            }
+        }
+        all
+    }
+}
+
+/// The opened model files, after checking all of their tensors. Uploading them takes a while, so a file that
+/// can't work is refused before that, and not in the middle or at the first request.
+struct ModelSource {
+    files: ModelFiles,
+    stamps: Vec<FileStamp>,
+    gguf: GgufFile,
+    exl3: Exl3Blob,
+    hparams: ModelHparams,
+}
+
+impl ModelSource {
+    fn open(model_dir: &Path) -> Result<Self> {
+        let files = ModelFiles::find(model_dir)?;
+        let stamps = files.content_files().iter().map(|p| FileStamp::of(p)).collect::<Result<_>>()?;
+        let gguf = GgufFile::open(&files.gguf)?;
+        let exl3 = Exl3Blob::open(&files.exl3_dir)?;
+        let hparams = ModelHparams::read(&gguf)?;
+        for (name, len) in hparams.vectors() {
+            gguf.check_tensor(&name, &[len])?;
+        }
+        for (name, k, n) in hparams.matrices() {
+            check_linear(&name, k, n, &exl3, &gguf)?;
+        }
+        Ok(Self { files, stamps, gguf, exl3, hparams })
+    }
+}
+
+impl ModelWeights {
+    pub fn load(model_dir: &Path, stream: &CudaStream) -> Result<Self> {
+        Self::load_with_draft_vocab(model_dir, 0, stream)
+    }
+
+    pub fn load_with_draft_vocab(
+        model_dir: &Path,
+        draft_vocab_req: usize,
+        stream: &CudaStream,
+    ) -> Result<Self> {
+        let t0 = Instant::now();
+        let ModelSource { files, stamps, gguf, exl3, hparams } = ModelSource::open(model_dir)?;
+        let ModelHparams { n_layers, d_model, d_ff, n_q_heads, n_kv_heads, head_dim, vocab_size, .. } = hparams;
+        let (dtype, offset, row_bytes, rows, _) = gguf.tensor_data_span("token_embd.weight")?;
+        let embd_span = (dtype, offset, row_bytes, rows);
 
         let mut total_vram_bytes = 0usize;
         let output_norm = load_f32_vec_gpu(&gguf, "output_norm.weight", d_model, stream)?;
@@ -467,6 +587,7 @@ impl ModelWeights {
 
         Ok(Self {
             files,
+            stamps,
             hparams,
             gguf,
             embd_span,
@@ -583,6 +704,8 @@ impl ModelWeights {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_files::{write_exl3, Dir, Exl3, Gguf, Meta, Tensor, F32};
+    use std::fs::File;
 
     fn model_dir(tag: &str, files: &[&str]) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("glimmer-model-{tag}-{}", std::process::id()));
@@ -628,5 +751,147 @@ mod tests {
         std::fs::remove_file(dir.join("Muse.exl3/dense.exl3")).unwrap();
         assert!(digest(&dir).is_err(), "a missing file must not be skipped");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The model as its files describe it. Half of the layers' matrices are in the EXL3 file.
+    fn model() -> (Gguf, Vec<Exl3>) {
+        let c = Glimmer15Config::DEFAULT;
+        let hp = ModelHparams {
+            n_layers: c.n_layers, d_model: c.d_model, d_ff: c.d_ff, n_q_heads: c.n_heads_q, n_kv_heads: c.n_heads_kv, head_dim: c.head_dim,
+            vocab_size: 202_048, rope_base: 5e5, rms_eps: 1e-5, post_norm_eps: 1e-8, logit_scale: 0.196, logit_softcap: 20.0,
+            swa_window: c.swa_window, swa_pattern: Vec::new(),
+        };
+        let mut gguf = Gguf::default();
+        gguf.set("general.architecture", Meta::Text("muse-glimmer"));
+        gguf.set("muse-glimmer.block_count", Meta::Int(52));
+        gguf.set("muse-glimmer.rope.freq_base", Meta::Float(500_000.0));
+        gguf.tensors.push(Tensor { name: "token_embd.weight".into(), dims: vec![6656, 202_048], dtype: 12 });
+        gguf.tensors.extend(hp.vectors().into_iter().map(|(name, len)| Tensor { name, dims: vec![len], dtype: F32 }));
+        let mut exl3 = Vec::new();
+        for (i, (name, k, n)) in hp.matrices().into_iter().enumerate() {
+            match i % 8 {
+                0..4 => gguf.tensors.push(Tensor { name, dims: vec![k, n], dtype: [14, 13, 12, 23][i % 4] }),
+                r => exl3.push((name, k, n, EXL3_RATES[r - 4], 2)),
+            }
+        }
+        (gguf, exl3)
+    }
+
+    fn open_model(dir: &Path, gguf: &Gguf, exl3: &[Exl3], cut: u64) -> Result<ModelSource> {
+        gguf.write(&dir.join("Muse.gguf"));
+        write_exl3(&dir.join("Muse.exl3"), exl3, cut);
+        ModelSource::open(dir)
+    }
+
+    #[test]
+    fn a_model_that_cannot_work_is_refused_before_anything_is_uploaded() {
+        let dir = Dir::new("preflight");
+        std::fs::create_dir(dir.0.join("tokenizer")).unwrap();
+        for f in ["vocab.json", "merges.txt"] { std::fs::write(dir.0.join("tokenizer").join(f), "{}").unwrap(); }
+        let (gguf, exl3) = model();
+        let good = open_model(&dir.0, &gguf, &exl3, 0).unwrap();
+        assert_eq!((good.hparams.vocab_size, good.hparams.swa_pattern.len(), good.stamps.len()), (202_048, 52, 5));
+        assert_eq!(gguf.tensors.len() + exl3.len(), 1 + 1 + 52 * 6 + 1 + 52 * 8, "every tensor is in one of the files");
+        drop(good);
+
+        let refused = |gguf: &Gguf, exl3: &[Exl3], cut: u64, parts: &[&str]| {
+            let err = format!("{:#}", open_model(&dir.0, gguf, exl3, cut).err().unwrap_or_else(|| panic!("accepted, expected {parts:?}")));
+            assert!(parts.iter().all(|p| err.contains(p)), "{err}\nexpected {parts:?}");
+        };
+        let with = |change: &dyn Fn(&mut Gguf), parts: &[&str]| {
+            let mut bad = gguf.clone();
+            change(&mut bad);
+            refused(&bad, &exl3, 0, parts);
+        };
+        with(&|g| g.set("general.architecture", Meta::Text("dflash")), &["for dflash", "muse-glimmer"]);
+        with(&|g| g.set("muse-glimmer.block_count", Meta::Int(51)), &["layers=51"]);
+        with(&|g| g.set("muse-glimmer.attention.head_count", Meta::Int(0)), &["heads=0"]);
+        with(&|g| g.set("muse-glimmer.rope.freq_base", Meta::Float(f32::NAN)), &["rope.freq_base"]);
+        // The output matrix: turned around, for fewer tokens, for more.
+        with(&|g| g.tensor("output.weight").dims.reverse(), &["output.weight", "[202048, 6656]", "[6656, 202048]"]);
+        with(&|g| g.tensor("output.weight").dims[1] = 202_040, &["output.weight", "202040"]);
+        with(&|g| g.tensor("token_embd.weight").dims[1] = 202_056, &["output.weight", "202056"]);
+        with(&|g| g.tensor("token_embd.weight").dims[1] = 200_000, &["control tokens"]);
+        // Short vectors, in the first and the last layer.
+        with(&|g| g.tensor("output_norm.weight").dims[0] = 6655, &["output_norm.weight", "[6655]", "[6656]"]);
+        with(&|g| g.tensor("blk.51.attn_k_norm.weight").dims[0] = 64, &["blk.51.attn_k_norm.weight", "[64]", "[128]"]);
+        // Formats that nothing here can read. The embeddings are read on the CPU, at the first request.
+        for dtype in [2, 8, 99] {
+            with(&|g| g.tensor("token_embd.weight").dtype = dtype, &["token_embd.weight"]);
+            with(&|g| g.tensor("blk.51.ffn_norm.weight").dtype = dtype, &["blk.51.ffn_norm.weight", "unsupported type"]);
+        }
+        with(&|g| g.tensor("blk.0.attn_k_norm.weight").dtype = 14, &["blk.0.attn_k_norm.weight", "256 values at a time"]);
+        // The end of the file is missing, or a tensor is not where it can be.
+        with(&|g| g.cut = 1, &["out of bounds"]);
+        with(&|g| g.shift = 32, &["out of bounds"]);
+        with(&|g| g.shift = 8, &["multiple of 32"]);
+        with(&|g| { let twice = g.tensors[5].clone(); g.tensors.push(twice) }, &["two tensors"]);
+
+        // The last EXL3 matrix.
+        let last = exl3.last().unwrap().0.clone();
+        let with = |change: &dyn Fn(&mut Exl3), parts: &[&str]| {
+            let mut bad = exl3.clone();
+            change(bad.last_mut().unwrap());
+            refused(&gguf, &bad, 0, parts);
+        };
+        with(&|r| r.3 = 9, &[&last, "4.5 bits", "[3.0, 3.5, 4.0, 5.0]"]);
+        with(&|r| r.3 = 12, &[&last, "6 bits"]);
+        with(&|r| r.4 = 1, &[&last, "codebook"]);
+        with(&|r| (r.1, r.2) = (r.2 + 16, r.1), &[&last, "shape"]);
+        with(&|r| r.2 -= 16, &[&last, "shape"]);
+        with(&|r| r.0 = "blk.52.ffn_down.weight".into(), &[&last, "missing"]);
+        refused(&gguf, &exl3, 1, &[&last, "out of bounds"]);
+        let mut twice = exl3.clone();
+        twice.push(exl3[0].clone());
+        refused(&gguf, &twice, 0, &[&exl3[0].0, "twice"]);
+
+        // Every tensor is needed.
+        for i in (0..gguf.tensors.len()).step_by(7) {
+            let mut bad = gguf.clone();
+            let name = bad.tensors.remove(i).name;
+            refused(&bad, &exl3, 0, &[&name, "missing"]);
+        }
+    }
+
+    #[test]
+    fn several_files_of_a_kind_are_refused_and_hidden_ones_ignored() {
+        let dir = model_dir("optional", MODEL);
+        let find = |tag: &str| find_optional_gguf(&dir, tag);
+        assert_eq!(find("dflash").unwrap(), Some(dir.join("muse-DFLASH-2.gguf")));
+        std::fs::write(dir.join("._muse-dflash.gguf"), b"x").unwrap();
+        std::fs::write(dir.join(".Other.gguf"), b"x").unwrap();
+        assert_eq!(find("dflash").unwrap(), Some(dir.join("muse-DFLASH-2.gguf")));
+        ModelFiles::find(&dir).unwrap();
+        std::fs::write(dir.join("old-dflash.gguf"), b"x").unwrap();
+        assert!(find("dflash").unwrap_err().to_string().contains("keep only one"));
+        std::fs::remove_file(dir.join("mmproj-Muse.gguf")).unwrap();
+        assert_eq!(find("mmproj").unwrap(), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_replaced_after_loading_gives_no_identity() {
+        let dir = Dir::new("stamps");
+        let path = dir.0.join("weights");
+        let load = || { std::fs::write(&path, "old weights").unwrap(); [FileStamp::of(&path).unwrap()] };
+        let loaded = load();
+        assert_eq!(hash_loaded(&loaded).unwrap(), hash_files([path.as_path()]).unwrap());
+        // Another file of the same size takes its place, even with the old time.
+        let new = dir.0.join("new");
+        let time = std::fs::metadata(&path).unwrap().modified().unwrap();
+        std::fs::write(&new, "new weights").unwrap();
+        File::options().write(true).open(&new).unwrap().set_modified(time).unwrap();
+        std::fs::rename(&new, &path).unwrap();
+        assert!(hash_loaded(&loaded).unwrap_err().to_string().contains("changed after it was loaded"));
+        // Written to in place, with the old time put back.
+        let loaded = load();
+        let time = std::fs::metadata(&path).unwrap().modified().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&path, "new weights").unwrap();
+        File::options().write(true).open(&path).unwrap().set_modified(time).unwrap();
+        assert!(hash_loaded(&loaded).is_err());
+        let loaded = load();
+        std::fs::remove_file(&path).unwrap();
+        assert!(hash_loaded(&loaded).is_err());
     }
 }
