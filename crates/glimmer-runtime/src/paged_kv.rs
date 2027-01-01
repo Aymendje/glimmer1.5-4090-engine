@@ -1,9 +1,11 @@
 use anyhow::{bail, ensure, Result};
 use glimmer_core::digest::hash_large;
 use glimmer_cuda::runtime::PinnedHostBuf;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::Instant;
 
 pub const PAGE_SIZE: usize = 64;
@@ -266,7 +268,14 @@ pub struct PagedKvPool {
     /// Pages with `ref_count > 0`.
     n_pinned: usize,
     clock: u64,
-    free_pages: Vec<i32>,
+    /// Lowest first, so that text stays at the front of the pool and the end can be lent.
+    free_pages: BTreeSet<i32>,
+    /// Pages from here on are lent to the picture encoder, `total_pages` if none are. They are neither free nor
+    /// cached, but count as available, because `alloc_pages` takes them back before it evicts any usable text.
+    /// The encoder reads this to see which of its layers are still there.
+    lent_from: Arc<AtomicUsize>,
+    /// Where lending may start, ascending: the first page lent with all of the encoder's layers, then with half.
+    lend_steps: Vec<usize>,
     radix: HashMap<u64, RadixEntry>,
     free_swa_slots: VecDeque<usize>,
     swa_snapshots: HashMap<(u64, usize), SwaPrefixSnapshot>,
@@ -285,7 +294,7 @@ impl PagedKvPool {
         let pages = (0..total_pages)
             .map(|_| PageMeta { ref_count: 0, prefix_hash: None, last_used: 0, depth: 0 })
             .collect();
-        let free_pages = (0..total_pages as i32).rev().collect();
+        let free_pages = (0..total_pages as i32).collect();
         let free_swa_slots = (0..max_swa_slots).collect();
         Self {
             total_pages,
@@ -294,6 +303,8 @@ impl PagedKvPool {
             n_pinned: 0,
             clock: 0,
             free_pages,
+            lent_from: Arc::new(AtomicUsize::new(total_pages)),
+            lend_steps: Vec::new(),
             radix: HashMap::new(),
             free_swa_slots,
             swa_snapshots: HashMap::new(),
@@ -365,10 +376,8 @@ impl PagedKvPool {
             p.prefix_hash = None;
         }
         self.n_pinned = 0;
-        self.free_pages.clear();
-        for id in (0..self.total_pages as i32).rev() {
-            self.free_pages.push(id);
-        }
+        self.lent_from.store(self.total_pages, Ordering::Relaxed);
+        self.free_pages = (0..self.total_pages as i32).collect();
         self.radix.clear();
         self.swa_snapshots.clear();
         self.protected.clear();
@@ -406,7 +415,82 @@ impl PagedKvPool {
 
     /// Pages that hold nothing, so that using them costs no cached prefix.
     pub fn free_page_count(&self) -> usize {
-        self.free_pages.len()
+        self.free_pages.len() + self.total_pages - self.first_lent()
+    }
+
+    fn first_lent(&self) -> usize {
+        self.lent_from.load(Ordering::Relaxed)
+    }
+
+    /// Allow lending in these steps, see `lend_steps`. Returns where the lent pages begin, kept up to date.
+    pub(crate) fn allow_lending(&mut self, steps: Vec<usize>) -> Arc<AtomicUsize> {
+        debug_assert!(steps.is_sorted() && steps.iter().all(|&s| s < self.total_pages));
+        while self.take_back() {}
+        self.lend_steps = steps;
+        Arc::clone(&self.lent_from)
+    }
+
+    /// Lend as many pages as possible without giving up text that could be used again. Returns whether more are lent
+    /// than before. The borrower must first have forgotten what it had in pages that were taken back since.
+    pub(crate) fn lend(&mut self) -> bool {
+        let lent = self.first_lent();
+        let mut usable = None;
+        for floor in self.lend_steps.clone().into_iter().take_while(|&floor| floor < lent) {
+            let wanted = &self.pages[floor..lent];
+            if wanted.iter().any(|m| m.ref_count > 0) {
+                continue;
+            }
+            if wanted.iter().any(|m| m.prefix_hash.is_some()) {
+                let usable = usable.get_or_insert_with(|| self.usable_hashes());
+                if wanted.iter().any(|m| m.prefix_hash.is_some_and(|h| usable.contains(&h))) {
+                    continue;
+                }
+            }
+            for meta in &mut self.pages[floor..lent] {
+                if let Some(h) = meta.prefix_hash.take() {
+                    self.radix.remove(&h);
+                }
+            }
+            self.free_pages.split_off(&(floor as i32));
+            self.lent_from.store(floor, Ordering::Relaxed);
+            return true;
+        }
+        false
+    }
+
+    /// Take the pages of one step back. Returns false if none are lent.
+    fn take_back(&mut self) -> bool {
+        let lent = self.first_lent();
+        if lent == self.total_pages {
+            return false;
+        }
+        let next = self.lend_steps.iter().copied().find(|&s| s > lent).unwrap_or(self.total_pages);
+        self.free_pages.extend(lent as i32..next as i32);
+        self.lent_from.store(next, Ordering::Relaxed);
+        eprintln!(
+            "[glimmer-vision] Text gets room for {} more tokens: {} the picture encoder leaves the GPU",
+            (next - lent) * PAGE_SIZE,
+            if next == self.total_pages { "all of" } else { "half of" }
+        );
+        true
+    }
+
+    /// Hashes of the pages from which a prompt could still continue. A cached page without an entry in
+    /// `swa_snapshots` is never matched.
+    fn usable_hashes(&self) -> HashSet<u64> {
+        self.swa_snapshots.values().flat_map(|s| &s.page_hashes).chain(self.protected.iter().flatten()).copied().collect()
+    }
+
+    /// Free the cached pages that no prompt can use any more.
+    fn free_unusable(&mut self) {
+        let usable = self.usable_hashes();
+        for (i, meta) in self.pages.iter_mut().enumerate().filter(|(_, m)| m.ref_count == 0) {
+            if let Some(h) = meta.prefix_hash.filter(|h| !usable.contains(h)) {
+                meta.prefix_hash = None;
+                self.radix.remove(&h);
+                self.free_pages.insert(i as i32);
+            }
+        }
     }
 
     /// Pin the cached pages of a text prefix, if all of them are there.
@@ -516,9 +600,14 @@ impl PagedKvPool {
                 self.total_pages
             );
         }
-        let from_free = n.min(self.free_pages.len());
-        let mut out: Vec<i32> = self.free_pages.drain(self.free_pages.len() - from_free..).rev().collect();
-        let evict = n - from_free;
+        // While pages are lent: first what is of no use to anybody, then the lent ones. Reading text again takes
+        // longer than sending the encoder's layers again.
+        if self.free_pages.len() < n && self.first_lent() < self.total_pages {
+            self.free_unusable();
+            while self.free_pages.len() < n && self.take_back() {}
+        }
+        let mut out: Vec<i32> = std::iter::from_fn(|| self.free_pages.pop_first()).take(n).collect();
+        let evict = n - out.len();
         if evict > 0 {
             let protected: HashSet<u64> = self.protected.iter().flatten().copied().collect();
             let mut cached: Vec<(bool, u64, std::cmp::Reverse<u32>, i32)> = self
@@ -559,7 +648,7 @@ impl PagedKvPool {
                 if meta.ref_count == 0 {
                     self.n_pinned -= 1;
                     if meta.prefix_hash.is_none() {
-                        self.free_pages.push(pid);
+                        self.free_pages.insert(pid);
                     }
                 }
             }
@@ -1048,7 +1137,17 @@ mod tests {
 
     #[test]
     fn pinned_count_matches_a_full_scan() {
+        for lending in [false, true] {
+            random_use(lending);
+        }
+    }
+
+    fn random_use(lending: bool) {
         let mut pool = PagedKvPool::new(64 * 64, 2);
+        if lending {
+            pool.allow_lending(vec![20, 40]);
+        }
+        let mut positions = HashSet::new();
         let mut held: Vec<Vec<i32>> = Vec::new();
         let mut seed = 5u64;
         for step in 0..2000u32 {
@@ -1078,11 +1177,83 @@ mod tests {
                     }
                 }
             }
+            if lending && step % 50 == 0 {
+                // All requests end, and their entries make way for others.
+                held.drain(..).for_each(|bt| pool.release_pages(&bt));
+                pool.swa_snapshots.clear();
+            }
+            if lending && r % 3 == 0 {
+                pool.lend();
+            }
+            let lent = pool.first_lent();
+            positions.insert(lent);
+            assert!(pool.pages[lent..].iter().all(|p| p.ref_count == 0 && p.prefix_hash.is_none()), "step {step}: text in lent pages");
+            assert!(pool.free_pages.iter().all(|&p| (p as usize) < lent), "step {step}: a page is free and lent");
+            assert!(pool.radix.iter().all(|(h, e)| pool.pages[e.phys_page as usize].prefix_hash == Some(*h)), "step {step}");
             let scan = pool.pages.iter().filter(|p| p.ref_count > 0).count();
             assert_eq!(pool.pinned_page_count(), scan, "step {step}");
             let cached = pool.pages.iter().filter(|p| p.ref_count == 0 && p.prefix_hash.is_some()).count();
-            assert_eq!(pool.free_pages.len() + cached + scan, pool.total_pages, "step {step}: a page was lost");
+            assert_eq!(pool.free_page_count() + cached + scan, pool.total_pages, "step {step}: a page was lost");
         }
+        assert_eq!(positions, if lending { HashSet::from([20, 40, 64]) } else { HashSet::from([64]) });
+    }
+
+    #[test]
+    fn text_takes_lent_pages_back_in_steps_and_before_it_loses_anything() {
+        let mut pool = PagedKvPool::new(100 * 64, 1);
+        let lent_from = pool.allow_lending(vec![20, 60]);
+        let at = || lent_from.load(Ordering::Relaxed);
+        assert_eq!(at(), 100);
+        assert!(pool.lend() && !pool.lend());
+        assert_eq!((at(), pool.free_page_count(), pool.unpinned_page_count()), (20, 100, 100), "lent pages are available");
+
+        let chat = text(1, 64 * 15);
+        cache(&mut pool, &chat);
+        let first = pool.alloc_pages(5).unwrap();
+        assert_eq!((at(), first), (20, vec![15, 16, 17, 18, 19]), "text fills the pool from its start");
+        let second = pool.alloc_pages(1).unwrap();
+        assert_eq!((at(), second), (60, vec![20]));
+        let third = pool.alloc_pages(40).unwrap();
+        assert_eq!(at(), 100);
+        assert_eq!(cached(&mut pool, &[&chat[..], &[1]].concat()), 64 * 15, "the chat is still there");
+
+        // Pages in use can't be lent. When they are free, the last step comes first if the other is still blocked.
+        assert!(!pool.lend());
+        let (low, high): (Vec<i32>, Vec<i32>) = third.into_iter().partition(|&p| p < 60);
+        pool.release_pages(&high);
+        assert!(pool.lend());
+        assert_eq!(at(), 60);
+        pool.release_pages(&low);
+        assert!(!pool.lend(), "page 20 is in use");
+        pool.release_pages(&[20]);
+        assert!(pool.lend());
+        assert_eq!(at(), 20);
+
+        // Everything at once.
+        pool.alloc_pages(80).unwrap();
+        assert_eq!(at(), 100);
+    }
+
+    #[test]
+    fn cached_text_is_lent_only_if_nothing_can_continue_from_it() {
+        let mut pool = PagedKvPool::new(100 * 64, 1);
+        let lent_from = pool.allow_lending(vec![50]);
+        let below = pool.alloc_pages(50).unwrap();
+        let chat = text(1, 64 * 10);
+        cache(&mut pool, &chat);
+        assert!(!pool.lend(), "a chat in pages 50 to 59 may go on");
+        pool.swa_snapshots.clear();
+        assert!(pool.lend(), "without its ring nobody can use it");
+        assert_eq!((pool.cached_radix_pages(), pool.free_page_count()), (0, 50));
+
+        // The same before pages are taken back.
+        pool.release_pages(&below);
+        cache(&mut pool, &chat);
+        pool.swa_snapshots.clear();
+        pool.alloc_pages(45).unwrap();
+        assert_eq!((lent_from.load(Ordering::Relaxed), pool.cached_radix_pages()), (50, 0));
+        pool.reset();
+        assert_eq!((lent_from.load(Ordering::Relaxed), pool.free_page_count()), (100, 100));
     }
 
     /// Register `tokens` the way the scheduler does after writing `tokens.len()` positions.

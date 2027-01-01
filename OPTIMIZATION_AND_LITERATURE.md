@@ -224,6 +224,7 @@ One story prompt ran at 105.6 against 97.6 tok/s because the two versions wrote 
 | **FP16 sums for long prompts** (instead of FP8, proposal 5) | 16,385 tokens: `2,118 → 2,900 tok/s`. After every 512 tokens of 45,000 tokens of code and 60,000 of prose, the loss changed by `+0.013` and `-0.022`, and the divergence is about that of reading in chunks of 256. 120 of 120 codes recalled, two needles found in 97,719 tokens |
 | **Sharper draft trees for sampled replies** (from proposals 3 and 4) | 16 requests that were not used for tuning: `134.7 → 150.2 tok/s` at 0.6 and `116.5 → 133.4` at 1.0. Greedy replies did not gain and keep their value |
 | **Picture encoder kept in pinned RAM** (instead of FP8, proposal 2) | 640x480: `565 → 195 ms`, 1280x720: `545 → 300 ms`, a full page stays at `1.1 s` |
+| **Picture encoder in free pages of the text cache** | 128x128: `165 → 23 ms`, 640x480: `169 → 76 ms`, 1280x720: slightly less. No extra VRAM, and text takes the pages back when it needs them |
 | **4-bit cache unpacked in FP16** (proposal 12) | The unpacking alone is 3 times as fast, with the same bits for every byte and scale. The recipe in the proposal would have swapped neighbours |
 | **Repeatable drafts** (proposal 17) | The same greedy request 36 times: 1 reply, before 2. The matrix the proposal names splits into two parts and was never affected, the drafter's K, V and convolution matrices were |
 

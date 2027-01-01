@@ -1,4 +1,7 @@
 use crate::external::{run_tool, Limits};
+use crate::kv_cache::HybridKvCache;
+use crate::paged_kv::{PagedKvPool, PAGE_SIZE};
+use crate::vision_home::{Home, Layout, LAYER_TENSORS};
 use crate::weights::{expect_architecture, find_optional_gguf, positive_number, whole_number};
 use anyhow::{bail, ensure, Context, Result};
 use glimmer_core::gguf::{GgmlType, GgufFile};
@@ -107,55 +110,88 @@ struct AsyncVisionStreamer {
     slot_stride_bytes: usize,
     /// The first layers, ready for the GPU. Copying them out of the model file for each picture takes longer than
     /// sending them, and for small pictures longer than everything else.
-    kept: Vec<(PinnedHostBuf, PackedLayerOffsets)>,
+    kept: Vec<(PinnedHostBuf, PackedLayer)>,
+    /// The same for the matrices before and after the layers (`GlimmerVisionEncoder::other_matrices`).
+    kept_others: Vec<(String, PinnedHostBuf)>,
+    /// Places on the GPU for most layers, in the part of the text cache that no text needs.
+    home: Option<Home>,
 }
 
 impl AsyncVisionStreamer {
-    /// Send layer `il` to its half of `ws_wtmp`, after the layer that is there now has been used.
-    fn send_layer(&mut self, vis: &GlimmerVisionEncoder, il: usize, ws_wtmp: &GpuBuf) -> Result<PackedLayerOffsets> {
-        let slot = il & 1;
+    /// Send layer `il` to its own place on the GPU, or else to half `slot` of `ws_wtmp`. In both cases this waits for
+    /// what the compute stream did before it recorded `ev_compute_done[slot]`. `again`: the slot was used before.
+    fn send_layer(
+        &mut self,
+        vis: &GlimmerVisionEncoder,
+        il: usize,
+        slot: usize,
+        again: bool,
+        kv: &HybridKvCache,
+        ws_wtmp: Option<&GpuBuf>,
+    ) -> Result<PackedLayer> {
         let packed = match self.kept.get(il) {
-            Some((_, offsets)) => *offsets,
+            Some((_, packed)) => *packed,
             None => {
                 // The copy before last must have left this buffer.
-                if il >= 2 { self.ev_h2d_done[slot].sync()?; }
+                if again { self.ev_h2d_done[slot].sync()?; }
                 vis.pack_layer_into_pinned(il, &mut self.pin_slots[slot])?
             }
         };
         let source = self.kept.get(il).map_or(&self.pin_slots[slot], |k| &k.0);
         self.copy_stream.wait_event(&self.ev_compute_done[slot])?;
-        ws_wtmp.copy_from_pinned_at(slot * self.slot_stride_bytes, source, packed.total_bytes, &self.copy_stream)?;
+        if let Some((spots, _)) = self.home.as_ref().and_then(|h| h.place(il)) {
+            for ((spot, from), bytes) in spots.iter().zip(packed.offsets).zip(packed.sizes) {
+                spot.buffer(kv).copy_from_pinned_part(spot.offset, source, from, bytes, &self.copy_stream)?;
+            }
+        } else {
+            let ws_wtmp = ws_wtmp.context("this encoder layer has no place on the GPU")?;
+            ws_wtmp.copy_from_pinned_at(slot * self.slot_stride_bytes, source, packed.total_bytes, &self.copy_stream)?;
+        }
         self.ev_h2d_done[slot].record(&self.copy_stream)?;
         Ok(packed)
     }
+
+    /// Whether layer `il` is in its place on the GPU.
+    fn is_loaded(&self, il: usize) -> bool {
+        self.home.as_ref().and_then(|h| h.place(il)).is_some_and(|(_, loaded)| loaded)
+    }
 }
 
+/// How the tensors of a layer lie in one buffer, by the constants below.
 #[derive(Clone, Copy)]
-struct PackedLayerOffsets {
-    ln1_w: usize,
-    ln1_b: usize,
-    q_w: usize,
-    q_b: usize,
-    k_w: usize,
-    k_b: usize,
-    v_w: usize,
-    v_b: usize,
-    out_w: usize,
-    out_b: usize,
-    ln2_w: usize,
-    ln2_b: usize,
-    up_w: usize,
-    up_b: usize,
-    down_w: usize,
-    down_b: usize,
+struct PackedLayer {
+    offsets: [usize; LAYER_TENSORS],
+    sizes: [usize; LAYER_TENSORS],
     total_bytes: usize,
 }
 
+const LAYER_NAMES: [&str; LAYER_TENSORS] = [
+    "ln1.weight", "ln1.bias", "attn_q.weight", "attn_q.bias", "attn_k.weight", "attn_k.bias", "attn_v.weight", "attn_v.bias",
+    "attn_out.weight", "attn_out.bias", "ln2.weight", "ln2.bias", "ffn_up.weight", "ffn_up.bias", "ffn_down.weight", "ffn_down.bias",
+];
+const LN1_W: usize = 0;
+const LN1_B: usize = 1;
+const Q_W: usize = 2;
+const Q_B: usize = 3;
+const K_W: usize = 4;
+const K_B: usize = 5;
+const V_W: usize = 6;
+const V_B: usize = 7;
+const OUT_W: usize = 8;
+const OUT_B: usize = 9;
+const LN2_W: usize = 10;
+const LN2_B: usize = 11;
+const UP_W: usize = 12;
+const UP_B: usize = 13;
+const DOWN_W: usize = 14;
+const DOWN_B: usize = 15;
+
 /// Muse Glimmer 1.5 GPU-Streamed Vision & Video Encoder (`mmproj-Muse-Glimmer-1.5-30B-f16.gguf`).
 ///
-/// Keeps the 3.6 GB FP16 ViT weights mmap'd in host DDR4 RAM (**0.00 GiB permanent VRAM!**) and
-/// double-buffers whole layers (~70.6 MiB) asynchronously over 25 GB/s PCIe 4.0 x16 into two ping-pong
-/// halves of `engine.ws.ws_wtmp` (253.5 MiB) overlapped with sm_89 Tensor Core compute!
+/// Keeps the 3.6 GB FP16 ViT weights in host DDR4 RAM (**0.00 GiB permanent VRAM!**). Layers stay in the part of the
+/// text cache that no text needs (`vision_home`). Those that aren't there are double-buffered (~70.6 MiB each)
+/// asynchronously over 25 GB/s PCIe 4.0 x16 into two ping-pong halves of `engine.ws.ws_wtmp` (253.5 MiB),
+/// overlapped with sm_89 Tensor Core compute!
 pub struct GlimmerVisionEncoder {
     gguf: GgufFile,
     streamer: Mutex<AsyncVisionStreamer>,
@@ -523,6 +559,8 @@ impl GlimmerVisionEncoder {
             ev_compute_done: [CudaEvent::new()?, CudaEvent::new()?],
             slot_stride_bytes,
             kept: Vec::new(),
+            kept_others: Vec::new(),
+            home: None,
         };
 
         eprintln!(
@@ -558,17 +596,6 @@ impl GlimmerVisionEncoder {
         }))
     }
 
-    fn upload_f16_tensor(&self, name: &str, dst_w: &GpuBuf, stream: &CudaStream) -> Result<()> {
-        let (_info, raw) = self.gguf.tensor_bytes(name)?;
-        ensure!(
-            raw.len() <= dst_w.len_bytes(),
-            "vision tensor {name} ({} bytes) exceeds ws_wtmp ({} bytes)",
-            raw.len(),
-            dst_w.len_bytes()
-        );
-        dst_w.copy_from_host(raw, stream)
-    }
-
     fn upload_f32_tensor(&self, name: &str, dst: &GpuBuf, stream: &CudaStream) -> Result<()> {
         let (_info, raw) = self.gguf.tensor_bytes(name)?;
         ensure!(
@@ -582,27 +609,10 @@ impl GlimmerVisionEncoder {
 
     /// Pack ALL 16 tensors of ViT layer `il` (6 FP16 weight matrices + 10 FP32 norm/bias vectors)
     /// into a single contiguous 256-byte-aligned pinned host buffer using parallel memcpy for full DDR4 BW!
-    fn pack_layer_into_pinned(&self, il: usize, pin: &mut PinnedHostBuf) -> Result<PackedLayerOffsets> {
-        let names = [
-            format!("v.blk.{il}.ln1.weight"),
-            format!("v.blk.{il}.ln1.bias"),
-            format!("v.blk.{il}.attn_q.weight"),
-            format!("v.blk.{il}.attn_q.bias"),
-            format!("v.blk.{il}.attn_k.weight"),
-            format!("v.blk.{il}.attn_k.bias"),
-            format!("v.blk.{il}.attn_v.weight"),
-            format!("v.blk.{il}.attn_v.bias"),
-            format!("v.blk.{il}.attn_out.weight"),
-            format!("v.blk.{il}.attn_out.bias"),
-            format!("v.blk.{il}.ln2.weight"),
-            format!("v.blk.{il}.ln2.bias"),
-            format!("v.blk.{il}.ffn_up.weight"),
-            format!("v.blk.{il}.ffn_up.bias"),
-            format!("v.blk.{il}.ffn_down.weight"),
-            format!("v.blk.{il}.ffn_down.bias"),
-        ];
+    fn pack_layer_into_pinned(&self, il: usize, pin: &mut PinnedHostBuf) -> Result<PackedLayer> {
+        let names = LAYER_NAMES.map(|name| format!("v.blk.{il}.{name}"));
         let mut raws: Vec<&[u8]> = Vec::with_capacity(16);
-        let mut offs = [0usize; 16];
+        let mut offs = [0usize; LAYER_TENSORS];
         let mut cursor = 0usize;
         let dst = pin.as_mut_slice();
         for (i, name) in names.iter().enumerate() {
@@ -644,36 +654,97 @@ impl GlimmerVisionEncoder {
             }
         });
 
-        Ok(PackedLayerOffsets {
-            ln1_w: offs[0], ln1_b: offs[1], q_w: offs[2], q_b: offs[3],
-            k_w: offs[4], k_b: offs[5], v_w: offs[6], v_b: offs[7],
-            out_w: offs[8], out_b: offs[9], ln2_w: offs[10], ln2_b: offs[11],
-            up_w: offs[12], up_b: offs[13], down_w: offs[14], down_b: offs[15],
-            total_bytes,
-        })
+        let sizes = std::array::from_fn(|i| raws[i].len());
+        Ok(PackedLayer { offsets: offs, sizes, total_bytes })
+    }
+
+    /// The matrices before and after the layers.
+    fn other_matrices(&self) -> Vec<&'static str> {
+        let mut names = vec!["v.patch_embd.weight", "mm.0.weight", "mm.1.weight", "mm.2.weight"];
+        if self.has_patch_embd_1 { names.push("v.patch_embd.weight.1"); }
+        names
     }
 
     /// Main memory that `keep_layer` fills in the end.
     pub fn kept_bytes(&self) -> usize {
-        self.n_layers * self.streamer.lock().unwrap().slot_stride_bytes
+        let others: usize = self.other_matrices().iter().filter_map(|name| self.gguf.tensor_bytes(name).ok()).map(|(_, raw)| raw.len()).sum();
+        self.n_layers * self.streamer.lock().unwrap().slot_stride_bytes + others
     }
 
-    /// Prepare one more layer for good. Returns false if there is none left, or no memory for it.
+    /// Prepare one more layer for good, or one of the other matrices after them. Returns false if there is none left,
+    /// or no memory for it.
     pub fn keep_layer(&self) -> bool {
         let mut st = self.streamer.lock().unwrap();
         let il = st.kept.len();
-        if il >= self.n_layers { return false; }
-        let kept = PinnedHostBuf::alloc(st.slot_stride_bytes).and_then(|mut buf| {
-            let offsets = self.pack_layer_into_pinned(il, &mut buf)?;
-            Ok((buf, offsets))
-        });
-        match kept {
-            Ok(layer) => { st.kept.push(layer); true }
-            Err(e) => {
-                eprintln!("[glimmer-vision] Kept {il} of {} layers ready in main memory: {e:#}", self.n_layers);
-                false
-            }
+        let kept = if il < self.n_layers {
+            PinnedHostBuf::alloc(st.slot_stride_bytes).and_then(|mut buf| {
+                let packed = self.pack_layer_into_pinned(il, &mut buf)?;
+                st.kept.push((buf, packed));
+                Ok(())
+            })
+        } else {
+            let Some(&name) = self.other_matrices().get(st.kept_others.len()) else { return false };
+            self.gguf.tensor_bytes(name).and_then(|(_, raw)| {
+                let mut buf = PinnedHostBuf::alloc(raw.len())?;
+                buf.as_mut_slice().copy_from_slice(raw);
+                st.kept_others.push((name.to_string(), buf));
+                Ok(())
+            })
+        };
+        if let Err(e) = &kept {
+            eprintln!("[glimmer-vision] Kept {il} of {} layers ready in main memory: {e:#}", self.n_layers);
         }
+        kept.is_ok()
+    }
+
+    /// Plan places for the layers in the text cache and let `pool` lend them. Does nothing if the cache is too small.
+    pub fn use_text_cache(&self, kv: &HybridKvCache, pool: &mut PagedKvPool) -> Result<()> {
+        let mut sizes = [0; LAYER_TENSORS];
+        for (size, name) in sizes.iter_mut().zip(LAYER_NAMES) {
+            *size = self.gguf.tensor_bytes(&format!("v.blk.0.{name}"))?.1.len();
+        }
+        let layout = Layout::plan(self.n_layers, &sizes, kv.n_global, pool.total_pages);
+        if layout.steps.is_empty() {
+            return Ok(());
+        }
+        let text: Vec<String> = layout.steps.iter().map(|s| (s * PAGE_SIZE).to_string()).collect();
+        eprintln!(
+            "[glimmer-vision] {} of {} layers may stay on the GPU while text needs no more than {} tokens",
+            layout.count(), self.n_layers, text.join(" (half of them: ") + if text.len() > 1 { ")" } else { "" }
+        );
+        let lent_from = pool.allow_lending(layout.steps.clone());
+        self.streamer.lock().unwrap().home = Some(Home::new(layout, lent_from));
+        Ok(())
+    }
+
+    /// Borrow as much of the text cache as is free now.
+    pub fn borrow_pages(&self, pool: &mut PagedKvPool) {
+        if let Some(home) = &mut self.streamer.lock().unwrap().home {
+            home.forget_taken();
+            pool.lend();
+        }
+    }
+
+    /// Bring one more layer to its place on the GPU. Returns false if there is none left.
+    pub fn load_layer(&self, kv: &HybridKvCache, stream: &CudaStream) -> Result<bool> {
+        let mut st = self.streamer.lock().unwrap();
+        let Some(home) = &mut st.home else { return Ok(false) };
+        home.forget_taken();
+        let Some(il) = home.next_missing() else { return Ok(false) };
+        st.ev_compute_done[0].record(stream)?;
+        let sent = st.send_layer(self, il, 0, false, kv, None);
+        // Text may be written there right after this.
+        st.copy_stream.sync()?;
+        sent?;
+        st.home.as_mut().unwrap().set_loaded(il);
+        Ok(true)
+    }
+
+    /// Layers that are on the GPU now.
+    pub fn loaded_layers(&self) -> usize {
+        let mut st = self.streamer.lock().unwrap();
+        if let Some(home) = &mut st.home { home.forget_taken(); }
+        (0..self.n_layers).filter(|&il| st.is_loaded(il)).count()
     }
 
     fn upload_f16_via_pinned(&self, name: &str, dst_w: &GpuBuf, stream: &CudaStream) -> Result<()> {
@@ -685,6 +756,9 @@ impl GlimmerVisionEncoder {
             dst_w.len_bytes()
         );
         let mut st = self.streamer.lock().unwrap();
+        if let Some((_, kept)) = st.kept_others.iter().find(|(kept, _)| kept == name) {
+            return dst_w.copy_from_pinned_at(0, kept, raw.len(), stream);
+        }
         if raw.len() <= st.pin_slots[0].len_bytes() {
             stream.sync()?;
             st.pin_slots[0].as_mut_slice()[..raw.len()].copy_from_slice(raw);
@@ -708,6 +782,7 @@ impl GlimmerVisionEncoder {
         stream: &CudaStream,
         cublas: &CublasHandle,
         ws_wtmp: &GpuBuf,
+        kv: &HybridKvCache,
     ) -> Result<Vec<Vec<f32>>> {
         let batch = pairs.len();
         ensure!(batch >= 1);
@@ -865,7 +940,7 @@ impl GlimmerVisionEncoder {
                 self.image_mean,
                 self.image_std,
             )?;
-            self.upload_f16_tensor("v.patch_embd.weight", ws_wtmp, stream)?;
+            self.upload_f16_via_pinned("v.patch_embd.weight", ws_wtmp, stream)?;
             rt_f16_linear_beta(stream, cublas, &d_patches, ws_wtmp, &d_x, &d_x16, n_tok_total as i32, p_dim as i32, d as i32, 0.0)?;
             stream.sync()?;
             drop(d_rgb);
@@ -887,7 +962,7 @@ impl GlimmerVisionEncoder {
                     stream.sync()?;
                     drop(d_rgb1);
                 }
-                self.upload_f16_tensor("v.patch_embd.weight.1", ws_wtmp, stream)?;
+                self.upload_f16_via_pinned("v.patch_embd.weight.1", ws_wtmp, stream)?;
                 rt_f16_linear_beta(stream, cublas, &d_patches, ws_wtmp, &d_x, &d_x16, n_tok_total as i32, p_dim as i32, d as i32, 1.0)?;
             }
             stream.sync()?;
@@ -904,13 +979,13 @@ impl GlimmerVisionEncoder {
                 }
             }
             d_patches.copy_from_f32(&patches_0, stream)?;
-            self.upload_f16_tensor("v.patch_embd.weight", ws_wtmp, stream)?;
+            self.upload_f16_via_pinned("v.patch_embd.weight", ws_wtmp, stream)?;
             rt_f16_linear_beta(stream, cublas, &d_patches, ws_wtmp, &d_x, &d_x16, n_tok_total as i32, p_dim as i32, d as i32, 0.0)?;
             if self.has_patch_embd_1 {
                 if !all_same {
                     d_patches.copy_from_f32(&patches_1, stream)?;
                 }
-                self.upload_f16_tensor("v.patch_embd.weight.1", ws_wtmp, stream)?;
+                self.upload_f16_via_pinned("v.patch_embd.weight.1", ws_wtmp, stream)?;
                 rt_f16_linear_beta(stream, cublas, &d_patches, ws_wtmp, &d_x, &d_x16, n_tok_total as i32, p_dim as i32, d as i32, 1.0)?;
             }
             stream.sync()?;
@@ -939,14 +1014,15 @@ impl GlimmerVisionEncoder {
         let d_v = GpuBuf::alloc(n_tok_total * d * 4)?;
         let d_ffn = GpuBuf::alloc(ffn_chunk * ff * 4)?;
 
-        // 4. Async Pinned Double-Buffered PCIe Streaming across all 50 ViT layers!
-        //    Two ping-pong slots inside ws_wtmp (2 x 72 MiB = 144 MiB < 253.5 MiB!):
-        //    copy_stream DMAs layer il+1 over 25 GB/s PCIe 4.0 x16 WHILE compute stream runs layer il!
+        // 4. All 50 ViT layers. Those that are not on the GPU are sent while the ones before them compute: to their
+        //    place in the text cache if they have one now, otherwise to one of two halves of ws_wtmp (2 x 72 MiB).
         let m_i32 = n_tok_total as i32;
         let d_i32 = d as i32;
         let ff_i32 = ff as i32;
-        {
-            let mut st = self.streamer.lock().unwrap();
+        let mut st = self.streamer.lock().unwrap();
+        if let Some(home) = &mut st.home { home.forget_taken(); }
+        let to_send: Vec<usize> = (0..self.n_layers).filter(|&il| !st.is_loaded(il)).collect();
+        let layers = (|| -> Result<()> {
             let slot_stride = st.slot_stride_bytes;
             ensure!(
                 slot_stride * 2 <= ws_wtmp.len_bytes(),
@@ -954,35 +1030,45 @@ impl GlimmerVisionEncoder {
                 ws_wtmp.len_bytes(),
                 slot_stride * 2
             );
-            // Make sure pre-loop patch_embd on compute `stream` finished reading ws_wtmp before copy_stream writes slot 0!
+            // The copy stream waits for these before its first two layers: pre-loop patch_embd still reads ws_wtmp.
             st.ev_compute_done[0].record(stream)?;
             st.ev_compute_done[1].record(stream)?;
-
-            // Prime layer 0 into slot 0 (GPU-side wait on ev_compute_done[0], zero CPU stall!)
-            let mut cur_off = st.send_layer(self, 0, ws_wtmp)?;
+            let mut packed = [None; 2];
+            for (j, &il) in to_send.iter().enumerate().take(2) {
+                packed[j] = Some(st.send_layer(self, il, j, false, kv, Some(ws_wtmp))?);
+            }
+            let mut sent = to_send.iter().enumerate().peekable();
 
             for il in 0..self.n_layers {
-                let cur_slot = il & 1;
-                let base_off = cur_slot * slot_stride;
-
-                // Wait for layer `il` DMA to land in ws_wtmp[cur_slot], then queue ALL compute for layer `il`!
-                stream.wait_event(&st.ev_h2d_done[cur_slot])?;
+                let j = sent.next_if(|&(_, &next)| next == il).map(|(j, _)| j);
+                if let Some(j) = j {
+                    // Wait for the layer to arrive, then queue ALL compute for it!
+                    stream.wait_event(&st.ev_h2d_done[j & 1])?;
+                }
+                let w: [(&GpuBuf, usize); LAYER_TENSORS] = match (st.home.as_ref().and_then(|h| h.place(il)), j) {
+                    (Some((spots, _)), _) => spots.map(|spot| (spot.buffer(kv), spot.offset)),
+                    (None, Some(j)) => {
+                        let offsets = packed[j & 1].context("an encoder layer was not sent")?.offsets;
+                        offsets.map(|off| (ws_wtmp, (j & 1) * slot_stride + off))
+                    }
+                    (None, None) => bail!("encoder layer {il} is neither on the GPU nor on its way"),
+                };
 
                 // LN1
                 rt_vit_layernorm_off(
-                    stream, &d_x, ws_wtmp, base_off + cur_off.ln1_w, ws_wtmp, base_off + cur_off.ln1_b,
+                    stream, &d_x, w[LN1_W].0, w[LN1_W].1, w[LN1_B].0, w[LN1_B].1,
                     &d_norm, m_i32, d_i32, self.eps,
                 )?;
 
                 // Q casts d_norm -> d_x16 ONCE; K & V reuse precast d_x16 (eliminates 100 F32->F16 casts!)
-                rt_f16_linear_beta_off(stream, cublas, &d_norm, ws_wtmp, base_off + cur_off.q_w, &d_q, &d_x16, m_i32, d_i32, d_i32, 0.0)?;
-                rt_vit_add_bias_off(stream, &d_q, ws_wtmp, base_off + cur_off.q_b, m_i32, d_i32)?;
+                rt_f16_linear_beta_off(stream, cublas, &d_norm, w[Q_W].0, w[Q_W].1, &d_q, &d_x16, m_i32, d_i32, d_i32, 0.0)?;
+                rt_vit_add_bias_off(stream, &d_q, w[Q_B].0, w[Q_B].1, m_i32, d_i32)?;
 
-                rt_f16_linear_precast_beta_off(stream, cublas, ws_wtmp, base_off + cur_off.k_w, &d_k, &d_x16, m_i32, d_i32, d_i32, 0.0)?;
-                rt_vit_add_bias_off(stream, &d_k, ws_wtmp, base_off + cur_off.k_b, m_i32, d_i32)?;
+                rt_f16_linear_precast_beta_off(stream, cublas, w[K_W].0, w[K_W].1, &d_k, &d_x16, m_i32, d_i32, d_i32, 0.0)?;
+                rt_vit_add_bias_off(stream, &d_k, w[K_B].0, w[K_B].1, m_i32, d_i32)?;
 
-                rt_f16_linear_precast_beta_off(stream, cublas, ws_wtmp, base_off + cur_off.v_w, &d_v, &d_x16, m_i32, d_i32, d_i32, 0.0)?;
-                rt_vit_add_bias_off(stream, &d_v, ws_wtmp, base_off + cur_off.v_b, m_i32, d_i32)?;
+                rt_f16_linear_precast_beta_off(stream, cublas, w[V_W].0, w[V_W].1, &d_v, &d_x16, m_i32, d_i32, d_i32, 0.0)?;
+                rt_vit_add_bias_off(stream, &d_v, w[V_B].0, w[V_B].1, m_i32, d_i32)?;
 
                 // 2D RoPE + FlashAttention-2 Q64 FP16 (reuses dead d_norm for K16+V16 -> 0 MiB extra VRAM, 2.90x faster!)
                 rt_vit_rope_2d(stream, &d_q, &d_k, &d_pos_w, &d_pos_h, m_i32, self.rope_base)?;
@@ -996,12 +1082,12 @@ impl GlimmerVisionEncoder {
                 }
 
                 // Output proj (into d_norm) + fused float4 bias+residual directly into d_x!
-                rt_f16_linear_beta_off(stream, cublas, &d_x2, ws_wtmp, base_off + cur_off.out_w, &d_norm, &d_x16, m_i32, d_i32, d_i32, 0.0)?;
-                rt_vit_add_bias_residual_off(stream, &d_x, 0, &d_norm, 0, ws_wtmp, base_off + cur_off.out_b, m_i32, d_i32)?;
+                rt_f16_linear_beta_off(stream, cublas, &d_x2, w[OUT_W].0, w[OUT_W].1, &d_norm, &d_x16, m_i32, d_i32, d_i32, 0.0)?;
+                rt_vit_add_bias_residual_off(stream, &d_x, 0, &d_norm, 0, w[OUT_B].0, w[OUT_B].1, m_i32, d_i32)?;
 
                 // LN2 + Chunked FFN (2048-token tiles, fused float4 bias+exact-erf-GELU & fused bias+residual!)
                 rt_vit_layernorm_off(
-                    stream, &d_x, ws_wtmp, base_off + cur_off.ln2_w, ws_wtmp, base_off + cur_off.ln2_b,
+                    stream, &d_x, w[LN2_W].0, w[LN2_W].1, w[LN2_B].0, w[LN2_B].1,
                     &d_norm, m_i32, d_i32, self.eps,
                 )?;
                 let mut t_off = 0usize;
@@ -1010,30 +1096,39 @@ impl GlimmerVisionEncoder {
                     let cur_m_i32 = cur_m as i32;
                     let row_byte_off = t_off * d * 4;
                     rt_f16_linear_beta_xy_off(
-                        stream, cublas, &d_norm, row_byte_off, ws_wtmp, base_off + cur_off.up_w,
+                        stream, cublas, &d_norm, row_byte_off, w[UP_W].0, w[UP_W].1,
                         &d_ffn, 0, &d_x16, cur_m_i32, d_i32, ff_i32, 0.0,
                     )?;
-                    rt_vit_add_bias_gelu_erf_off(stream, &d_ffn, ws_wtmp, base_off + cur_off.up_b, cur_m_i32, ff_i32)?;
+                    rt_vit_add_bias_gelu_erf_off(stream, &d_ffn, w[UP_B].0, w[UP_B].1, cur_m_i32, ff_i32)?;
                     rt_f16_linear_beta_xy_off(
-                        stream, cublas, &d_ffn, 0, ws_wtmp, base_off + cur_off.down_w,
+                        stream, cublas, &d_ffn, 0, w[DOWN_W].0, w[DOWN_W].1,
                         &d_x2, row_byte_off, &d_x16, cur_m_i32, ff_i32, d_i32, 0.0,
                     )?;
                     rt_vit_add_bias_residual_off(
-                        stream, &d_x, row_byte_off, &d_x2, row_byte_off, ws_wtmp, base_off + cur_off.down_b, cur_m_i32, d_i32,
+                        stream, &d_x, row_byte_off, &d_x2, row_byte_off, w[DOWN_B].0, w[DOWN_B].1, cur_m_i32, d_i32,
                     )?;
                     t_off += cur_m;
                 }
 
-                // Mark cur_slot free for next overwrite once compute finishes layer `il`
-                st.ev_compute_done[cur_slot].record(stream)?;
-
-                // Prepare and send the next layer while this one is computed.
-                if il + 1 < self.n_layers {
-                    cur_off = st.send_layer(self, il + 1, ws_wtmp)?;
+                // This half can be overwritten once the layer is computed. Send the layer after next to it.
+                if let Some(j) = j {
+                    st.ev_compute_done[j & 1].record(stream)?;
+                    if let Some(&next) = to_send.get(j + 2) {
+                        packed[j & 1] = Some(st.send_layer(self, next, j & 1, true, kv, Some(ws_wtmp))?);
+                    }
                 }
             }
-            st.copy_stream.sync()?;
+            Ok(())
+        })();
+        // Whatever happened, no copy may still be on its way when text can get these pages again.
+        st.copy_stream.sync()?;
+        layers?;
+        if let Some(home) = &mut st.home {
+            for &il in &to_send {
+                if home.place(il).is_some() { home.set_loaded(il); }
+            }
         }
+        drop(st);
 
         // 5. post_ln + un-permute back to raster grid order
         self.upload_f32_tensor("v.post_ln.weight", &d_ln_w, stream)?;
@@ -1105,6 +1200,7 @@ impl GlimmerVisionEncoder {
         stream: &CudaStream,
         cublas: &CublasHandle,
         ws_wtmp: &GpuBuf,
+        kv: &HybridKvCache,
     ) -> Result<EncodedMediaChunk> {
         let t0 = Instant::now();
         ensure!(
@@ -1136,6 +1232,7 @@ impl GlimmerVisionEncoder {
             stream,
             cublas,
             ws_wtmp,
+            kv,
         )?;
         let embeddings = embs.pop().unwrap();
         let n_tokens = embeddings.len() / self.proj_dim;
@@ -1168,6 +1265,7 @@ impl GlimmerVisionEncoder {
         stream: &CudaStream,
         cublas: &CublasHandle,
         ws_wtmp: &GpuBuf,
+        kv: &HybridKvCache,
     ) -> Result<EncodedMediaChunk> {
         self.encode_rgb_image_budget(
             raw_rgb,
@@ -1181,6 +1279,7 @@ impl GlimmerVisionEncoder {
             stream,
             cublas,
             ws_wtmp,
+            kv,
         )
     }
 
@@ -1378,6 +1477,7 @@ impl GlimmerVisionEncoder {
         stream: &CudaStream,
         cublas: &CublasHandle,
         ws_wtmp: &GpuBuf,
+        kv: &HybridKvCache,
         ctl: &MediaControl,
     ) -> Result<Vec<EncodedMediaChunk>> {
         let t0 = Instant::now();
@@ -1419,7 +1519,7 @@ impl GlimmerVisionEncoder {
                 let r1 = &extracted.raw_frames[f1 * frame_bytes..(f1 + 1) * frame_bytes];
                 slice_pairs.push((r0, r1));
             }
-            let embs = self.encode_frame_pairs_gpu(&slice_pairs, None, tw, th, true, stream, cublas, ws_wtmp)?;
+            let embs = self.encode_frame_pairs_gpu(&slice_pairs, None, tw, th, true, stream, cublas, ws_wtmp, kv)?;
             for (k, emb) in embs.into_iter().enumerate() {
                 let n_tokens = emb.len() / self.proj_dim;
                 let (f0, f1, time_s) = frame_pairs[idx + k];
@@ -1471,6 +1571,7 @@ impl GlimmerVisionEncoder {
         stream: &CudaStream,
         cublas: &CublasHandle,
         ws_wtmp: &GpuBuf,
+        kv: &HybridKvCache,
     ) -> Result<Vec<EncodedMediaChunk>> {
         let (patch_hw, video_max_frame_tokens, video_max_frames) = self.video_grid_params();
         let extracted = extract_video_frames_cpu(
@@ -1482,7 +1583,7 @@ impl GlimmerVisionEncoder {
             video_max_frame_tokens,
             None,
         )?;
-        self.encode_extracted_video_frames(&extracted, stream, cublas, ws_wtmp, &MediaControl::default())
+        self.encode_extracted_video_frames(&extracted, stream, cublas, ws_wtmp, kv, &MediaControl::default())
     }
 }
 

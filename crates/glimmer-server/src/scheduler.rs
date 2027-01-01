@@ -1991,6 +1991,13 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                     eprintln!("[glimmer-server] Warning: could not restore cache snapshots: {e}");
                 }
             }
+            let load_layers = std::env::var("GLIMMER_VISION_VRAM").as_deref() != Ok("0");
+            if load_layers {
+                if let Err(e) = engine.share_cache_with_vision(&mut pool) {
+                    eprintln!("[glimmer-server] Warning: the picture encoder stays in main memory: {e:#}");
+                }
+            }
+            let mut last_lent = Instant::now();
             let paused_dir = cfg
                 .slot_snapshot_dir
                 .as_ref()
@@ -2214,6 +2221,7 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                         total_pauses,
                     );
 
+                    engine.lend_to_vision(&mut pool);
                     let recv_cmd = loop {
                         if let Ok(cmd) = cmd_rx.try_recv() {
                             break Some(cmd);
@@ -2223,7 +2231,7 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                         if !fill_cache {
                             keep_layers = keep_layers && engine.vision.as_ref().is_some_and(|v| v.keep_layer());
                         }
-                        if !fill_cache && !keep_layers {
+                        if !fill_cache && !keep_layers && !(load_layers && engine.load_vision_layer()) {
                             break cmd_rx.blocking_recv();
                         }
                     };
@@ -2239,6 +2247,11 @@ pub fn spawn_scheduler(mut engine: GlimmerEngine, cfg: SchedulerConfig) -> Sched
                     {
                         std::thread::sleep(Duration::from_millis(5));
                     }
+                }
+                // Text that ended may have left room for the picture encoder again.
+                if last_lent.elapsed() >= Duration::from_secs(1) {
+                    engine.lend_to_vision(&mut pool);
+                    last_lent = Instant::now();
                 }
                 let fast_running = active_prefill.iter().chain(&active_decode).any(|j| j.req.priority > 0);
                 drain_cmds(&mut inbox, fast_running, &mut cmd_rx, &mut engine, &mut pending, &mut next_job_id, &mut shutdown_ack);

@@ -133,23 +133,31 @@ impl GpuBuf {
         bytes: usize,
         stream: &CudaStream,
     ) -> Result<()> {
-        let end = dst_byte_off
-            .checked_add(bytes)
-            .ok_or_else(|| anyhow::anyhow!("GpuBuf::copy_from_pinned_at offset overflow"))?;
-        if end > self.bytes || bytes > src.len_bytes() {
+        self.copy_from_pinned_part(dst_byte_off, src, 0, bytes, stream)
+    }
+
+    /// Copy `bytes` from offset `src_byte_off` of `src` to offset `dst_byte_off` here.
+    pub fn copy_from_pinned_part(
+        &self,
+        dst_byte_off: usize,
+        src: &PinnedHostBuf,
+        src_byte_off: usize,
+        bytes: usize,
+        stream: &CudaStream,
+    ) -> Result<()> {
+        let fits = |off: usize, len: usize| off.checked_add(bytes).is_some_and(|end| end <= len);
+        if !fits(dst_byte_off, self.bytes) || !fits(src_byte_off, src.len_bytes()) {
             bail!(
-                "GpuBuf::copy_from_pinned_at OOB: dst_end={} (cap={}), src_bytes={} (cap={})",
-                end,
-                self.bytes,
-                bytes,
-                src.len_bytes()
+                "GpuBuf::copy_from_pinned_part OOB: {bytes} bytes from {src_byte_off} (cap={}) to {dst_byte_off} (cap={})",
+                src.len_bytes(),
+                self.bytes
             );
         }
         check(
             unsafe {
                 ffi::glimmer_cuda_memcpy_h2d(
                     (self.ptr as *mut u8).add(dst_byte_off) as *mut c_void,
-                    src.as_ptr(),
+                    (src.as_ptr() as *const u8).add(src_byte_off) as *const c_void,
                     bytes,
                     stream.ptr,
                 )

@@ -1797,6 +1797,25 @@ impl GlimmerEngine {
         self.pdf_doc_cache.push_back((key, pages));
     }
 
+    /// Let the picture encoder keep layers in the part of the text cache that `pool` doesn't need.
+    /// Everything else that writes to the cache must then go through `pool`.
+    pub fn share_cache_with_vision(&self, pool: &mut crate::paged_kv::PagedKvPool) -> Result<()> {
+        self.vision.as_ref().map_or(Ok(()), |v| v.use_text_cache(&self.kv, pool))
+    }
+
+    /// Let it borrow what is free now.
+    pub fn lend_to_vision(&self, pool: &mut crate::paged_kv::PagedKvPool) {
+        if let Some(v) = &self.vision { v.borrow_pages(pool); }
+    }
+
+    /// Bring one more of its layers to the GPU ahead of the next picture. Returns false if there is none left.
+    pub fn load_vision_layer(&self) -> bool {
+        self.vision.as_ref().is_some_and(|v| v.load_layer(&self.kv, &self.stream).unwrap_or_else(|e| {
+            eprintln!("[glimmer-vision] Could not bring a layer to the GPU ahead of time: {e:#}");
+            false
+        }))
+    }
+
     /// Encode a decoded still image with the GPU-streamed 50L ViT, backed by an in-RAM LRU cache
     /// (0 ms on repeat and multi-turn requests).
     pub fn encode_image(&mut self, img: &DecodedImage) -> Result<EncodedMediaChunk> {
@@ -1828,6 +1847,7 @@ impl GlimmerEngine {
             &self.stream,
             &self.cublas,
             &self.ws.ws_wtmp,
+            &self.kv,
         )?;
         self.vision_cache_put(key, vec![chunk.clone()]);
         Ok(chunk)
@@ -1883,6 +1903,7 @@ impl GlimmerEngine {
             &self.stream,
             &self.cublas,
             &self.ws.ws_wtmp,
+            &self.kv,
         )?;
         self.vision_cache_put(key, vec![chunk.clone()]);
         Ok(chunk)
@@ -1923,6 +1944,7 @@ impl GlimmerEngine {
             &self.stream,
             &self.cublas,
             &self.ws.ws_wtmp,
+            &self.kv,
         )?;
         self.vision_cache_put(key, chunks.clone());
         Ok(chunks)
@@ -1962,6 +1984,7 @@ impl GlimmerEngine {
             &self.stream,
             &self.cublas,
             &self.ws.ws_wtmp,
+            &self.kv,
             ctl,
         )?;
         self.vision_cache_put(key, chunks.clone());
@@ -2017,7 +2040,7 @@ impl GlimmerEngine {
                 } else {
                     let vis = self.vision.as_ref().unwrap();
                     let c = vis.encode_rgb_image(
-                        &rgb, w, h, hash, &self.stream, &self.cublas, &self.ws.ws_wtmp,
+                        &rgb, w, h, hash, &self.stream, &self.cublas, &self.ws.ws_wtmp, &self.kv,
                     )?;
                     self.vision_cache_put(key, vec![c.clone()]);
                     c

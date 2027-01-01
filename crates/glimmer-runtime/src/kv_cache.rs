@@ -633,6 +633,13 @@ impl HybridKvCache {
         self.n_swa * self.swa_layer_bytes()
     }
 
+    /// Buffer `which` of the `index`-th global layer: keys, their scales, values, their scales.
+    pub(crate) fn global_buffer(&self, index: usize, which: usize) -> &GpuBuf {
+        let layer = self.layers.iter().filter_map(|l| if let LayerKv::Global(g) = l { Some(g) } else { None }).nth(index);
+        let g = layer.expect("a global layer of this cache");
+        [&g.k_qs, &g.k_sc, &g.v_qs, &g.v_sc][which]
+    }
+
     #[inline]
     pub fn global_page_layer_bytes() -> usize {
         // 64 tokens * 2 KV heads * (4*16B qs + 4*2B sc) * 2 (K+V) = 18,432 bytes/page/layer

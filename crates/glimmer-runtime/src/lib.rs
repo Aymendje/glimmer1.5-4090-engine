@@ -8,6 +8,7 @@ pub mod paged_kv;
 #[cfg(test)]
 mod test_files;
 pub mod vision;
+mod vision_home;
 pub mod weights;
 pub mod zero_entropy;
 

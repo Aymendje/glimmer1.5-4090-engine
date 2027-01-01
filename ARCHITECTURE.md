@@ -17,7 +17,7 @@ Every architectural decision obeys four non-negotiable invariants:
    - **Speculation that keeps the model's choices**: DFlash 2 + DDTree takes the target's own best token when `temp == 0` (its scores are rounded differently than in plain decoding, see Next Steps), and uses proven **TVD = 0** multi-child max-coupling rejection sampling when `temp > 0`.
 2. **Hard 24 GiB VRAM Ceiling with Headroom for 185 DPI ViT**:
    - Idle VRAM at `max_ctx=1,048,576`, `max_batch=16`, `ubatch=1024`, `swa_ring=2560`, `swa_q8=0` is about **`23,300 / 24,564 MiB`**, leaving **`~850–930 MiB`** of usable headroom once the CUDA graphs exist, for CUDA runtime overhead and 4,032-token (185 DPI full-page OCR) ViT activations.
-   - Zero permanent VRAM is ever allocated for `token_embd`, the 197 MiB DFlash bilinear selector, or the 3.6 GiB 50-layer ViT (`mmproj`).
+   - Zero permanent VRAM is ever allocated for `token_embd`, the 197 MiB DFlash bilinear selector, or the 3.6 GiB 50-layer ViT (`mmproj`). The ViT may borrow free pages of the text cache (§4.5).
 3. **Zero Heap/GPU Allocations on the Decode Hot Path**:
    - All activation buffers, linear scratch (`ws_wtmp`), Split-K partial accumulators, and reusable pinned DDR4 SWA buffers (`swa_pinned_pool`) are pre-allocated at startup.
    - Decode and verification paths execute inside captured **CUDA Graphs**.
@@ -52,7 +52,7 @@ Every architectural decision obeys four non-negotiable invariants:
 | **Total Idle VRAM / Free Headroom** | **VRAM** | **about `23,300 MiB` / `~850–930 MiB` usable** | A photo needs up to `695 MiB`, however many pixels it has |
 | `token_embd` (`202,048 × 6,656`) | **Host DDR4** | `~1.05 GiB` | 4-thread zero-HashMap async pinned H2D lookup |
 | DFlash 2 bilinear selector | **Host DDR4** | `~197 MiB` | CPU top-16 selection overlapped with GPU `lm_head` |
-| 50L ViT (`mmproj` FP16) | **Host DDR4** | `~3.6 GiB` | Double-buffered PCIe H2D into `ws_wtmp` (`0 GiB` VRAM) |
+| 50L ViT (`mmproj` FP16) | **Host DDR4** | `~3.6 GiB` | Up to 45 layers are also in free pages of the text cache, the others go over PCIe into `ws_wtmp` (no extra VRAM) |
 | Paged SWA prefix snapshots (`<= 48` slots) | **Host DDR4** | `<= 7 GiB` | Pinned host buffers + `50 MiB` DFlash tap snapshots (orphans auto-pruned) |
 | Vision/PDF/Video LRU cache (`GLIMMER_VISION_CACHE_MB`) | **Host DDR4** | `2.0 GiB` | `<= 64` encoded chunks + `pdf_doc_cache` |
 | Priority-paused jobs (`GLIMMER_PAUSED_DDR4_MAX_MB`) | **Host DDR4 → NVMe** | `<= 48 GiB` | Tier-1 pinned DDR4; Tier-2 NVMe spill if exceeded |
@@ -148,7 +148,8 @@ Muse Glimmer 1.5's `32:2` GQA (`16` query heads per KV head) maps natively onto 
 
 ### 4.5 50-Layer ViT GPU-Streamed Vision Kernels (`kernels/runtime_vision.cu`, `vision.rs`)
 
-- **Zero permanent VRAM**: The 3.6 GiB FP16 `mmproj` weights stay in host RAM and stream layer-by-layer over PCIe 4.0 x16 into the pre-allocated `ws_wtmp` scratch buffer using **async double-buffered DMA** (`copy_stream` synchronized with `compute_stream` via `CudaEvent` pairs).
+- **No VRAM of its own**: The 3.6 GiB FP16 `mmproj` weights stay in host RAM. Layers that aren't in the text cache stream over PCIe 4.0 x16 into the pre-allocated `ws_wtmp` scratch buffer using **async double-buffered DMA** (`copy_stream` synchronized with `compute_stream` via `CudaEvent` pairs).
+- **Layers in borrowed pages (`vision_home.rs`, `GLIMMER_VISION_VRAM`)**: The page pool lends its highest pages to the encoder and takes them back in two steps. 45 layers (`70.7 MiB` each) fit next to 102,400 tokens of text, 25 next to 452,736, and none beyond that. All 50 don't fit next to any text. The server fills the pages while it is idle, and any picture brings back what is missing. Measured: 128x128 `165 → 23 ms` with 45 layers and `82 ms` with 25; 640x480 `169 → 76 ms`; 1280x720 only a little faster, because computing takes most of the time there. One picture a second next to a long reply: `222 → 75 ms` until the answer.
 - **FlashAttention-2 Warp-Split-Q (`vit_attn_fa2_f16_q64_kernel`)**: `Q_TILE=64, T_TILE=64`, warp Q pinned in 24 registers (`q_reg[6][4]`), `smem.Q` unioned with `smem.kv` (`26.6 KB` smem → 3 CTAs/SM), `cp.async.cg` + `ldmatrix.x4.trans`, reusing dead `d_norm` via 1-launch `float4` `vit_f32_to_f16_pair_kernel` (**+0.00 MiB VRAM**). Encodes a full 185 DPI scanned page (`16,128` raw → `4,032` merged vision tokens) in **`1,191.9 ms`**.
 - **GPU Resize + Patchify (`vit_resize_patchify_rgb8_kernel`)**: Bilinear resize, normalization, and patch extraction directly on GPU for both single still frames (`v.patch_embd.weight`) and 2-frame `temporal_pair` video/stream pairs (`v.patch_embd.weight` + `v.patch_embd.weight.1` with native 2×2 temporal pooling = `112` tokens/pair).
 - Also includes vectorized `float4` `vit_layernorm_f32`, fused `vit_add_bias_gelu_erf`, `vit_add_bias_residual`, `vit_rope_2d_f32`, `vit_avgpool_2x2_f32`, and `vit_pixel_shuffle_f32`.
@@ -184,6 +185,7 @@ Instead of drafting only a single linear 15-token chain, DDTree builds a **topol
 
 ### Unified Paged Global KV + Radix Table
 - The 1M-token Global NoPE pool is divided into **`16,384` physical pages** of **`PAGE_SIZE = 64` tokens** (`0 GiB` extra VRAM over contiguous allocation).
+- Free pages are handed out from the lowest number up, so that the highest ones can be lent to the picture encoder. When text runs out of pages, the pool first frees cached pages that nothing can continue from, then takes lent pages back (half, then all), and only then evicts text that is still usable.
 - Each full 64-token page is indexed by a chained FNV-1a prefix hash (`compute_page_hashes`) with reference counting (`ref_count`) and LRU eviction when free pages run low.
 
 ### Mathematically Exact Sub-Prefix SWA Ring Reuse (`paged_kv.rs`)
@@ -328,6 +330,7 @@ Recording dead ends and subtle hardware findings saves contributors from re-runn
 32. **Model files that load but can't work**: An EXL3 rate without a kernel (4.5 bits), or embeddings in `Q8_0`, only failed at the first request, and a picture encoder in another format gave wrong descriptions without any error. `ModelSource::open`, `DrafterShape::of`, `VisionShape::of` and `AblFile::parse` check every tensor's shape, type and place in the file before the first upload of their file. Their tests use sparse files of the real size (`test_files.rs`).
 33. **A cache saved under the wrong name**: The model files are hashed after loading. A file replaced in between gave the old weights' cache the identity of the new ones, and the next start would have used it. `FileStamp` notes device, inode, size and times before a file is opened, and `hash_loaded` compares them after hashing. The same went for the arithmetic: a cache written with FP32 sums was used with FP16 sums, which moved scores by up to 0.05. `snapshot_settings` names it now, and needs a new version whenever the usual arithmetic changes.
 34. **Two page pools at once**: Every `PagedKvPool` hands out the same GPU memory. A second one overwrites the entries of the first.
+35. **Text over a borrowed layer**: Pages go back to text at any time between two pictures. `Home::forget_taken` marks their layers as missing before every picture, and `--check-pictures` writes text over them on purpose.
 
 ---
 
