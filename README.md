@@ -274,6 +274,12 @@ With `reasoning_effort: "off"`, this model rarely calls a tool. It answers direc
 - **Liveness & Graceful Shutdown**: `/health` returns `503` if the scheduler thread panics or stalls busy for `>120 s`. On SIGTERM, running replies get `6 s` to finish and saving the cache gets `20 s`, inside Compose's `stop_grace_period: 30s`. On a slow disk the most important part is saved first, and every finished file counts.
 - **Verification**: The Docker build runs every test. So does CI, on every push.
 
+### Upgrading from `v2.22.0`
+
+- **Saved cache**: isn't used, because it doesn't say how it was computed. The first start reads its prompts again and saves them under a new name. There is nothing to delete.
+- **`GLIMMER_EXL3_BM32`**: the server only starts with 0, 1, 2 or 3.
+- **Picture encoder**: shares the text cache's memory on the GPU and gives it back when text needs it. `GLIMMER_VISION_VRAM=0` turns that off. Until a few seconds after the start, and after very long texts, pictures take as long as before.
+
 ### Upgrading from `v2.21.1`
 
 - **Schemas**: a `oneOf` with number ranges that overlap beyond 2^53 now gets HTTP 400. Before, it was accepted, and a number could match two options. If two stop sequences overlap, the one that is complete first counts.
