@@ -60,6 +60,14 @@ __device__ __forceinline__ void df_cp_async_cg_16b(void* smem_ptr, const void* g
     uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(smem_addr), "l"(gmem_ptr));
 }
+// For data that is read once per pass: it leaves the L2 cache first.
+__device__ __forceinline__ void df_cp_async_cg_16b_once(void* smem_ptr, const void* gmem_ptr) {
+    uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    uint64_t policy;
+    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(policy));
+    asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;\n" :: "r"(smem_addr), "l"(gmem_ptr), "l"(policy));
+}
+
 __device__ __forceinline__ void df_cp_async_commit_grp() {
     asm volatile("cp.async.commit_group;\n" ::);
 }
@@ -396,7 +404,7 @@ __global__ void __launch_bounds__(128, 6) df_kquant_xmma_tc_kernel(
         );
         #pragma unroll
         for (int u = tid; u < TOTAL_U4; u += 128) {
-            if (u < valid_u4) df_cp_async_cg_16b(&smem_W[stage][u], src + u);
+            if (u < valid_u4) df_cp_async_cg_16b_once(&smem_W[stage][u], src + u);
         }
         df_cp_async_commit_grp();
     };

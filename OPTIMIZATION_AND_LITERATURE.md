@@ -226,6 +226,7 @@ One story prompt ran at 105.6 against 97.6 tok/s because the two versions wrote 
 | **Picture encoder kept in pinned RAM** (instead of FP8, proposal 2) | 640x480: `565 → 195 ms`, 1280x720: `545 → 300 ms`, a full page stays at `1.1 s` |
 | **Picture encoder in free pages of the text cache** | 128x128: `165 → 23 ms`, 640x480: `169 → 76 ms`, 1280x720: slightly less. No extra VRAM, and text takes the pages back when it needs them |
 | **4-bit cache unpacked in FP16** (proposal 12) | The unpacking alone is 3 times as fast, with the same bits for every byte and scale. The recipe in the proposal would have swapped neighbours |
+| **Weights leave the L2 cache first** (proposal 13) | One reply: `24.1 → 22.8 ms` a step (`183 → 194 tok/s`), four: `448 → 468 tok/s`, one after 16,385 tokens: `204 → 213 tok/s`. Reading a prompt stays the same. A weight is read once a step, so keeping it only pushes out what is used again |
 | **Repeatable drafts** (proposal 17) | The same greedy request 36 times: 1 reply, before 2. The matrix the proposal names splits into two parts and was never affected, the drafter's K, V and convolution matrices were |
 
 ### Not adopted
