@@ -320,6 +320,8 @@ impl Drop for GpuBuf {
 pub struct PinnedHostBuf {
     ptr: *mut c_void,
     bytes: usize,
+    /// Where `ptr` points to in tests that fill a buffer without a GPU. Empty otherwise.
+    ordinary: Vec<u64>,
 }
 
 unsafe impl Send for PinnedHostBuf {}
@@ -329,7 +331,14 @@ impl PinnedHostBuf {
     pub fn alloc(bytes: usize) -> Result<Self> {
         let mut ptr = ptr::null_mut();
         check(unsafe { ffi::glimmer_cuda_host_alloc_pinned(&mut ptr, bytes.max(16)) }, "cudaHostAlloc")?;
-        Ok(Self { ptr, bytes })
+        Ok(Self { ptr, bytes, ordinary: Vec::new() })
+    }
+
+    /// Ordinary memory full of zeros, for tests: page-locked memory needs a GPU.
+    #[doc(hidden)]
+    pub fn ordinary_for_test(bytes: usize) -> Self {
+        let mut ordinary = vec![0u64; bytes.div_ceil(8).max(1)];
+        Self { ptr: ordinary.as_mut_ptr().cast(), bytes, ordinary }
     }
 
     /// Zero-byte non-owning stub for GPU-free unit tests of metadata pools (`Drop` skips `cudaFreeHost`).
@@ -338,6 +347,7 @@ impl PinnedHostBuf {
         Self {
             ptr: ptr::null_mut(),
             bytes: 0,
+            ordinary: Vec::new(),
         }
     }
     pub fn as_ptr(&self) -> *const c_void { self.ptr }
@@ -362,7 +372,7 @@ impl PinnedHostBuf {
 
 impl Drop for PinnedHostBuf {
     fn drop(&mut self) {
-        if !self.ptr.is_null() {
+        if !self.ptr.is_null() && self.ordinary.is_empty() {
             unsafe { let _ = ffi::glimmer_cuda_host_free_pinned(self.ptr); }
             self.ptr = ptr::null_mut();
         }

@@ -1,6 +1,6 @@
 # `glimmer1.5-4090-engine` — Technical Architecture & Engineering Reference
 
-> **Version**: `v2.23.0`  
+> **Version**: `v2.23.1`  
 > **Scope**: Complete technical blueprint of every kernel, memory layout, speculative decoding algorithm, KV cache invariant, streaming subsystem, security model, benchmark methodology, and lessons learned from Cycles 0–5 + `v2.11.x`–`v2.16.0`. See **[OPTIMIZATION_AND_LITERATURE.md](OPTIMIZATION_AND_LITERATURE.md)** for the full chronological A/B ledger, research literature survey, and audit resolution matrix.
 
 ---
@@ -334,7 +334,7 @@ Recording dead ends and subtle hardware findings saves contributors from re-runn
 
 ---
 
-## 10. Evolution Timeline (`v1.0` → `v2.23.0`)
+## 10. Evolution Timeline (`v1.0` → `v2.23.1`)
 
 | Version | Major Milestone | Key Measurable Result |
 |---|---|---|
@@ -362,7 +362,7 @@ Recording dead ends and subtle hardware findings saves contributors from re-runn
 | `v2.21.0` | Long prompts are read 37% faster (`2,118 → 2,900 tok/s` at 16K) by adding 32 products at a time in FP16. Sampled replies are 11–14% faster. The picture encoder stays ready in 3.5 GiB of pinned RAM if there is plenty: `565 → 195 ms` for 640x480. The same greedy request gives the same reply. Schema limits are compared digit by digit, malformed keywords are refused wherever they are, and the entrypoint changes the owner of the server's own files only. `--check-prefill` measures how a way of reading prompts changes the predictions. |
 | `v2.21.1` | Fixes for `glimmer-cli`: the drafter no longer reads rows of the conversation before, and parking keeps the slot needed next. Strict schemas are checked everywhere before anything is combined. `docker-compose.yml` no longer turns off the sharper draft trees of `v2.21.0`. New: `--check-cache`, and `--check-drafts` compares moved drafts byte by byte. |
 | `v2.22.0` | Sampled tool calls and JSON are faster, with the same replies: voice commands at 0.7 `346 → 431 tok/s`, a long tool call `252 → 274`, JSON without a `top_k` limit `119 → 162`. Every model file is checked completely before it is loaded, the picture encoder and the `.abl2` file included. A saved cache belongs to exactly the files that were loaded. Fixes: overlapping number ranges in `oneOf`, overlapping stop sequences. New: `--check-snapshots`, and checks at the largest picture size and with tied scores. All findings of the December audit are closed. |
-| `v2.23.0` | Replies are written 5% faster, because weights leave the L2 cache first: `183 → 194 tok/s` for one, `448 → 468` for four. The picture encoder stays on the GPU in free pages of the text cache: a 128x128 picture takes `23 ms` instead of `165`, 640x480 `76` instead of `169`. Saved caches note how they were computed, so those of earlier versions are not used and the first start reads its prompts again. `GLIMMER_EXL3_BM32` takes 0 to 3 only. Fixes: every token ID of a tool call's header is found, and equal scores are ranked by ID. New: `--check-pictures`, controls in `--paged-parity` and `--check-drafts`, and `GLIMMER_SAME_ROWS` (off). |
+| `v2.23.1` | (`v2.23.0` has the same engine, but no image: two of its tests needed a GPU.) Replies are written 5% faster, because weights leave the L2 cache first: `183 → 194 tok/s` for one, `448 → 468` for four. The picture encoder stays on the GPU in free pages of the text cache: a 128x128 picture takes `23 ms` instead of `165`, 640x480 `76` instead of `169`. Saved caches note how they were computed, so those of earlier versions are not used and the first start reads its prompts again. `GLIMMER_EXL3_BM32` takes 0 to 3 only. Fixes: every token ID of a tool call's header is found, and equal scores are ranked by ID. New: `--check-pictures`, controls in `--paged-parity` and `--check-drafts`, and `GLIMMER_SAME_ROWS` (off). |
 
 ---
 

@@ -536,8 +536,8 @@ mod cache_copy_tests {
     /// Two groups of four layers, a window of 2,048 and 2,625 positions. Everything has a value of its own.
     fn full(ring: usize) -> CacheCopy {
         let n_pages = 42;
-        let mut copy = CacheCopy { ring, n_pages, rings: PinnedHostBuf::alloc(6 * 4 * 256 * ring).unwrap(),
-            pages: PinnedHostBuf::alloc(n_pages * PAGE_SIZE * 2 * 288).unwrap() };
+        let mut copy = CacheCopy { ring, n_pages, rings: PinnedHostBuf::ordinary_for_test(6 * 4 * 256 * ring),
+            pages: PinnedHostBuf::ordinary_for_test(n_pages * PAGE_SIZE * 2 * 288) };
         copy.rings.as_mut_slice().chunks_mut(2).enumerate().for_each(|(i, b)| b.copy_from_slice(&(0x3800 + (i % 1000) as u16).to_le_bytes()));
         copy.pages.as_mut_slice().chunks_mut(2).enumerate().for_each(|(i, b)| b.copy_from_slice(&(0x3800 + (i % 999) as u16).to_le_bytes()));
         copy

@@ -17,13 +17,12 @@ for lib in cublas stdc++; do
     echo | cc -shared -x c - -o "$stub/lib64/lib$lib.so"
 done
 # The Rust code still refers to every kernel function, and some systems look them all up at start.
-# So define each one. A test that really calls one stops with its name. Only pinned memory works: it is ordinary memory.
+# So define each one. A test that really calls one stops with its name: it would fail when the image is built, which has
+# the real library and no GPU.
 {
     echo '#include <stdio.h>'
     echo '#include <stdlib.h>'
-    echo 'int glimmer_cuda_host_alloc_pinned(void **p, size_t n) { *p = calloc(n, 1); return *p == NULL; }'
-    echo 'int glimmer_cuda_host_free_pinned(void *p) { free(p); return 0; }'
-    sed -n -e '/glimmer_cuda_host_.*_pinned/d' -e 's/^ *pub fn \(glimmer_[A-Za-z0-9_]*\).*/int \1(void) { fputs("\1 needs a GPU\\n", stderr); abort(); }/p' \
+    sed -n -e 's/^ *pub fn \(glimmer_[A-Za-z0-9_]*\).*/int \1(void) { fputs("\1 needs a GPU\\n", stderr); abort(); }/p' \
         crates/glimmer-cuda/src/ffi.rs
 } | cc -shared -fPIC -x c - -o "$stub/lib64/libcudart.so"
 
